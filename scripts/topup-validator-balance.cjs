@@ -13,11 +13,10 @@
  * `--add` fixed amount per validator, used when there is no target in mind.
  * Without `--validation` every current validator of the subnet is visited.
  *
- * Requires @avalabs/avalanchejs@5.1.0 (`npm install @avalabs/avalanchejs@5.1.0`).
- * 6.x changed the client API and this file will fail on it with
- * "api.getBalance is not a function". Save this file as `.cjs`, not `.mjs`: it uses
- * CommonJS `require`. The fee is ~0.001 AVAX per transaction, so the paying address
- * needs a little more than the amounts it is adding.
+ * Works with @avalabs/avalanchejs 5.x **and** 6.x — 6.0 removed the client's
+ * getBalance helper, so that one read goes over raw JSON-RPC instead. Save this file
+ * as `.cjs`, not `.mjs`: it uses CommonJS `require`. The fee is ~0.001 AVAX per
+ * transaction, so the paying address needs a little more than it is adding.
  */
 const fs = require('fs');
 const os = require('os');
@@ -30,6 +29,20 @@ const FEE_AVAX = 0.001;
 function argValue(name, fallback) {
   const i = process.argv.indexOf(name);
   return i === -1 ? fallback : process.argv[i + 1];
+}
+
+async function payerBalance(api, address) {
+  if (typeof api.getBalance === 'function') {
+    const { balance } = await api.getBalance({ addresses: [address] });
+    return BigInt(balance);
+  }
+  const res = await fetch(URI + '/ext/bc/P', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'platform.getBalance', params: { addresses: [address] } }),
+  }).then((r) => r.json());
+  if (res.error) throw new Error(`platform.getBalance: ${res.error.message}`);
+  return BigInt(res.result.balance);
 }
 
 async function main() {
@@ -58,9 +71,9 @@ async function main() {
   const targets = only ? validators.filter((v) => v.validationID === only) : validators;
   if (targets.length === 0) throw new Error('no matching validator');
 
-  const { balance: payerBalance } = await api.getBalance({ addresses: [payer] });
+  const balance = await payerBalance(api, payer);
   console.log(`# payer           ${payer}`);
-  console.log(`# payer balance   ${Number(payerBalance) / 1e9} AVAX`);
+  console.log(`# payer balance   ${Number(balance) / 1e9} AVAX`);
   console.log(`# validators      ${targets.length}`);
 
   let planned = 0n;
@@ -77,8 +90,8 @@ async function main() {
 
   const needed = planned + BigInt(Math.round(FEE_AVAX * 1e9 * work.length));
   console.log(`# total needed    ${Number(planned) / 1e9} AVAX + ~${FEE_AVAX} per tx`);
-  if (payerBalance < needed) {
-    console.log(`# WARNING         payer holds ${Number(payerBalance) / 1e9} AVAX, needs ~${Number(needed) / 1e9}`);
+  if (balance < needed) {
+    console.log(`# WARNING         payer holds ${Number(balance) / 1e9} AVAX, needs ~${Number(needed) / 1e9}`);
   }
   if (!send) { console.log('\nDry run. Re-run with --send to issue.'); return; }
   if (work.length === 0) return;
