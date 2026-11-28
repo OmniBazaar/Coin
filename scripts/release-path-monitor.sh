@@ -26,7 +26,11 @@ fi
 
 if [ "$rc" != "0" ]; then
   reason=$(printf '%s' "$out" | "$NODE_BIN" -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).reason||"unknown")}catch{console.log("unknown")}})')
-  if [[ "$prev" != unpublishable* ]]; then
+  # 🛑 The state file starts with the ISO timestamp, so the word is the SECOND
+  # field — matching `unpublishable*` against the whole line never matched and
+  # this paged on every hourly run (47 times in two days, NODE-39). Match the
+  # token, in both directions, or the edge trigger is decoration.
+  if [[ "$prev" != *" unpublishable "* ]]; then
     printf '%s unpublishable %s\n' "$now" "$reason" >"$STATE"
     logger -t omnibazaar-release-path -p user.warning \
       "sentryAlert: release.registry.unpublishable - $reason"
@@ -36,7 +40,7 @@ if [ "$rc" != "0" ]; then
   exit 1
 fi
 
-if [[ "$prev" == unpublishable* ]]; then
+if [[ "$prev" == *" unpublishable "* ]]; then
   printf '%s ok\n' "$now" >"$STATE"
   logger -t omnibazaar-release-path -p user.info \
     "sentryAlert: release.registry.publishable - the registry can publish again (recovery)"
