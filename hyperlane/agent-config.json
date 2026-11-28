@@ -1,0 +1,111 @@
+{
+  "chains": {
+    "coti": {
+      "blockExplorers": [
+        {
+          "apiUrl": "https://mainnet.cotiscan.io/api",
+          "family": "blockscout",
+          "name": "Cotiscan",
+          "url": "https://mainnet.cotiscan.io"
+        }
+      ],
+      "blocks": {
+        "confirmations": 1,
+        "estimateBlockTime": 5,
+        "reorgPeriod": 5
+      },
+      "chainId": 2632500,
+      "deployer": {
+        "name": "Abacus Works",
+        "url": "https://www.hyperlane.xyz"
+      },
+      "displayName": "Coti",
+      "domainId": 2632500,
+      "gasCurrencyCoinGeckoId": "coti",
+      "name": "coti",
+      "nativeToken": {
+        "decimals": 18,
+        "name": "COTI",
+        "symbol": "COTI"
+      },
+      "protocol": "ethereum",
+      "rpcUrls": [
+        {
+          "http": "https://mainnet.coti.io/rpc"
+        }
+      ],
+      "technicalStack": "other",
+      "aggregationHook": "0x504A8BC575eE5Baf88C7F8338Dfbc958E06F9D72",
+      "domainRoutingIsm": "0x93B21c39F9C4cFdD8779d01A5fdC7Fe881708Fcb",
+      "domainRoutingIsmFactory": "0xeA87ae93Fa0019a82A727bfd3eBd1cFCa8f64f1D",
+      "fallbackRoutingHook": "0x9fE454AA2B01fc7A2a777AE561bc58Ce560CD5a9",
+      "interchainAccountRouter": "0x7D5a79539d7B1c9aE5e54d18EEE188840f1Fe4CC",
+      "interchainGasPaymaster": "0x8452363d5c78bf95538614441Dc8B465e03A89ca",
+      "interchainSecurityModule": "0x5050595Dc4cC8dc6Da0356EfC1896B791b60969d",
+      "mailbox": "0x398633D19f4371e1DB5a8EFE90468eB70B1176AA",
+      "merkleTreeHook": "0x6D48135b7584E8Bf828B6e23110Bc0Da4252704f",
+      "pausableHook": "0x2FF6cf2651fec512D0618E33c9d1374aaCd8b310",
+      "pausableIsm": "0x238b3Fc6f3D32102AA655984059A051647DA98e2",
+      "protocolFee": "0x7B8AA8f23Ab6B0757eC6FC71894211376D9335b0",
+      "proxyAdmin": "0xC343A7054838FE9F249D7E3Ec1Fa6f1D108694b8",
+      "staticAggregationHookFactory": "0x2944D3377fd9414d7Ca5701a861E5Ef341eE6DC7",
+      "staticAggregationIsm": "0xeAdfBCDE8BE901e11151B8c84E6f8BE67BA7765a",
+      "staticAggregationIsmFactory": "0x1052eF3419f26Bec74Ed7CEf4a4FA6812Bc09908",
+      "staticMerkleRootMultisigIsmFactory": "0x2C1FAbEcd7bFBdEBF27CcdB67baADB38b6Df90fC",
+      "staticMerkleRootWeightedMultisigIsmFactory": "0x3a867fCfFeC2B790970eeBDC9023E75B0a172aa7",
+      "staticMessageIdMultisigIsmFactory": "0x8F7454AC98228f3504Bb91eA3D8Adafe6406110A",
+      "staticMessageIdWeightedMultisigIsmFactory": "0x2f9DB5616fa3fAd1aB06cB2C906830BA63d135e3",
+      "storageGasOracle": "0x5244d3359065C883BDfeEEff5329DE38c0Bd227e",
+      "testRecipient": "0x2ed6030D204745aC0Cd6be8301C3a63bf14D97Cc",
+      "timelockController": "0x0000000000000000000000000000000000000000",
+      "validatorAnnounce": "0xD233433AeC23F8382DAd87D808F60557Ea35399f",
+      "index": {
+        "from": 66586
+      }
+    },
+    "omnicoinl1": {
+      "name": "omnicoinl1",
+      "displayName": "OmniCoin",
+      "chainId": 88008,
+      "domainId": 88008,
+      "protocol": "ethereum",
+      "rpcUrls": [
+        {
+          "http": "http://65.108.205.116:9650/ext/bc/B5gLCyeRWScxf1CeGHfXjEkcp5au8dQYQjtSV6cRammsLjsbK/rpc"
+        },
+        {
+          "http": "https://rpc.omnicoin.net"
+        }
+      ],
+      "nativeToken": {
+        "name": "OmniCoin",
+        "symbol": "XOM",
+        "decimals": 18
+      },
+      "blocks": {
+        "confirmations": 1,
+        "reorgPeriod": 2,
+        "estimateBlockTime": 2
+      },
+      "domainRoutingIsmFactory": "0xE3555271a10241Bd0fd10d1130A54d73eCb1E146",
+      "incrementalDomainRoutingIsmFactory": "0x79De25A14babE90Ed244fa9D927C5Fe4bDE35ff0",
+      "interchainAccountRouter": "0x3080C5231862a3d69fC9802784459DBA50889bA0",
+      "mailbox": "0x19eEBa388ECFc4Ab34c3B443a1A6eA6bCa90b107",
+      "merkleTreeHook": "0x3f65128D9f15Be128356E0ac8611854d42244b65",
+      "proxyAdmin": "0xf8b980dd9C4ea1d60304b1d842Fce74d5dBaEc86",
+      "quotedCalls": "0x4446190fDdEc0925caA1a1434C0DF61503C41903",
+      "staticAggregationHookFactory": "0x6785AEfa4Bbe2D60D841c415a639F5Fe9aC73b6E",
+      "staticAggregationIsmFactory": "0xb15d3A3dEFCEd202BAd7912C99FeE4617aDFd5Dc",
+      "staticMerkleRootMultisigIsmFactory": "0xC9C2CAa53E8d7A2795A7784b6628C7f7eb32E8Ed",
+      "staticMerkleRootWeightedMultisigIsmFactory": "0x213c99CB8b4Ec2d527fBCe38d9e362d520f635A9",
+      "staticMessageIdMultisigIsmFactory": "0x204880cca5b477D42c42e82d8AaD4aAda821c830",
+      "staticMessageIdWeightedMultisigIsmFactory": "0x323aE478cB1f692e72F2B38F599279303e4a1316",
+      "testRecipient": "0xA2ec3671ED1308fc0be9C86248600665411b5392",
+      "validatorAnnounce": "0x9a49fE973444deE693e1C8929BE311F2D90d53Fd",
+      "interchainGasPaymaster": "0x0000000000000000000000000000000000000000",
+      "index": {
+        "from": 473592
+      }
+    }
+  }
+}
