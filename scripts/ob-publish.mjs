@@ -187,7 +187,12 @@ async function main() {
     return 1;
   }
 
-  const usedSigners = signerKeys.slice(0, threshold);
+  // Prefer the admin key as one of the signatures: with 2-of-3 and the admin inside the
+  // set, that is all that is needed, and it keeps the required key count at the minimum.
+  const ordered = adminKey === undefined
+    ? signerKeys
+    : [adminKey, ...signerKeys.filter((k) => k.address !== adminKey.address)].filter((k) => signerKeys.includes(k));
+  const usedSigners = ordered.slice(0, threshold);
   console.log(`signing with ${usedSigners.map((k) => k.address).join(', ')} (${threshold} of ${signers.length})`);
   console.log(`admin        ${adminKey === undefined ? '(dry run)' : adminKey.address}`);
 
