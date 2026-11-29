@@ -35,8 +35,16 @@
  *   node Coin/scripts/sync-verdict-judges.cjs --chain 43114
  *   EXTRA_VERDICT_JUDGES=0xabc,0xdef node …/sync-verdict-judges.cjs
  *
- * The signer comes from VERDICT_SYNC_PRIVATE_KEY, else the deployer key file
- * `~/.avalanche-cli/key/deployer.pk` (the same store the allowlist stepper uses).
+ * The signer comes from VERDICT_SYNC_PRIVATE_KEY, else VERDICT_SYNC_PRIVATE_KEY_FILE
+ * (a path — use it to materialise the key from the sealed store at run time), else the
+ * legacy deployer key file `~/.avalanche-cli/key/deployer.pk`.
+ *
+ * 🛑 AUTHORITY, measured 2026-11-29: the admin differs per chain. The OmniCoin L1
+ * EscrowV2 is owned by the successor `0x68d002Bb…`; the six EVM-chain escrows are
+ * still owned by the deployer `0x021868f2…`. Each chain is therefore checked against
+ * its own `admin()`, and a run may legitimately need two different keys (run it twice
+ * with --chain). There is no global "expected admin" any more: hard-coding one address
+ * is what made this script die when escrow ownership moved.
  *
  * Exit codes: 0 = everything already correct or fixed; 1 = something failed.
  */
@@ -49,8 +57,10 @@ const { ethers } = require("ethers");
 const ROOT = path.join(__dirname, "..");
 const DEPLOYMENTS = path.join(ROOT, "deployments");
 
-/** The canonical deployer — the only account these escrows accept admin writes from. */
-const EXPECTED_ADMIN = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
+/**
+ * No global admin constant on purpose. Each chain's EscrowV2 is asked who its admin is
+ * and the signer must match that answer; see the header note for the 2026-11-29 split.
+ */
 
 /** At most this many roster additions per chain per run. */
 const MAX_ADDITIONS = 10;
@@ -107,19 +117,33 @@ function loadManifest(file) {
 }
 
 /**
- * Resolve the signer: explicit env key, else the deployer key file.
+ * Normalise a key read from a file: trim, drop an optional 0x, re-prefix once.
+ * @param {string} raw - File contents.
+ * @returns {string} A 0x-prefixed 32-byte hex key.
+ */
+function normaliseKey(raw) {
+  return `0x${String(raw).trim().replace(/^0x/u, "")}`;
+}
+
+/**
+ * Resolve the signer: explicit env key, key file, else the legacy deployer key.
  * @returns {string} A 0x-prefixed private key.
  */
 function signerKey() {
   const fromEnv = process.env.VERDICT_SYNC_PRIVATE_KEY;
   if (typeof fromEnv === "string" && fromEnv.trim() !== "") return fromEnv.trim();
-  const file = path.join(os.homedir(), ".avalanche-cli", "key", "deployer.pk");
-  if (!fs.existsSync(file)) {
+  const keyFile = process.env.VERDICT_SYNC_PRIVATE_KEY_FILE;
+  if (typeof keyFile === "string" && keyFile.trim() !== "") {
+    if (!fs.existsSync(keyFile)) throw new Error(`VERDICT_SYNC_PRIVATE_KEY_FILE does not exist: ${keyFile}`);
+    return normaliseKey(fs.readFileSync(keyFile, "utf8"));
+  }
+  const legacy = path.join(os.homedir(), ".avalanche-cli", "key", "deployer.pk");
+  if (!fs.existsSync(legacy)) {
     throw new Error(
-      `no signer: set VERDICT_SYNC_PRIVATE_KEY or provide ${file}`,
+      `no signer: set VERDICT_SYNC_PRIVATE_KEY or VERDICT_SYNC_PRIVATE_KEY_FILE (legacy ${legacy} is gone)`,
     );
   }
-  return `0x${fs.readFileSync(file, "utf8").trim()}`;
+  return normaliseKey(fs.readFileSync(legacy, "utf8"));
 }
 
 /**
@@ -179,10 +203,16 @@ async function syncChain(chain, members, extras, dryRun, wallet) {
     { chainId: chain.chainId, name: chain.name },
     { staticNetwork: true },
   );
-  const escrow = new ethers.Contract(escrowAddress, ESCROW_ABI, wallet.connect(provider));
+  const escrow = new ethers.Contract(
+    escrowAddress,
+    ESCROW_ABI,
+    wallet === null ? provider : wallet.connect(provider),
+  );
 
   const admin = await escrow.admin();
-  if (admin.toLowerCase() !== wallet.address.toLowerCase()) {
+  if (wallet === null) {
+    console.log(`  ${chain.name}: DRY RUN — escrow admin is ${admin}; the write needs that key`);
+  } else if (admin.toLowerCase() !== wallet.address.toLowerCase()) {
     return {
       added: [],
       failed: [],
@@ -245,12 +275,9 @@ async function main() {
     if (!ethers.isAddress(extra)) throw new Error(`EXTRA_VERDICT_JUDGES: not an address: ${extra}`);
   }
 
-  const wallet = new ethers.Wallet(signerKey());
-  if (wallet.address.toLowerCase() !== EXPECTED_ADMIN.toLowerCase()) {
-    throw new Error(
-      `refusing to run: signer ${wallet.address} is not the canonical deployer ${EXPECTED_ADMIN}`,
-    );
-  }
+  // A dry run only reads, so it does not need a key and can run in CI or on a cold host.
+  const wallet = dryRun ? null : new ethers.Wallet(signerKey());
+  if (wallet !== null) console.log(`signer: ${wallet.address}`);
 
   const l1 = new ethers.JsonRpcProvider(
     process.env[L1.rpcEnv] || L1.rpcDefault,
