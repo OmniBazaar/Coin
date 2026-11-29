@@ -379,10 +379,13 @@ async function cotiAcceptOwnership() {
 /** Build the operational-role plan from live state. Pure read; no signing.
  *
  * `revoke` (optional) is a retired operator address whose copy of each
- * operational role is removed — but only for a role the new operator already
- * holds on chain, so revoking can never leave the service with no signer.
- * Grants are emitted before every revoke, and revokes are emitted as a second
- * block, so an interrupted run never strips the old signer first.
+ * operational role is removed. The guard is not "the new operator holds it
+ * now" — on a first rotation it holds nothing yet, and that reading made the
+ * planner emit no revokes at all while its own post-check demanded them. The
+ * guard is "the new operator will hold it when the revoke executes", which is
+ * true when it already holds the role or this same plan grants it. Grants are
+ * emitted before every revoke, so an interrupted run never strips the old
+ * signer first.
  */
 async function buildOpsPlan(provider, operator, revoke) {
   const steps = [];
@@ -392,11 +395,16 @@ async function buildOpsPlan(provider, operator, revoke) {
     for (const role of t.roles) {
       const h = roleHash(role);
       const [d, o] = await Promise.all([c.hasRole(h, DEPLOYER), c.hasRole(h, operator)]);
-      if (!o) steps.push({ t, call: "grantRole", args: [h, operator], why: `grant ${role} → operator` });
+      const granting = !o;
+      if (granting) steps.push({ t, call: "grantRole", args: [h, operator], why: `grant ${role} → operator` });
       if (d) revokes.push({ t, call: "revokeRole", args: [h, DEPLOYER], why: `revoke ${role} from deployer` });
-      if (revoke !== undefined && o) {
+      if (revoke !== undefined) {
         const r = await c.hasRole(h, revoke);
-        if (r) revokes.push({ t, call: "revokeRole", args: [h, revoke], why: `revoke ${role} from retired operator ${revoke}` });
+        if (r && !o && !granting) {
+          console.log(`  SKIP revoke ${role} from ${revoke}: the new operator does not hold it either`);
+        } else if (r) {
+          revokes.push({ t, call: "revokeRole", args: [h, revoke], why: `revoke ${role} from retired operator ${revoke}` });
+        }
       }
     }
   }
