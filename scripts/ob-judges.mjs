@@ -11,6 +11,8 @@
  *   node ob-judges.mjs list  --key-dir .              list key files and their addresses
  *   node ob-judges.mjs plan  [--chain 88008]          who is in the pool, who is rostered
  *   node ob-judges.mjs seat  [--chain 88008] --key-dir . --execute
+ *   node ob-judges.mjs seat  --extra 0xabc --execute    seat an address the pool does not list
+ *   node ob-judges.mjs seat  --rpc http://127.0.0.1:8545  point at a fork or another node
  *
  * `plan` and `list` never write and never need a key with authority. `seat` writes
  * only when --execute is given; without it, it prints exactly what it would do.
@@ -55,7 +57,7 @@ const CHAINS = [
 ];
 
 /** Flags that take a value. */
-const VALUED = new Set(['--key-dir', '--chain', '--escrow', '--rpc', '--pool']);
+const VALUED = new Set(['--key-dir', '--chain', '--escrow', '--rpc', '--pool', '--extra']);
 
 /**
  * Parse `--flag value` and boolean flags.
@@ -176,6 +178,12 @@ async function main() {
   const { flags } = parseFlags(rest);
   const keyDir = String(flags.get('--key-dir') ?? '.');
   const onlyChain = flags.has('--chain') ? Number(flags.get('--chain')) : undefined;
+  const rpcOverride = flags.has('--rpc') ? String(flags.get('--rpc')) : undefined;
+  const extras = String(flags.get('--extra') ?? '')
+    .split(',')
+    .map((a) => a.trim())
+    .filter((a) => a !== '')
+    .map((a) => ethers.getAddress(a));
   const execute = flags.get('--execute') === true;
 
   if (command === 'list') {
@@ -190,8 +198,9 @@ async function main() {
     return 2;
   }
 
-  const { members, skipped } = await readPool(POOL);
-  console.log(`qualified arbitrators in the L1 pool: ${members.length}`);
+  const { members: pooled, skipped } = await readPool(POOL);
+  const members = [...new Set([...pooled, ...extras])];
+  console.log(`candidates (L1 pool + --extra): ${members.length}`);
   for (const s of skipped) console.log(`  skipped ${s.address}: ${s.reason}`);
 
   const keys = command === 'seat' ? discoverKeys(keyDir) : [];
@@ -207,7 +216,8 @@ async function main() {
   let seated = 0;
   for (const chain of chains) {
     try {
-      const result = await syncChain(chain, members, { execute, keys });
+      const target = rpcOverride === undefined ? chain : { ...chain, rpc: rpcOverride };
+      const result = await syncChain(target, members, { execute, keys });
       if (result.error !== undefined) {
         console.error(`  ${chain.name}: ${result.error}`);
         failures += 1;
