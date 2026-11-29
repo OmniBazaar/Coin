@@ -226,7 +226,9 @@ async function syncChain(chain, members, extras, dryRun, wallet) {
     if (!(await escrow.verdictJudge(judge))) missing.push(judge);
   }
   if (missing.length === 0) {
-    console.log(`  ${chain.name}: roster already complete (${String(wanted.length)} judges)`);
+    console.log(
+      `  ${chain.name}: all ${String(wanted.length)} qualified pool member(s) already rostered`,
+    );
     return { added: [], failed: [] };
   }
   const batch = missing.slice(0, MAX_ADDITIONS);
