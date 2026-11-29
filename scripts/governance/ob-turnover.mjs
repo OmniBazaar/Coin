@@ -10,6 +10,7 @@
  *   node ob-turnover.mjs judge-accept       --key-dir . --execute
  *   node ob-turnover.mjs coti-handover      --key-dir . --execute
  *   node ob-turnover.mjs coti-accept-ownership --key-dir . --execute
+ *   node ob-turnover.mjs coti-ops --key-dir . --operator <new key> [--revoke <old key>] [--execute]
  *
  * Subcommands
  *   identify       which key file is which, by DERIVED ADDRESS. File names are
@@ -23,6 +24,12 @@
  *   coti-handover  Moves COTI admin/ownership to the successor. Needs the
  *                  RETIRED DEPLOYER key. Dry run unless --execute.
  *   coti-accept-ownership  Successor completes a pending Ownable2Step transfer.
+ *   coti-ops       Successor grants the operational COTI roles to --operator
+ *                  (default: the current server key), funds it with 1 COTI if it
+ *                  holds less than 0.5, and — with --revoke <address> — removes
+ *                  the same roles from that retired address only after the new
+ *                  operator holds them. Revoking the old copy is the whole point
+ *                  of a rotation; without --revoke it only grants.
  *
  * Key selection: --key-file <path> pinpoints one file; --key-dir <path> scans
  * the folder and picks the file whose address matches the role. Both print the
@@ -369,28 +376,44 @@ async function cotiAcceptOwnership() {
   }
 }
 
-/** Build the operational-role plan from live state. Pure read; no signing. */
-async function buildOpsPlan(provider, operator) {
+/** Build the operational-role plan from live state. Pure read; no signing.
+ *
+ * `revoke` (optional) is a retired operator address whose copy of each
+ * operational role is removed — but only for a role the new operator already
+ * holds on chain, so revoking can never leave the service with no signer.
+ * Grants are emitted before every revoke, and revokes are emitted as a second
+ * block, so an interrupted run never strips the old signer first.
+ */
+async function buildOpsPlan(provider, operator, revoke) {
   const steps = [];
+  const revokes = [];
   for (const t of COTI_OPS) {
     const c = new ethers.Contract(t.address, ABI, provider);
     for (const role of t.roles) {
       const h = roleHash(role);
       const [d, o] = await Promise.all([c.hasRole(h, DEPLOYER), c.hasRole(h, operator)]);
       if (!o) steps.push({ t, call: "grantRole", args: [h, operator], why: `grant ${role} → operator` });
-      if (d) steps.push({ t, call: "revokeRole", args: [h, DEPLOYER], why: `revoke ${role} from deployer` });
+      if (d) revokes.push({ t, call: "revokeRole", args: [h, DEPLOYER], why: `revoke ${role} from deployer` });
+      if (revoke !== undefined && o) {
+        const r = await c.hasRole(h, revoke);
+        if (r) revokes.push({ t, call: "revokeRole", args: [h, revoke], why: `revoke ${role} from retired operator ${revoke}` });
+      }
     }
   }
   // The arbitrator role already moved to the successor; the deployer's copy still works.
   const escrow = new ethers.Contract("0x43d216073D3c7B494FA3626C0607FfF14758A670", ABI, provider);
   if (await escrow.hasRole(roleHash("ARBITRATOR_ROLE"), DEPLOYER)) {
-    steps.push({ t: { name: "PrivateMarketplaceEscrow", address: escrow.target }, call: "revokeRole",
+    revokes.push({ t: { name: "PrivateMarketplaceEscrow", address: escrow.target }, call: "revokeRole",
       args: [roleHash("ARBITRATOR_ROLE"), DEPLOYER], why: "revoke ARBITRATOR_ROLE from deployer (successor already holds it)" });
   }
+  // Fund first, then grant, then revoke: an interrupted run always leaves the
+  // new operator funded and holding every role before the old copy is removed.
+  const funded = [];
   const bal = await provider.getBalance(operator);
-  const fund = bal < ethers.parseEther("0.5");
-  if (fund) steps.push({ t: { name: "OPERATOR GAS", address: operator }, call: "send", args: [ethers.parseEther("1")], why: "fund operator with 1 COTI from the successor" });
-  return steps;
+  if (bal < ethers.parseEther("0.5")) {
+    funded.push({ t: { name: "OPERATOR GAS", address: operator }, call: "send", args: [ethers.parseEther("1")], why: "fund operator with 1 COTI from the successor" });
+  }
+  return funded.concat(steps, revokes);
 }
 
 async function cotiOps() {
@@ -398,10 +421,12 @@ async function cotiOps() {
   const chosen = resolveKey(SUCCESSOR, "the successor (holds the admin role)");
   const wallet = new ethers.Wallet(chosen.key, provider);
   const operator = (arg("operator") ?? OPERATOR);
+  const revoke = arg("revoke");
   console.log(`successor: ${wallet.address}`);
   console.log(`operator:  ${operator}  (the server's COTI signing key)`);
+  if (revoke !== undefined) console.log(`retired:   ${revoke}  (roles removed after the new operator holds them)`);
   console.log(`operator COTI balance: ${ethers.formatEther(await provider.getBalance(operator))}\n`);
-  const steps = await buildOpsPlan(provider, operator);
+  const steps = await buildOpsPlan(provider, operator, revoke);
   if (!steps.length) { console.log("nothing to do"); return; }
   console.log("PLAN");
   for (const s of steps) console.log(`  ${s.t.name.padEnd(36)} ${s.call.padEnd(16)} ${s.why}`);
@@ -431,8 +456,10 @@ async function cotiOps() {
     const c = new ethers.Contract(t.address, ABI, provider);
     for (const role of t.roles) {
       const [d, o] = await Promise.all([c.hasRole(roleHash(role), DEPLOYER), c.hasRole(roleHash(role), operator)]);
-      console.log(`  ${t.name.padEnd(36)} ${role.padEnd(20)} operator=${o} deployer=${d}`);
+      const r = revoke === undefined ? undefined : await c.hasRole(roleHash(role), revoke);
+      console.log(`  ${t.name.padEnd(36)} ${role.padEnd(20)} operator=${o} deployer=${d}${revoke === undefined ? "" : ` retired=${r}`}`);
       if (!o || d) throw new Error(`${t.name}: ${role} not in the expected state`);
+      if (r) throw new Error(`${t.name}: ${role} still held by the retired operator`);
     }
   }
   console.log(`  operator balance now ${ethers.formatEther(await provider.getBalance(operator))} COTI`);
@@ -446,7 +473,7 @@ try {
   else if (cmd === "coti-handover") await cotiHandover();
   else if (cmd === "coti-accept-ownership") await cotiAcceptOwnership();
   else if (cmd === "coti-ops") await cotiOps();
-  else { console.log("usage: node ob-turnover.mjs <identify|audit|judge-accept|coti-handover|coti-accept-ownership|coti-ops> --key-dir <folder> [--execute]"); process.exit(2); }
+  else { console.log("usage: node ob-turnover.mjs <identify|audit|judge-accept|coti-handover|coti-accept-ownership|coti-ops> --key-dir <folder> [--operator <address>] [--revoke <retiredOperator>] [--execute]"); process.exit(2); }
 } catch (err) {
   console.error(`ERROR: ${err.message}`);
   process.exit(1);
