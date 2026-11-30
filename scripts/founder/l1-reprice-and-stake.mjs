@@ -140,6 +140,11 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
 
   if (!SEND) { console.log('\nDry run. Nothing signed.\n'); return; }
   const w = new Wallet('0x' + readFileSync(KEYFILE, 'utf8').trim().replace(/^0x/, ''), p);
+  // Write-side contract handles. The objects built above are bound to the
+  // provider for reads only; using them for a state-changing call throws
+  // "contract runner does not support sending transactions".
+  const wAmm = amm.connect(w), wUsdc = usdc.connect(w), wXom = xom.connect(w);
+  const wPool = pool.connect(w), wLp = lpTok.connect(w);
   console.log('\nsigner', w.address);
   const bal = await usdc.balanceOf(w.address);
   if (bal < usdcNeeded) { console.error(`Need $${fmt(usdcNeeded - bal, 6)} more BridgedUSDC on L1. Nothing sent.`); process.exit(3); }
@@ -148,8 +153,8 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
   const tx = async (label, promise) => { const t = await promise; const r = await t.wait(); console.log(`${label}: ${t.hash} status ${r.status}`); return r; };
 
   if (PHASE !== 'deposit') {
-    if ((await usdc.allowance(w.address, AMM)) < usdcNeeded) await tx('approve USDC', usdc.approve(AMM, usdcNeeded));
-    await tx('swap', amm.swap(USDC, XOM, D, (s.out * 99n) / 100n, deadline, '0x0000000000000000000000000000000000000000'));
+    if ((await usdc.allowance(w.address, AMM)) < usdcNeeded) await tx('approve USDC', wUsdc.approve(AMM, usdcNeeded));
+    await tx('swap', wAmm.swap(USDC, XOM, D, (s.out * 99n) / 100n, deadline, '0x0000000000000000000000000000000000000000'));
   } else {
     console.log('--phase deposit: skipping the swap; the price is assumed set.');
   }
@@ -162,14 +167,14 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
   const addUsdcLive = (addXlive * pY) / pX;
   console.log('post-swap: %s XOM / $%s', fmt(pX), fmt(pY, 6));
 
-  if ((await xom.allowance(w.address, AMM)) < addXlive) await tx('approve XOM', xom.approve(AMM, addXlive));
-  if ((await usdc.allowance(w.address, AMM)) < addUsdcLive) await tx('approve USDC (add)', usdc.approve(AMM, addUsdcLive));
-  await tx('addLiquidity', amm.addLiquidity(XOM, USDC, addXlive, addUsdcLive, (addXlive * 99n) / 100n, (addUsdcLive * 99n) / 100n, deadline, '0x0000000000000000000000000000000000000000'));
+  if ((await xom.allowance(w.address, AMM)) < addXlive) await tx('approve XOM', wXom.approve(AMM, addXlive));
+  if ((await usdc.allowance(w.address, AMM)) < addUsdcLive) await tx('approve USDC (add)', wUsdc.approve(AMM, addUsdcLive));
+  await tx('addLiquidity', wAmm.addLiquidity(XOM, USDC, addXlive, addUsdcLive, (addXlive * 99n) / 100n, (addUsdcLive * 99n) / 100n, deadline, '0x0000000000000000000000000000000000000000'));
 
   const lpBal = await lpTok.balanceOf(w.address);
   console.log('LP in wallet', lpBal.toString());
-  if ((await lpTok.allowance(w.address, POOL)) < lpBal) await tx('approve LP', lpTok.connect(w).approve(POOL, lpBal));
-  await tx('stake', pool.stake(POOL_ID, lpBal));
+  if ((await lpTok.allowance(w.address, POOL)) < lpBal) await tx('approve LP', wLp.approve(POOL, lpBal));
+  await tx('stake', wPool.stake(POOL_ID, lpBal));
 
   const r2 = await pair.getReserves();
   const totalStaked = (await pool.getUserStake(POOL_ID, '0xFc823A9414e8c218c1d625748036080886A7BebC'))[0]
