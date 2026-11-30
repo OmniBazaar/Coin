@@ -1,11 +1,14 @@
 // fund-and-exit.mjs — fund gas and drain the founder's positions in one burst.
 //
 //   node fund-and-exit.mjs --address 0x2134...                  # read-only plan
-//   node fund-and-exit.mjs --send --chain arbitrum              # fund + transact
-//   node fund-and-exit.mjs --send --chain polygon --max-gwei 80
-//   node fund-and-exit.mjs --send --chain arbitrum --no-fund    # already funded
+//   node fund-and-exit.mjs --send --chain arbitrum --key-dir C:\Users\rickc\ob-keys
+//   node fund-and-exit.mjs --send --chain polygon --max-gwei 700 --key-dir ...
 //
-// Needs president.pk and omnirick.pk in the same folder, plus ethers v6.
+// Keys are never chosen by file name. Every file in --key-dir (default ".") is
+// read once, its address derived, and the file whose address matches the
+// expected founder / president address is used. A missing key, a mismatched
+// key, or two files deriving the same address stops the run before anything is
+// signed.
 //
 // Safety properties:
 //  * Every transaction is signed before any wei moves.
@@ -15,7 +18,8 @@
 //    receipts are polled across the failover list and the run reports.
 //  * Broadcast errors are classified; nothing spins on "nonce too low".
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { JsonRpcProvider, Wallet, Contract, Interface, formatEther, formatUnits } from 'ethers';
 
 const argv = process.argv;
@@ -26,7 +30,14 @@ const ONLY = opt('--chain', '');
 const NO_FUND = flag('--no-fund');
 const COLLECTOR = opt('--collector', '0x062A30E755cC3633EeCd3cDa505725aa50ef222C');
 const ADDRESS_ONLY = opt('--address', '');
+const KEY_DIR = opt('--key-dir', '.');
 const MAX_GWEI = Number(opt('--max-gwei', '0'));
+
+// The only two keys this script may spend from. Everything else in the key
+// folder is ignored, so a renamed or inverted key file cannot be used by
+// accident.
+const EXPECTED_FOUNDER = '0x213490a7C0E1681ad4239FBbE829994aeEecd193';
+const EXPECTED_PRESIDENT = '0x062A30E755cC3633EeCd3cDa505725aa50ef222C';
 // AMM removeLiquidity enforces `block.timestamp > deadline` => revert, so a zero
 // deadline always reverts. Give an hour of headroom for the funding wait.
 const DEADLINE = BigInt(Math.floor(Date.now() / 1000) + 3600);
@@ -80,10 +91,43 @@ const CHAINS = [
     gasCap: 1500000000000000000n, flatBuffer: 2000000000000000n },
 ];
 
-const readKey = (f) => new Wallet('0x' + readFileSync(f, 'utf8').trim().replace(/^0x/, ''));
+
+/** Derive the key in one file, or null if it is not a plain 32-byte hex key. */
+function tryKeyFile(file) {
+  try {
+    if (!statSync(file).isFile() || statSync(file).size > 8192) return null;
+    let raw = readFileSync(file, 'utf8').trim();
+    if (raw.startsWith('{')) raw = JSON.parse(raw).privateKey || '';
+    raw = raw.replace(/^0x/, '').replace(/\s+/g, '');
+    if (!/^[0-9a-fA-F]{64}$/.test(raw)) return null;
+    return { wallet: new Wallet('0x' + raw), file };
+  } catch { return null; }
+}
+
+/**
+ * Find the one key file in `dir` that derives `expected`. Never selects by
+ * name: the folder is allowed to contain unrelated keys, and the file names
+ * there have been inverted before.
+ */
+function resolveKey(dir, expected, label) {
+  const want = expected.toLowerCase();
+  const hits = [];
+  for (const name of readdirSync(dir)) hits.push(...[tryKeyFile(join(dir, name))].filter(Boolean));
+  const match = hits.filter(h => h.wallet.address.toLowerCase() === want);
+  if (match.length === 0) {
+    throw new Error(`no key file in ${dir} derives the ${label} address ${expected}`);
+  }
+  if (match.length > 1) {
+    throw new Error(`${match.length} files in ${dir} derive the ${label} address ${expected}: ${match.map(m => m.file).join(', ')} — refusing`);
+  }
+  console.log(`   ${label.padEnd(9)} ${match[0].wallet.address} from ${match[0].file}`);
+  return match[0].wallet;
+}
+
 const fmt = (v, d = 18) => Number(formatUnits(v, d)).toLocaleString('en-US', { maximumFractionDigits: 2 });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 let broadcastStarted = false; // set once anything has been sent on the current chain
+let PRESIDENT = null;        // resolved from --key-dir by address, never by file name
 
 async function gather(chain, founder, provider) {
   const pool = new Contract(chain.pool, I.pool, provider);
@@ -184,7 +228,7 @@ async function run(chain, founderOrWallet, rpcUrl, providers) {
 
   if (fund > 0n) {
     broadcastStarted = true;
-    const pres = readKey('president.pk').connect(provider);
+    const pres = PRESIDENT.connect(provider);
     if ((await provider.getBalance(pres.address)) <= fund) { console.error(`   president holds too little on ${chain.name} to fund this`); return null; }
     const fTx = await pres.sendTransaction({ to: founder, value: fund, maxFeePerGas: maxFee, maxPriorityFeePerGas: prio, chainId: chain.id });
     console.log(`   fund tx ${fTx.hash} (${formatEther(fund)})`);
@@ -223,7 +267,22 @@ async function run(chain, founderOrWallet, rpcUrl, providers) {
 }
 
 (async () => {
-  const founder = ADDRESS_ONLY ? ADDRESS_ONLY : readKey('omnirick.pk');
+  // Resolve both keys up front so a wrong folder fails before any network call.
+  let founder;
+  try {
+    if (SEND && ADDRESS_ONLY) throw new Error('--address is read-only; drop --send or drop --address');
+    if (ADDRESS_ONLY) {
+      founder = ADDRESS_ONLY;
+    } else {
+      console.log(`\nkeys in ${KEY_DIR}`);
+      founder = resolveKey(KEY_DIR, EXPECTED_FOUNDER, 'founder');
+      if (!NO_FUND) PRESIDENT = resolveKey(KEY_DIR, EXPECTED_PRESIDENT, 'president');
+    }
+  } catch (e) {
+    console.error(`\nSTOP: ${e.message}`);
+    console.error('Nothing was signed and nothing was sent.\n');
+    process.exit(2);
+  }
   const list = CHAINS.filter(c => !ONLY || c.key === ONLY);
   const funds = [];
   for (const c of list) {
