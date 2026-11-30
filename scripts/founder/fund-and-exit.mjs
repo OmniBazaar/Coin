@@ -144,7 +144,7 @@ async function run(chain, founderOrWallet) {
   if (!SEND) return { name: chain.name, fund };
 
   if (txs.length === 0) return null;
-  const signer = founderOrWallet;
+  const signer = founderOrWallet.connect ? founderOrWallet.connect(provider) : founderOrWallet;
   const nonce0 = await provider.getTransactionCount(founder, 'pending');
   const signed = [];
   for (let i = 0; i < txs.length; i++) {
@@ -155,7 +155,7 @@ async function run(chain, founderOrWallet) {
   }
 
   if (fund > 0n) {
-    const pres = readKey('president.pk');
+    const pres = readKey('president.pk').connect(provider);
     const presBal = await provider.getBalance(pres.address);
     if (presBal <= fund) { console.error(`   president holds ${formatEther(presBal)} here, needs ${formatEther(fund)} — skipping`); return null; }
     const fTx = await pres.sendTransaction({ to: founder, value: fund, maxFeePerGas: maxFee, maxPriorityFeePerGas: prio, chainId: chain.id });
