@@ -157,7 +157,9 @@ async function run(chain, founderOrWallet, rpcUrl, providers) {
   const txs = planOf(chain, g);
   const totalGas = txs.reduce((a, t) => a + t.gas, 0n);
   const gasCost = totalGas * maxFee + chain.flatBuffer;
-  const alreadyFunded = native * 10n >= gasCost * 9n;
+  // No tolerance: with 10% slack the last transaction in the burst could run
+  // out of gas after the earlier ones have already spent it.
+  const alreadyFunded = native >= gasCost;
   const need = (NO_FUND || alreadyFunded) ? 0n : (gasCost > native ? gasCost - native : 0n);
   const fund = need > chain.gasCap ? chain.gasCap : need;
 
