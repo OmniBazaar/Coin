@@ -27,6 +27,9 @@ const NO_FUND = flag('--no-fund');
 const COLLECTOR = opt('--collector', '0x062A30E755cC3633EeCd3cDa505725aa50ef222C');
 const ADDRESS_ONLY = opt('--address', '');
 const MAX_GWEI = Number(opt('--max-gwei', '0'));
+// AMM removeLiquidity enforces `block.timestamp > deadline` => revert, so a zero
+// deadline always reverts. Give an hour of headroom for the funding wait.
+const DEADLINE = BigInt(Math.floor(Date.now() / 1000) + 3600);
 
 const GAS = { claim: 200000n, approve: 65000n, unstake: 220000n, remove: 280000n, transfer: 90000n };
 
@@ -37,7 +40,10 @@ const I = {
     'function claimRewards(uint256)',
     'function unstake(uint256,uint256)',
   ]),
-  amm: new Interface(['function removeLiquidity(address,address,uint256,uint256,uint256,uint256)']),
+  amm: new Interface([
+    'function removeLiquidity(address,address,uint256,uint256,uint256,uint256)',
+    'function removeLiquidity(address,address,uint256,uint256,uint256,uint256,address)',
+  ]),
   erc20: new Interface([
     'function balanceOf(address) view returns (uint256)',
     'function approve(address,uint256) returns (bool)',
@@ -50,7 +56,7 @@ const CHAINS = [
   { key: 'l1', name: 'OmniCoin L1', id: 88008, rpcs: ['https://rpc.omnicoin.net'],
     pool: '0x3e3FB3416236fCab0dB9A45171c5532Aff665EC8', amm: '0xDca3809D05c9F00A18E60c2e1D6e113F91969748',
     pair: '0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5', xom: '0x1eE61487F08F715055358A1F020A86c9E571ED78',
-    usdc: '0x81f4072fCca24d373FFCB34C248995DFC6c1219C', poolId: 6,
+    usdc: '0x81f4072fcca24d373ffcb34c248995dfc6c1219c', poolId: 6,
     gasCap: 1000000000000n, flatBuffer: 0n },
   { key: 'ethereum', name: 'Ethereum', id: 1, rpcs: ['https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org', 'https://rpc.mevblocker.io'],
     pool: '0x4F1CbE46d42e2F880aE1aE8c091c9BA365bC0B33', amm: '0x958b07d5C302338C8302c6b5a1Bff49bbF9aa934',
@@ -71,7 +77,7 @@ const CHAINS = [
     pool: '0xdB993473060739a523c5c3fdDCf8705BaF84a1DF', amm: '0x9D4C97BF6C8064D32e8Fa9DEC5364ff2dC01aB7f',
     pair: '0x8Bf4142F6C1B3F9938390658E1a73CC49139e336', xom: '0x4aA156F02bd5edd0c1Ed2719E525998B4Ba8fA17',
     usdc: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', poolId: 0,
-    gasCap: 500000000000000000n, flatBuffer: 2000000000000000n },
+    gasCap: 1500000000000000000n, flatBuffer: 2000000000000000n },
 ];
 
 const readKey = (f) => new Wallet('0x' + readFileSync(f, 'utf8').trim().replace(/^0x/, ''));
@@ -104,10 +110,21 @@ async function gather(chain, founder, provider) {
 
 function planOf(chain, g) {
   const txs = [];
+  // L1 runs the RWAAMM (7 args incl. onBehalfOf); remotes run the
+  // permissionless AMM (6 args). Amount minimums stay 0 on purpose: we are
+  // removing 95-99% of each pair's LP, so the caller sets the price in its
+  // own removal and there is no counterparty to slip against.
+  const removeData = chain.key === 'l1'
+    ? I.amm.encodeFunctionData(
+        I.amm.getFunction('removeLiquidity(address,address,uint256,uint256,uint256,uint256,address)'),
+        [chain.xom, chain.usdc, g.lpTotal, 0n, 0n, DEADLINE, '0x0000000000000000000000000000000000000000'])
+    : I.amm.encodeFunctionData(
+        I.amm.getFunction('removeLiquidity(address,address,uint256,uint256,uint256,uint256)'),
+        [chain.xom, chain.usdc, g.lpTotal, 0n, 0n, DEADLINE]);
   if (g.claim > 0n) txs.push({ label: 'claimRewards', to: chain.pool, data: I.pool.encodeFunctionData('claimRewards', [chain.poolId]), gas: GAS.claim });
   if (g.lpTotal > 0n) txs.push({ label: 'approve LP', to: chain.pair, data: I.erc20.encodeFunctionData('approve', [chain.pair, g.lpTotal]), gas: GAS.approve });
   if (g.st[0] > 0n) txs.push({ label: 'unstake', to: chain.pool, data: I.pool.encodeFunctionData('unstake', [chain.poolId, g.st[0]]), gas: GAS.unstake });
-  if (g.lpTotal > 0n) txs.push({ label: 'removeLiquidity', to: chain.amm, data: I.amm.encodeFunctionData('removeLiquidity', [chain.xom, chain.usdc, g.lpTotal, 0n, 0n, 0n]), gas: GAS.remove });
+  if (g.lpTotal > 0n) txs.push({ label: 'removeLiquidity', to: chain.amm, data: removeData, gas: GAS.remove });
   if (COLLECTOR) {
     const sweepXom = g.xomBal + g.claim + g.xomOut;
     const sweepUsdc = g.usdcBal + g.usdcOut;
