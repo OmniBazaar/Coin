@@ -27,6 +27,7 @@ const SEND = argv.includes('--send');
 const ADDR = opt('--address', '');
 const PRICE = Number(opt('--price', '0.0001'));
 const SHARE_BPS = BigInt(opt('--share-bps', '9900'));
+const PHASE = opt('--phase', 'both'); // swap | deposit | both
 
 const I = {
   erc20: new Interface([
@@ -78,7 +79,8 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
     const m = (lo + hi) / 2n;
     if (priceOf(afterBuy(m, X0, Y0).X, afterBuy(m, X0, Y0).Y) < PRICE) lo = m; else hi = m;
   }
-  const D = hi, s = afterBuy(D, X0, Y0);
+  const D = PHASE === 'deposit' ? 0n : hi;
+  const s = PHASE === 'deposit' ? { out: 0n, X: X0, Y: Y0 } : afterBuy(D, X0, Y0);
 
   const lpMint = (staked * SHARE_BPS) / (BPS - SHARE_BPS);
   const addX = (lpMint * s.X) / TS;
@@ -104,8 +106,13 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
   const deadline = Math.floor(Date.now() / 1000) + 1800;
   const tx = async (label, promise) => { const t = await promise; const r = await t.wait(); console.log(`${label}: ${t.hash} status ${r.status}`); return r; };
 
-  if ((await usdc.allowance(w.address, AMM)) < usdcNeeded) await tx('approve USDC', usdc.approve(AMM, usdcNeeded));
-  await tx('swap', amm.swap(USDC, XOM, D, (s.out * 99n) / 100n, deadline, '0x0000000000000000000000000000000000000000'));
+  if (PHASE !== 'deposit') {
+    if ((await usdc.allowance(w.address, AMM)) < usdcNeeded) await tx('approve USDC', usdc.approve(AMM, usdcNeeded));
+    await tx('swap', amm.swap(USDC, XOM, D, (s.out * 99n) / 100n, deadline, '0x0000000000000000000000000000000000000000'));
+  } else {
+    console.log('--phase deposit: skipping the swap; the price is assumed set.');
+  }
+  if (PHASE === 'swap') { console.log('\n--phase swap: stopped after the reprice. Run again with --phase deposit after LFJ is aligned.'); return; }
 
   // re-read after the swap in case anything moved
   const post = await pair.getReserves();
