@@ -48,6 +48,25 @@ const I = {
 };
 
 const FEES_BPS = 30n, LP_SHARE = 7000n, BPS = 10000n;
+const AVAX_RPC = 'https://api.avax.network/ext/bc/C/rpc';
+const LFJ_PAIR = '0x4c41EE1327b5c3A00e313eBAa1DC22fC045F96DE';
+const WAVAX = '0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7';
+const XOM_C = '0xAF72f6caF76775DaEAbAf5C82Ce05D97359C8Fa1';
+const AVAX_USD_FEED = '0x0A77230d17318075983913bC2145DB16C7366156';
+
+async function lfjPriceUsd() {
+  try {
+    const rpc = new JsonRpcProvider(AVAX_RPC, 43114, { staticNetwork: true });
+    const pair = new Contract(LFJ_PAIR, new Interface(['function getReserves() view returns (uint112,uint112,uint32)', 'function token0() view returns (address)']), rpc);
+    const feed = new Contract(AVAX_USD_FEED, new Interface(['function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)', 'function decimals() view returns (uint8)']), rpc);
+    const [r, t0, dec, round] = await Promise.all([pair.getReserves(), pair.token0(), feed.decimals(), feed.latestRoundData()]);
+    const avax = Number(round[1]) / Number(10n ** BigInt(dec));
+    const xomIs0 = t0.toLowerCase() === XOM_C.toLowerCase();
+    const X = xomIs0 ? BigInt(r[0]) : BigInt(r[1]);
+    const Y = xomIs0 ? BigInt(r[1]) : BigInt(r[0]);
+    return Number(Y) / 1e18 * avax / (Number(X) / 1e18);
+  } catch { return null; }
+}
 
 function afterBuy(D, X0, Y0) {
   const fee = (D * FEES_BPS) / BPS;
@@ -89,14 +108,35 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
   const usdcNeeded = D + addUsdc;
 
   console.log('\n--- plan ---');
-  console.log('swap        $%s -> %s XOM   (print $%s)', fmt(D, 6), fmt(s.out), priceOf(s.X, s.Y).toExponential(4));
+  if (PHASE !== 'deposit') console.log('swap        $%s -> %s XOM   (print $%s)', fmt(D, 6), fmt(s.out), priceOf(s.X, s.Y).toExponential(4));
+  else console.log('swap        skipped (--phase deposit): depositing at the live ratio $%s', priceOf(X0, Y0).toExponential(4));
   console.log('deposit     %s XOM + $%s', fmt(addX), fmt(addUsdc, 6));
   console.log('share after %s%% of staked LP  ->  their flow falls to ~%s XOM/day',
     (Number(SHARE_BPS) / 100).toFixed(2), Math.round(618000 * (Number(BPS - SHARE_BPS) / 10000)));
   console.log('USDC needed $%s  (plus a few cents of gas)', fmt(usdcNeeded, 6));
   console.log('pool after  %s XOM / $%s  price $%s', fmt(s.X + addX), fmt(s.Y + addUsdc, 6), priceOf(s.X + addX, s.Y + addUsdc).toExponential(4));
-  console.log('\nWARNING: this print is above the LFJ price. The USDC side is arbitrageable');
-  console.log('until LFJ is moved to the same print; the loss is capped at the USDC above.');
+  const l1P = priceOf(X0, Y0);
+  const lfj = await lfjPriceUsd();
+  console.log('');
+  if (lfj === null) {
+    console.log('L1 $%s | LFJ price unavailable', l1P.toExponential(4));
+  } else {
+    const ratio = l1P / lfj;
+    const rel = ratio >= 0.01 ? `${ratio.toFixed(2)}x` : `1/${Math.round(1 / ratio).toLocaleString('en-US')} of`;
+    console.log('L1 $%s  vs  LFJ $%s  (L1 is %s LFJ)', l1P.toExponential(4), lfj.toExponential(4), rel);
+    if (ratio > 2) console.log('ARB RISK: XOM is cheaper on LFJ. Your USDC here can be bought out until the prints meet.');
+    else if (ratio < 0.5) console.log('ARB RISK: XOM is cheaper HERE. Anyone can buy this pool for cents and dump it on LFJ — swap now.');
+    else console.log('The two prints agree; no arbitrage gap.');
+  }
+
+  if (PHASE !== 'swap' && !argv.includes('--any-price')) {
+    const liveP = priceOf(X0, Y0);
+    if (liveP < PRICE / 2 || liveP > PRICE * 2) {
+      console.error(`\nREFUSING: the pool prints $${liveP.toExponential(4)} but the target is $${PRICE}.`);
+      console.error('Run the swap phase first, or pass --any-price to deposit at the live ratio anyway.');
+      process.exit(4);
+    }
+  }
 
   if (!SEND) { console.log('\nDry run. Nothing signed.\n'); return; }
   const w = new Wallet('0x' + readFileSync(KEYFILE, 'utf8').trim().replace(/^0x/, ''), p);
