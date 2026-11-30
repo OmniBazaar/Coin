@@ -27,6 +27,7 @@ const SEND = argv.includes('--send');
 const ADDR = opt('--address', '');
 const PRICE = Number(opt('--price', '0.0001'));
 const SHARE_BPS = BigInt(opt('--share-bps', '9900'));
+const KEYFILE = opt('--key', 'omnirick.pk');
 const PHASE = opt('--phase', 'both'); // swap | deposit | both
 
 const I = {
@@ -98,7 +99,7 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
   console.log('until LFJ is moved to the same print; the loss is capped at the USDC above.');
 
   if (!SEND) { console.log('\nDry run. Nothing signed.\n'); return; }
-  const w = new Wallet('0x' + readFileSync('omnirick.pk', 'utf8').trim().replace(/^0x/, ''), p);
+  const w = new Wallet('0x' + readFileSync(KEYFILE, 'utf8').trim().replace(/^0x/, ''), p);
   console.log('\nsigner', w.address);
   const bal = await usdc.balanceOf(w.address);
   if (bal < usdcNeeded) { console.error(`Need $${fmt(usdcNeeded - bal, 6)} more BridgedUSDC on L1. Nothing sent.`); process.exit(3); }

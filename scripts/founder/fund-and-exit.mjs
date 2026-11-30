@@ -45,35 +45,35 @@ const I = {
 };
 
 const CHAINS = [
-  { key: 'l1', name: 'OmniCoin L1', id: 88008, rpc: 'https://rpc.omnicoin.net',
+  { key: 'l1', name: 'OmniCoin L1', id: 88008, rpcs: ['https://rpc.omnicoin.net'],
     pool: '0x3e3FB3416236fCab0dB9A45171c5532Aff665EC8',
     amm: '0xDca3809D05c9F00A18E60c2e1D6e113F91969748',
     pair: '0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5',
     xom: '0x1eE61487F08F715055358A1F020A86c9E571ED78',
     usdc: '0x81f4072fCca24d373FFCB34c248995DFC6c1219C',
     poolId: 6, gasCap: 1000000000000n, flatBuffer: 0n },
-  { key: 'ethereum', name: 'Ethereum', id: 1, rpc: 'https://ethereum-rpc.publicnode.com',
+  { key: 'ethereum', name: 'Ethereum', id: 1, rpcs: ['https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org', 'https://rpc.mevblocker.io'],
     pool: '0x4F1CbE46d42e2F880aE1aE8c091c9BA365bC0B33',
     amm: '0x958b07d5C302338C8302c6b5a1Bff49bbF9aa934',
     pair: '0x425DF6b845F24f96CBAf308B167A1a458102F648',
     xom: '0x2E37f5a6D09D575e287A742062DAfEeb1A0721a2',
     usdc: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
     poolId: 0, gasCap: 1000000000000000n, flatBuffer: 0n },
-  { key: 'arbitrum', name: 'Arbitrum', id: 42161, rpc: 'https://arbitrum-one-rpc.publicnode.com',
+  { key: 'arbitrum', name: 'Arbitrum', id: 42161, rpcs: ['https://arbitrum-one-rpc.publicnode.com', 'https://arb1.arbitrum.io/rpc', 'https://arbitrum.drpc.org'],
     pool: '0x9D4C97BF6C8064D32e8Fa9DEC5364ff2dC01aB7f',
     amm: '0x50356d70A06A8850D3F4b98b9cA92083dd97747B',
     pair: '0xb9b602d51e411cf9D65bD2CFF0528Fe8B8f484b2',
     xom: '0x79B7480feEb8fD4509993c78ef8DdE9786Fc9ded',
     usdc: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
     poolId: 0, gasCap: 300000000000000n, flatBuffer: 40000000000000n },
-  { key: 'base', name: 'Base', id: 8453, rpc: 'https://mainnet.base.org',
+  { key: 'base', name: 'Base', id: 8453, rpcs: ['https://mainnet.base.org', 'https://base.publicnode.com', 'https://base.drpc.org'],
     pool: '0xdB993473060739a523c5c3fdDCf8705BaF84a1DF',
     amm: '0x9D4C97BF6C8064D32e8Fa9DEC5364ff2dC01aB7f',
     pair: '0x8Bf4142F6C1B3F9938390658E1a73CC49139e336',
     xom: '0x79B7480feEb8fD4509993c78ef8DdE9786Fc9ded',
     usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
     poolId: 0, gasCap: 300000000000000n, flatBuffer: 40000000000000n },
-  { key: 'polygon', name: 'Polygon', id: 137, rpc: 'https://polygon-bor-rpc.publicnode.com',
+  { key: 'polygon', name: 'Polygon', id: 137, rpcs: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org', 'https://1rpc.io/matic'],
     pool: '0xdB993473060739a523c5c3fdDCf8705BaF84a1DF',
     amm: '0x9D4C97BF6C8064D32e8Fa9DEC5364ff2dC01aB7f',
     pair: '0x8Bf4142F6C1B3F9938390658E1a73CC49139e336',
@@ -121,8 +121,8 @@ function planOf(chain, g) {
   return txs;
 }
 
-async function run(chain, founderOrWallet) {
-  const provider = new JsonRpcProvider(chain.rpc, chain.id, { staticNetwork: true });
+async function run(chain, founderOrWallet, rpcUrl) {
+  const provider = new JsonRpcProvider(rpcUrl, chain.id, { staticNetwork: true });
   const founder = typeof founderOrWallet === 'string' ? founderOrWallet : founderOrWallet.address;
   const g = await gather(chain, founder, provider);
   const native = await provider.getBalance(founder);
@@ -132,14 +132,17 @@ async function run(chain, founderOrWallet) {
   const txs = planOf(chain, g);
   const totalGas = txs.reduce((a, t) => a + t.gas, 0n);
   const gasCost = totalGas * maxFee + chain.flatBuffer;
-  const need = gasCost > native ? gasCost - native : 0n;
+  // Already funded (within 10%)? Then do not top up: a retry after a partial
+  // run must not stall because president happens to hold no gas on this chain.
+  const alreadyFunded = native * 10n >= gasCost * 9n;
+  const need = alreadyFunded ? 0n : (gasCost > native ? gasCost - native : 0n);
   const fund = need > chain.gasCap ? chain.gasCap : need;
 
-  console.log(`\n[${chain.name}] native ${formatEther(native)} | maxFee ${formatUnits(maxFee, 'gwei')} gwei`);
+  console.log(`\n[${chain.name}] via ${rpcUrl} | native ${formatEther(native)} | maxFee ${formatUnits(maxFee, 'gwei')} gwei`);
   console.log(`   claim ${fmt(g.claim)} XOM | staked LP ${g.st[0]} | free LP ${g.lpFree}`);
   console.log(`   pair holds ${fmt(g.pairXom)} XOM / ${fmt(g.pairUsdc, 6)} USDC; this position would withdraw ${fmt(g.xomOut)} XOM + ${fmt(g.usdcOut, 6)} USDC`);
   console.log(`   plan ${txs.length} tx: ${txs.map(t => t.label).join(' -> ') || '(nothing)'} | gas ${totalGas}`);
-  console.log(`   gas cost ${formatEther(gasCost)} | need ${formatEther(need)} | fund ${formatEther(fund)}${need > chain.gasCap ? '   *** ABOVE CAP ***' : ''}`);
+  console.log(`   gas cost ${formatEther(gasCost)} | need ${formatEther(need)} | fund ${formatEther(fund)}${need > chain.gasCap ? '   *** ABOVE CAP ***' : ''}${alreadyFunded ? '   (already funded)' : ''}`);
   if (MAX_GWEI > 0 && Number(formatUnits(maxFee, 'gwei')) > MAX_GWEI) { console.log(`   SKIPPED: gas above --max-gwei ${MAX_GWEI}`); return null; }
   if (!SEND) return { name: chain.name, fund };
 
@@ -193,8 +196,12 @@ function fmt(v, d = 18) { return Number(formatUnits(v, d)).toLocaleString('en-US
   const list = CHAINS.filter(c => !ONLY || c.key === ONLY);
   const funds = [];
   for (const c of list) {
-    try { const r = await run(c, founder); if (r) funds.push(r); }
-    catch (e) { console.error(`[${c.name}] ERROR ${e.shortMessage || e.message}`); }
+    let done = false;
+    for (const rpc of c.rpcs) {
+      try { const r = await run(c, founder, rpc); if (r) funds.push(r); done = true; break; }
+      catch (e) { console.error(`[${c.name}] ${rpc} failed: ${e.shortMessage || e.message}`); }
+    }
+    if (!done) console.error(`[${c.name}] every RPC failed — position untouched, re-run later`);
   }
   if (!SEND) {
     console.log('\n--- funding that would be sent ---');
