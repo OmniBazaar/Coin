@@ -13,6 +13,7 @@
 import { readFileSync } from 'node:fs';
 import { JsonRpcProvider, Wallet, Contract, Interface, formatUnits, parseUnits } from 'ethers';
 
+const SCRIPT_VERSION = 'l1-reprice-and-stake 2026-11-30d (signer-bound writes)';
 const RPC = 'https://rpc.omnicoin.net', CHAIN_ID = 88008;
 const AMM = '0xDca3809D05c9F00A18E60c2e1D6e113F91969748';
 const PAIR = '0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5';
@@ -91,7 +92,8 @@ const priceOf = (X, Y) => Number(Y) * 1e12 / Number(X);   // USD per XOM
   const staked = (await pool.getUserStake(POOL_ID, '0xFc823A9414e8c218c1d625748036080886A7BebC'))[0]
     + (await pool.getUserStake(POOL_ID, '0xb824416Ded5E213725EC77779e90Ca362d069Afe'))[0];
 
-  console.log('\nnow: %s XOM / $%s  price $%s', fmt(X0), fmt(Y0, 6), priceOf(X0, Y0).toExponential(4));
+  console.log('\n[%s]', SCRIPT_VERSION);
+  console.log('now: %s XOM / $%s  price $%s', fmt(X0), fmt(Y0, 6), priceOf(X0, Y0).toExponential(4));
   console.log('staked LP (the two counterparties) %s of supply %s', staked.toString(), TS.toString());
 
   let lo = 1n, hi = 10n ** 8n;
