@@ -1079,7 +1079,9 @@ contract AMMPermissionless is IAMMPermissionless, ReentrancyGuard, ERC2771Contex
         uint256 amount0Min,
         uint256 amount1Min
     ) internal pure returns (uint256 amount0, uint256 amount1) {
-        if (reserve0 == 0 && reserve1 == 0) {
+        // Either side empty means "no ratio to preserve"; returning the
+        // desired amounts also avoids dividing by a zero reserve.
+        if (reserve0 == 0 || reserve1 == 0) {
             return (amount0Desired, amount1Desired);
         }
 

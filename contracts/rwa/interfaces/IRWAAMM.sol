@@ -343,29 +343,46 @@ interface IRWAAMM {
     // ========================================================================
 
     /**
-     * @notice Emergency pause (requires multi-sig)
+     * @notice Pause immediately with one guardian signature.
      * @param poolId Pool to pause (bytes32(0) for all)
      * @param reason Reason for pause
-     * @param signatures Multi-sig signatures
+     * @param guardian Guardian that signed
+     * @param deadline Signature expiry
+     * @param nonce Guardian nonce at signing time
+     * @param signature Signature from `guardian`
      */
     function emergencyPause(
         bytes32 poolId,
         string calldata reason,
-        bytes[] calldata signatures
+        address guardian,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata signature
     ) external;
 
     /**
-     * @notice Request an unpause; executable UNPAUSE_DELAY (12h) later.
-     * @param poolId Pool to unpause (bytes32(0) for all)
-     * @param signatures One guardian signature
+     * @notice Hook used by EmergencyGuardian.pauseContract().
+     */
+    function pause() external;
+
+    /**
+     * @notice Request an unpause; executable 12h later.
+     * @param poolId Pool to unpause
+     * @param guardian Guardian that signed
+     * @param deadline Signature expiry
+     * @param nonce Guardian nonce at signing time
+     * @param signature Signature from `guardian`
      */
     function requestUnpause(
         bytes32 poolId,
-        bytes[] calldata signatures
+        address guardian,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata signature
     ) external;
 
     /**
-     * @notice Execute a matured unpause request (permissionless).
+     * @notice Execute a matured or expired unpause (permissionless).
      * @param poolId Pool to unpause
      */
     function executeUnpause(bytes32 poolId) external;
@@ -390,8 +407,15 @@ interface IRWAAMM {
     function adminPause(bytes32 poolId, string calldata reason) external;
 
     /**
-     * @notice True when the pool (or the global flag for bytes32(0)) is paused.
+     * @notice True when the pool (or the global flag for bytes32(0)) is
+     *         paused and the pause has not expired.
      * @param poolId Pool to query
      */
     function isPaused(bytes32 poolId) external view returns (bool);
+
+    /**
+     * @notice Next nonce a guardian must sign over.
+     * @param guardian Guardian address
+     */
+    function guardianNonceOf(address guardian) external view returns (uint256);
 }

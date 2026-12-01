@@ -1,5 +1,6 @@
 const { expect } = require('chai');
 const { ethers } = require('hardhat');
+const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 /**
  * @title RWAAMM Test Suite
@@ -653,10 +654,18 @@ describe('RWAAMM Protocol', function () {
             ).to.be.revertedWithCustomError(amm, 'NotAdmin');
         });
 
-        it('Should refuse to execute an unpause that was never requested', async function () {
+        it('Should refuse to execute an unpause when nothing is paused', async function () {
             await expect(
                 amm.executeUnpause(ethers.ZeroHash),
-            ).to.be.revertedWithCustomError(amm, 'NoUnpauseRequest');
+            ).to.be.revertedWithCustomError(amm, 'NotPaused');
+        });
+
+        it('Should refuse to execute a pause with no matured request', async function () {
+            await amm.connect(user2).adminPause(ethers.ZeroHash, 'incident');
+            await expect(
+                amm.executeUnpause(ethers.ZeroHash),
+            ).to.be.revertedWithCustomError(amm, 'UnpauseNotReady');
+            await amm.connect(user2).adminUnpause(ethers.ZeroHash);
         });
 
         it('Should expose the 12-hour unpause delay', async function () {
@@ -1238,28 +1247,160 @@ describe('RWAAMM Protocol', function () {
             expect(swapEvent.args[3]).to.equal(SWAP_AMOUNT);
         });
 
-        it('Should emit EmergencyPaused event on global pause', async function () {
+        it('Should emit EmergencyPaused with the signing guardian', async function () {
             const poolId = ethers.ZeroHash;
             const reason = 'Security incident';
-            const nonce = await amm.emergencyNonce();
+            const signer = emergencySigners[0];
+            const nonce = await amm.guardianNonceOf(signer.address);
             const chainId = (await ethers.provider.getNetwork()).chainId;
             const ammAddr = await amm.getAddress();
+            const deadline = (await time.latest()) + 3600;
 
             const messageHash = ethers.solidityPackedKeccak256(
-                ['string', 'bytes32', 'string', 'uint256', 'uint256', 'address'],
-                ['PAUSE', poolId, reason, nonce, chainId, ammAddr],
+                ['string', 'bytes32', 'bytes32', 'uint256', 'uint256', 'uint256', 'address'],
+                ['PAUSE', poolId, ethers.keccak256(ethers.toUtf8Bytes(reason)),
+                 deadline, nonce, chainId, ammAddr],
             );
-            const ethHash = ethers.hashMessage(ethers.getBytes(messageHash));
-
-            const sigs = [];
-            for (let i = 0; i < 3; i++) {
-                const sig = await emergencySigners[i].signMessage(ethers.getBytes(messageHash));
-                sigs.push(sig);
-            }
+            const sig = await signer.signMessage(ethers.getBytes(messageHash));
 
             await expect(
-                amm.emergencyPause(poolId, reason, sigs)
-            ).to.emit(amm, 'EmergencyPaused');
+                amm.emergencyPause(poolId, reason, signer.address, deadline, nonce, sig)
+            ).to.emit(amm, 'EmergencyPaused').withArgs(poolId, signer.address, reason);
+
+            expect(await amm.isPaused(poolId)).to.be.true;
+            expect(await amm.guardianNonceOf(signer.address)).to.equal(nonce + 1n);
+        });
+
+        it('Should reject a replayed pause signature', async function () {
+            const poolId = ethers.ZeroHash;
+            const signer = emergencySigners[0];
+            const nonce = await amm.guardianNonceOf(signer.address);
+            const chainId = (await ethers.provider.getNetwork()).chainId;
+            const deadline = (await time.latest()) + 3600;
+            const messageHash = ethers.solidityPackedKeccak256(
+                ['string', 'bytes32', 'bytes32', 'uint256', 'uint256', 'uint256', 'address'],
+                ['PAUSE', poolId, ethers.keccak256(ethers.toUtf8Bytes('x')),
+                 deadline, nonce, chainId, await amm.getAddress()],
+            );
+            const sig = await signer.signMessage(ethers.getBytes(messageHash));
+
+            await amm.emergencyPause(poolId, 'x', signer.address, deadline, nonce, sig);
+            await amm.connect(user2).adminUnpause(poolId);
+            await expect(
+                amm.emergencyPause(poolId, 'x', signer.address, deadline, nonce, sig),
+            ).to.be.revertedWithCustomError(amm, 'InvalidNonce');
+        });
+
+    });
+
+    describe('Emergency state machine', function () {
+        async function sign(kind, poolId, signer, nonce, deadline, reason = 'x') {
+            const chainId = (await ethers.provider.getNetwork()).chainId;
+            const ammAddr = await amm.getAddress();
+            const h = kind === 'PAUSE'
+                ? ethers.solidityPackedKeccak256(
+                    ['string', 'bytes32', 'bytes32', 'uint256', 'uint256', 'uint256', 'address'],
+                    ['PAUSE', poolId, ethers.keccak256(ethers.toUtf8Bytes(reason)), deadline, nonce, chainId, ammAddr],
+                )
+                : ethers.solidityPackedKeccak256(
+                    ['string', 'bytes32', 'uint256', 'uint256', 'uint256', 'address'],
+                    ['UNPAUSE_REQUEST', poolId, deadline, nonce, chainId, ammAddr],
+                );
+            return signer.signMessage(ethers.getBytes(h));
+        }
+
+        it('should keep the exit open while globally paused', async function () {
+            const xomAddr = await xomToken.getAddress();
+            const rwaAddr = await rwaToken.getAddress();
+            const deadline = await futureDeadline();
+
+            await xomToken.connect(owner).approve(await amm.getAddress(), INITIAL_LIQUIDITY);
+            await rwaToken.connect(owner).approve(await amm.getAddress(), INITIAL_LIQUIDITY);
+            await amm.connect(owner).addLiquidity(
+                xomAddr, rwaAddr, INITIAL_LIQUIDITY, INITIAL_LIQUIDITY, 0n, 0n, deadline, ethers.ZeroAddress,
+            );
+
+            const poolAddr = await amm['getPool(address,address)'](xomAddr, rwaAddr);
+            const pool = await ethers.getContractAt('RWAPool', poolAddr);
+            const lp = await pool.balanceOf(owner.address);
+            // removeLiquidity pulls the LP through the AMM, so the AMM is the
+            // spender the LP token checks.
+            await pool.connect(owner).approve(await amm.getAddress(), lp);
+
+            await amm.connect(user2).adminPause(ethers.ZeroHash, 'incident');
+            await expect(
+                amm.connect(owner).swap(xomAddr, rwaAddr, SWAP_AMOUNT, 0n, deadline, ethers.ZeroAddress),
+            ).to.be.revertedWithCustomError(amm, 'GloballyPaused');
+
+            // Exits must still work.
+            await expect(
+                amm.connect(owner).removeLiquidity(
+                    xomAddr, rwaAddr, lp, 0n, 0n, deadline, ethers.ZeroAddress,
+                ),
+            ).to.emit(amm, 'LiquidityRemoved');
+        });
+
+        it('should enforce the 12-hour unpause delay exactly', async function () {
+            const signer = emergencySigners[0];
+            const deadline = (await time.latest()) + 7200;
+
+            const pauseSig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'incident');
+            await amm.emergencyPause(ethers.ZeroHash, 'incident', signer.address, deadline, 0n, pauseSig);
+
+            const reqSig = await sign('UNPAUSE_REQUEST', ethers.ZeroHash, signer, 1n, deadline);
+            await amm.requestUnpause(ethers.ZeroHash, signer.address, deadline, 1n, reqSig);
+
+            await time.increase(12 * 3600 - 60);
+            await expect(
+                amm.connect(user1).executeUnpause(ethers.ZeroHash),
+            ).to.be.revertedWithCustomError(amm, 'UnpauseNotReady');
+
+            await time.increase(120);
+            await expect(
+                amm.connect(user1).executeUnpause(ethers.ZeroHash),
+            ).to.emit(amm, 'EmergencyUnpaused');
+            expect(await amm.isPaused(ethers.ZeroHash)).to.be.false;
+        });
+
+        it('should refuse to overwrite a pending unpause request', async function () {
+            const signer = emergencySigners[0];
+            const deadline = (await time.latest()) + 7200;
+
+            const pauseSig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'incident');
+            await amm.emergencyPause(ethers.ZeroHash, 'incident', signer.address, deadline, 0n, pauseSig);
+
+            const reqSig = await sign('UNPAUSE_REQUEST', ethers.ZeroHash, signer, 1n, deadline);
+            await amm.requestUnpause(ethers.ZeroHash, signer.address, deadline, 1n, reqSig);
+
+            const reqSig2 = await sign('UNPAUSE_REQUEST', ethers.ZeroHash, signer, 2n, deadline);
+            await expect(
+                amm.requestUnpause(ethers.ZeroHash, signer.address, deadline, 2n, reqSig2),
+            ).to.be.revertedWithCustomError(amm, 'UnpauseAlreadyRequested');
+        });
+
+        it('should expire a guardian pause after MAX_PAUSE_DURATION', async function () {
+            const signer = emergencySigners[0];
+            const deadline = (await time.latest()) + 7200;
+
+            const sig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'incident');
+            await amm.emergencyPause(ethers.ZeroHash, 'incident', signer.address, deadline, 0n, sig);
+            expect(await amm.isPaused(ethers.ZeroHash)).to.be.true;
+
+            await time.increase(7 * 24 * 3600 + 1);
+            expect(await amm.isPaused(ethers.ZeroHash)).to.be.false;
+            await expect(amm.connect(user1).executeUnpause(ethers.ZeroHash))
+                .to.emit(amm, 'EmergencyUnpaused');
+        });
+
+        it('should not accept a signature signed for another pool', async function () {
+            const signer = emergencySigners[0];
+            const deadline = (await time.latest()) + 7200;
+            const sig = await sign('PAUSE', ethers.keccak256(ethers.toUtf8Bytes('A')), signer, 0n, deadline);
+            await expect(
+                amm.emergencyPause(
+                    ethers.keccak256(ethers.toUtf8Bytes('B')), 'x', signer.address, deadline, 0n, sig,
+                ),
+            ).to.be.revertedWithCustomError(amm, 'InvalidSignature');
         });
     });
 
@@ -1375,8 +1516,8 @@ describe('RWAAMM Protocol', function () {
             expect(await amm.isGloballyPaused()).to.be.false;
         });
 
-        it('Should return initial nonce of 0', async function () {
-            expect(await amm.emergencyNonce()).to.equal(0n);
+        it('Should return initial guardian nonce of 0', async function () {
+            expect(await amm.guardianNonceOf(owner.address)).to.equal(0n);
         });
 
         it('Should return MINIMUM_LIQUIDITY constant as 1000', async function () {

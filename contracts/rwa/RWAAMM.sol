@@ -4,7 +4,7 @@ pragma solidity 0.8.24;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {ERC2771Context} from
     "@openzeppelin/contracts/metatx/ERC2771Context.sol";
@@ -27,7 +27,9 @@ import {RWAPool} from "./RWAPool.sol";
  * - Support for ERC-20, ERC-3643, ERC-1400, ERC-4626 tokens
  * - Built-in protocol fee (0.30%, immutable)
  * - Compliance oracle integration
- * - Emergency pause ONLY by multi-sig (3-of-N threshold via EmergencyGuardian)
+ * - Pause is immediate for any one EmergencyGuardian signer; unpause takes
+ *   12 hours via requestUnpause -> executeUnpause. Pool creators are
+ *   governed by ADMIN (the timelock). Exits are never pausable.
  *
  * Fee Model:
  *   The protocol charges a flat 0.30% fee on every swap, deducted upfront
@@ -77,7 +79,6 @@ import {RWAPool} from "./RWAPool.sol";
  */
 contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     using SafeERC20 for IERC20;
-    using ECDSA for bytes32;
     using MessageHashUtils for bytes32;
 
     // ========================================================================
@@ -114,6 +115,15 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     ///      immediately, but reaching ADMIN already costs a full timelock
     ///      cycle, so it can never be faster than this window.
     uint256 public constant UNPAUSE_DELAY = 12 hours;
+
+    /// @notice A guardian pause expires on its own after this long, so no
+    ///         single key can hold the protocol paused forever.
+    uint256 public constant MAX_PAUSE_DURATION = 7 days;
+
+    /// @notice A guardian cannot start a new pause until this long after
+    ///         the previous one ended, which caps sustained griefing to
+    ///         MAX_PAUSE_DURATION on / GUARDIAN_PAUSE_COOLDOWN off.
+    uint256 public constant GUARDIAN_PAUSE_COOLDOWN = 24 hours;
 
     // ========================================================================
     // IMMUTABLE STATE (SET AT DEPLOYMENT)
@@ -164,14 +174,20 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     ///         meaning the global pause.
     mapping(bytes32 => uint256) public unpauseEta;
 
-    /// @notice Nonce for unpause requests (separate from pause so a pause
-    ///         and an unpause request can be prepared at the same time)
-    uint256 private _unpauseRequestNonce;
+    /// @notice Per-guardian nonce for pause and unpause-request signatures.
+    ///         Per-signer so one guardian cannot invalidate another's
+    ///         already-signed payload by consuming a shared counter.
+    mapping(address => uint256) public guardianNonce;
 
-    /// @notice Nonce for pause/unpause operations (replay protection)
-    /// @dev Audit fix M-02: Separated from pool-creator nonce so that
-    ///      concurrent multi-sig operations do not block each other.
-    uint256 private _emergencyNonce;
+    /// @notice When the current pause began (0 = not paused)
+    mapping(bytes32 => uint256) public pauseStartedAt;
+
+    /// @notice When the current pause expires on its own. 0 = governance
+    ///         pause with no expiry. Guardian pauses always expire.
+    mapping(bytes32 => uint256) public pauseExpiry;
+
+    /// @notice When the last pause ended, used to rate-limit guardian pauses
+    mapping(bytes32 => uint256) public lastPauseEndedAt;
 
     /// @notice Array of all pool IDs
     bytes32[] private _allPoolIds;
@@ -208,7 +224,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     error UnauthorizedSigner(address signer);
 
     /// @notice Thrown when duplicate signature detected
-    error DuplicateSignature(address signer);
 
     /// @notice Thrown when nonce is invalid
     error InvalidNonce(uint256 expected, uint256 provided);
@@ -216,7 +231,12 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     /// @notice Thrown when caller lacks the pool creator role
     error NotPoolCreator();
     error NotAdmin();
+    error NotGuardian(address caller);
     error GuardianNotContract();
+    error SignatureExpired(uint256 deadline);
+    error AlreadyPaused(bytes32 poolId);
+    error NotPaused(bytes32 poolId);
+    error PauseCooldown(uint256 allowedAt);
     error NoUnpauseRequest();
     error UnpauseNotReady(uint256 executableAt);
     error UnpauseAlreadyRequested(uint256 executableAt);
@@ -344,19 +364,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     }
 
     /**
-     * @notice Ensure specific pool is not paused
-     * @param poolId Pool identifier
-     */
-    modifier whenPoolNotPaused(bytes32 poolId) {
-        if (_poolPaused[poolId]) revert PoolPaused(poolId);
-        _;
-    }
-
-    // ========================================================================
-    // VIEW FUNCTIONS
-    // ========================================================================
-
-    /**
      * @inheritdoc IRWAAMM
      */
     function protocolFeeBps() external pure override returns (uint256) {
@@ -380,7 +387,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
             reserve1: reserve1,
             totalLiquidity: IERC20(poolAddr).totalSupply(),
             lastUpdateTimestamp: block.timestamp, // solhint-disable-line not-rely-on-time
-            status: _poolPaused[poolId] ? PoolStatus.PAUSED : PoolStatus.ACTIVE,
+            status: (_globalPause || _poolPaused[poolId]) ? PoolStatus.PAUSED : PoolStatus.ACTIVE,
             complianceRequired: _poolComplianceRequired[poolId]
         });
     }
@@ -489,21 +496,13 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     }
 
     /**
-     * @notice Get current emergency pause/unpause nonce
-     * @dev Audit fix M-02: This nonce is used only for
-     *      emergencyPause() and emergencyUnpause() operations.
+     * @notice Get the nonce a guardian must sign over for the next
+     *         pause or unpause request.
+     * @param guardian Guardian address
      * @return Current nonce value
      */
-    function emergencyNonce() external view returns (uint256) {
-        return _emergencyNonce;
-    }
-
-    /**
-     * @notice Get the current unpause-request nonce
-     * @return Current nonce value
-     */
-    function unpauseRequestNonce() external view returns (uint256) {
-        return _unpauseRequestNonce;
+    function guardianNonceOf(address guardian) external view returns (uint256) {
+        return guardianNonce[guardian];
     }
 
     // ========================================================================
@@ -800,13 +799,14 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         address onBehalfOf
     ) external override
         nonReentrant
-        whenNotPaused
         checkDeadline(deadline)
         returns (
             uint256 amount0,
             uint256 amount1
         )
     {
+        // Deliberately NOT whenNotPaused: a pause must never trap LP
+        // principal. Exits stay open in every pause state.
         address caller = _msgSender();
         address complianceTarget = _resolveComplianceTarget(
             caller, onBehalfOf
@@ -865,9 +865,11 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     /// @notice Emitted when an unpause has been requested and is maturing
     /// @param poolId Pool whose unpause was requested
     /// @param executableAt Timestamp after which executeUnpause will work
+    /// @param guardian Guardian whose signature started the clock
     event UnpauseRequested(
         bytes32 indexed poolId,
-        uint256 indexed executableAt
+        uint256 indexed executableAt,
+        address indexed guardian
     );
 
     /// @notice Emitted when a pending unpause request is cancelled
@@ -904,70 +906,110 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     }
 
     // ========================================================================
-    // EMERGENCY FUNCTIONS (MULTI-SIG REQUIRED)
+    // EMERGENCY FUNCTIONS
     // ========================================================================
 
     /**
-     * @inheritdoc IRWAAMM
+     * @notice Pause immediately with one guardian signature.
+     * @dev The signature covers a per-guardian nonce and a deadline, so it
+     *      cannot be replayed, cannot be invalidated by another guardian's
+     *      transaction, and cannot be re-used after the deadline. Guardian
+     *      pauses expire after MAX_PAUSE_DURATION; the cooldown after an
+     *      expiry caps sustained griefing.
+     * @param poolId Pool to pause (bytes32(0) = global)
+     * @param reason Free-text reason, emitted in the event
+     * @param guardian Guardian address that signed
+     * @param deadline Signature expiry (unix seconds)
+     * @param nonce guardianNonce(guardian) at signing time
+     * @param signature EIP-191 or EIP-1271 signature from `guardian`
      */
     function emergencyPause(
         bytes32 poolId,
         string calldata reason,
-        bytes[] calldata signatures
-    ) external override {
-        // Verify multi-sig
-        bytes32 messageHash = keccak256(abi.encodePacked(
+        address guardian,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata signature
+    ) external {
+        bytes32 digest = keccak256(abi.encodePacked(
             "PAUSE",
             poolId,
-            reason,
-            _emergencyNonce,
+            keccak256(bytes(reason)),
+            deadline,
+            nonce,
             block.chainid,
             address(this)
         ));
+        _verifyGuardian(digest, guardian, deadline, nonce, signature);
 
-        _verifyMultiSig(messageHash, signatures);
+        _requireRealPool(poolId);
+        if (_isPaused(poolId)) revert AlreadyPaused(poolId);
+        // solhint-disable-next-line not-rely-on-time
+        uint256 cooldownEnd = lastPauseEndedAt[poolId] + GUARDIAN_PAUSE_COOLDOWN;
+        // solhint-disable-next-line not-rely-on-time
+        if (block.timestamp < cooldownEnd) revert PauseCooldown(cooldownEnd);
 
-        // Increment nonce for replay protection
-        ++_emergencyNonce;
+        _applyPause(poolId, reason, guardian, true);
+    }
 
-        _applyPause(poolId, reason);
+    /**
+     * @notice Pause hook for the EmergencyGuardian contract.
+     * @dev EmergencyGuardian.pauseContract() calls `pause()` on registered
+     *      targets, so a single guardian can halt the AMM in one transaction
+     *      without preparing a signature. Same expiry and cooldown rules.
+     */
+    function pause() external {
+        if (msg.sender != address(EMERGENCY_GUARDIAN)) revert NotGuardian(msg.sender);
+        if (_isPaused(bytes32(0))) revert AlreadyPaused(bytes32(0));
+        // solhint-disable-next-line not-rely-on-time
+        uint256 cooldownEnd = lastPauseEndedAt[bytes32(0)] + GUARDIAN_PAUSE_COOLDOWN;
+        // solhint-disable-next-line not-rely-on-time
+        if (block.timestamp < cooldownEnd) revert PauseCooldown(cooldownEnd);
+        _applyPause(bytes32(0), "guardian", msg.sender, true);
     }
 
     /**
      * @notice Request an unpause. Matures after UNPAUSE_DELAY (12 hours).
-     * @dev One guardian signature is enough to start the clock, so a single
-     *      compromised key can neither hold a pause forever nor lift one
-     *      instantly. Re-requesting an already matured request is a no-op.
-     * @param poolId Pool to unpause (bytes32(0) = global pause)
-     * @param signatures One guardian signature over the request digest
+     * @dev Refuses to overwrite a pending request, so no guardian can push
+     *      the clock back and hold a pause indefinitely.
+     * @param poolId Pool to unpause
+     * @param guardian Guardian address that signed
+     * @param deadline Signature expiry (unix seconds)
+     * @param nonce guardianNonce(guardian) at signing time
+     * @param signature Signature from `guardian`
      */
     function requestUnpause(
         bytes32 poolId,
-        bytes[] calldata signatures
+        address guardian,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata signature
     ) external {
-        bytes32 messageHash = keccak256(abi.encodePacked(
+        bytes32 digest = keccak256(abi.encodePacked(
             "UNPAUSE_REQUEST",
             poolId,
-            _unpauseRequestNonce,
+            deadline,
+            nonce,
             block.chainid,
             address(this)
         ));
+        _verifyGuardian(digest, guardian, deadline, nonce, signature);
 
-        _verifyMultiSig(messageHash, signatures);
-        ++_unpauseRequestNonce;
+        _requireRealPool(poolId);
+        if (!_isPaused(poolId)) revert NotPaused(poolId);
+
+        uint256 existing = unpauseEta[poolId];
+        if (existing != 0) revert UnpauseAlreadyRequested(existing);
 
         // solhint-disable-next-line not-rely-on-time
         uint256 eta = block.timestamp + UNPAUSE_DELAY;
         unpauseEta[poolId] = eta;
 
-        emit UnpauseRequested(poolId, eta);
+        emit UnpauseRequested(poolId, eta, guardian);
     }
 
     /**
-     * @notice Cancel a pending unpause request
-     * @dev ADMIN only. A guardian that pauses can also re-pause at any
-     *      time, which clears the request, so this is a convenience for
-     *      governance rather than the primary defence.
+     * @notice Cancel a pending unpause request (ADMIN only).
      * @param poolId Pool whose request is cancelled
      */
     function cancelUnpause(bytes32 poolId) external onlyAdmin {
@@ -976,16 +1018,24 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     }
 
     /**
-     * @notice Execute a matured unpause request. Permissionless.
+     * @notice Execute an unpause. Permissionless once either the 12-hour
+     *         request has matured or the guardian pause has expired.
      * @param poolId Pool to unpause
      */
     function executeUnpause(bytes32 poolId) external {
-        uint256 eta = unpauseEta[poolId];
-        if (eta == 0) revert NoUnpauseRequest();
-        // solhint-disable-next-line not-rely-on-time
-        if (block.timestamp < eta) revert UnpauseNotReady(eta);
+        if (!_rawPaused(poolId)) revert NotPaused(poolId);
 
-        delete unpauseEta[poolId];
+        uint256 eta = unpauseEta[poolId];
+        uint256 expiry = pauseExpiry[poolId];
+
+        // solhint-disable-next-line not-rely-on-time, gas-strict-inequalities
+        bool matured = eta != 0 && block.timestamp >= eta;
+        // solhint-disable-next-line not-rely-on-time, gas-strict-inequalities
+        bool expired = expiry != 0 && block.timestamp >= expiry;
+        if (!matured && !expired) {
+            revert UnpauseNotReady(eta == 0 ? expiry : eta);
+        }
+
         _applyUnpause(poolId);
     }
 
@@ -995,33 +1045,62 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      * @param poolId Pool to unpause
      */
     function adminUnpause(bytes32 poolId) external onlyAdmin {
-        delete unpauseEta[poolId];
+        if (!_rawPaused(poolId)) revert NotPaused(poolId);
         _applyUnpause(poolId);
     }
 
     /**
-     * @notice Governance pause, immediate.
+     * @notice Governance pause, immediate and without expiry.
      * @param poolId Pool to pause (bytes32(0) = global pause)
      * @param reason Free-text reason, emitted in the pause event
      */
     function adminPause(bytes32 poolId, string calldata reason) external onlyAdmin {
-        _applyPause(poolId, reason);
+        if (_isPaused(poolId)) revert AlreadyPaused(poolId);
+        _applyPause(poolId, reason, _msgSender(), false);
     }
 
-    /// @notice True when the given pool (or the global flag) is paused
-    /// @param poolId Pool to query (bytes32(0) = global pause)
+    /**
+     * @notice True when the pool (or the global flag) is paused and the
+     *         pause has not expired.
+     * @param poolId Pool to query (bytes32(0) = global pause)
+     */
     function isPaused(bytes32 poolId) external view returns (bool) {
+        return _isPaused(poolId);
+    }
+
+    function _rawPaused(bytes32 poolId) private view returns (bool) {
         return poolId == bytes32(0) ? _globalPause : _poolPaused[poolId];
     }
 
-    function _applyPause(bytes32 poolId, string memory reason) private {
+    function _isPaused(bytes32 poolId) private view returns (bool) {
+        if (poolId == bytes32(0)) {
+            if (!_globalPause) return false;
+        } else if (!_poolPaused[poolId]) {
+            return false;
+        }
+        uint256 expiry = pauseExpiry[poolId];
+        // solhint-disable-next-line not-rely-on-time
+        return expiry == 0 || block.timestamp < expiry;
+    }
+
+    function _applyPause(
+        bytes32 poolId,
+        string memory reason,
+        address authorizedBy,
+        bool byGuardian
+    ) private {
         if (poolId == bytes32(0)) {
             _globalPause = true;
         } else {
             _poolPaused[poolId] = true;
         }
+        // solhint-disable-next-line not-rely-on-time
+        pauseStartedAt[poolId] = block.timestamp;
+        // solhint-disable-next-line not-rely-on-time
+        pauseExpiry[poolId] = byGuardian ? block.timestamp + MAX_PAUSE_DURATION : 0;
         delete unpauseEta[poolId];
-        emit EmergencyPaused(poolId, _msgSender(), reason);
+
+        emit EmergencyPaused(poolId, authorizedBy, reason);
     }
 
     function _applyUnpause(bytes32 poolId) private {
@@ -1030,55 +1109,56 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         } else {
             _poolPaused[poolId] = false;
         }
+        delete pauseStartedAt[poolId];
+        delete pauseExpiry[poolId];
+        delete unpauseEta[poolId];
+        // solhint-disable-next-line not-rely-on-time
+        lastPauseEndedAt[poolId] = block.timestamp;
+
         emit EmergencyUnpaused(poolId, _msgSender());
     }
 
-    // ========================================================================
-    // INTERNAL FUNCTIONS
-    // ========================================================================
-
-    /**
-     * @notice Verify multi-sig signatures
-     * @param messageHash Hash of the message to verify
-     * @param signatures Array of signatures
-     */
-    function _verifyMultiSig(
-        bytes32 messageHash,
-        bytes[] calldata signatures
-    ) internal view {
-        if (signatures.length < PAUSE_THRESHOLD) {
-            revert InsufficientSignatures(PAUSE_THRESHOLD, signatures.length);
-        }
-
-        bytes32 ethSignedHash = messageHash.toEthSignedMessageHash();
-        address[] memory signers = new address[](signatures.length);
-
-        for (uint256 i = 0; i < signatures.length; ++i) {
-            address signer = ethSignedHash.recover(signatures[i]);
-
-            // Check if signer is authorized (check each signer individually)
-            bool isAuthorized = _isEmergencySigner(signer);
-            if (!isAuthorized) revert UnauthorizedSigner(signer);
-
-            // Check for duplicate signatures
-            for (uint256 k = 0; k < i; ++k) {
-                if (signers[k] == signer) revert DuplicateSignature(signer);
-            }
-
-            signers[i] = signer;
+    function _requireRealPool(bytes32 poolId) private view {
+        if (poolId != bytes32(0) && _pools[poolId] == address(0)) {
+            revert PoolNotFound(poolId);
         }
     }
 
     /**
-     * @notice Check if address is an emergency signer
-     * @dev Delegates to EmergencyGuardian.isGuardian() so that the
-     *      guardian set can be rotated via timelock governance without
-     *      redeploying this immutable AMM contract.
-     * @param signer Address to check
-     * @return True if signer is an active guardian
+     * @notice Verify one guardian signature and consume their nonce.
+     * @param digest Digest the signer approved
+     * @param guardian Guardian that signed
+     * @param deadline Signature expiry
+     * @param nonce Guardian nonce at signing time
+     * @param signature Signature from `guardian`
      */
-    function _isEmergencySigner(address signer) internal view returns (bool) {
-        return EMERGENCY_GUARDIAN.isGuardian(signer);
+    function _verifyGuardian(
+        bytes32 digest,
+        address guardian,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata signature
+    ) private {
+        if (guardian == address(0)) revert ZeroAddress();
+        // solhint-disable-next-line not-rely-on-time
+        if (block.timestamp > deadline) revert SignatureExpired(deadline);
+
+        uint256 expected = guardianNonce[guardian];
+        if (nonce != expected) revert InvalidNonce(expected, nonce);
+
+        if (!EMERGENCY_GUARDIAN.isGuardian(guardian)) {
+            revert UnauthorizedSigner(guardian);
+        }
+
+        if (!SignatureChecker.isValidSignatureNow(
+            guardian,
+            MessageHashUtils.toEthSignedMessageHash(digest),
+            signature
+        )) {
+            revert InvalidSignature(guardian);
+        }
+
+        guardianNonce[guardian] = nonce + 1;
     }
 
     /**
