@@ -365,6 +365,30 @@ interface IRWAAMM {
     function pause() external;
 
     /**
+     * @notice Extend a guardian pause with two distinct guardian signatures.
+     * @param poolId Pool (bytes32(0) for all)
+     * @param first First guardian
+     * @param firstDeadline Deadline for the first signature
+     * @param firstNonce Nonce for the first guardian
+     * @param firstSignature First signature
+     * @param second Second guardian (must differ)
+     * @param secondDeadline Deadline for the second signature
+     * @param secondNonce Nonce for the second guardian
+     * @param secondSignature Second signature
+     */
+    function extendPause(
+        bytes32 poolId,
+        address first,
+        uint256 firstDeadline,
+        uint256 firstNonce,
+        bytes calldata firstSignature,
+        address second,
+        uint256 secondDeadline,
+        uint256 secondNonce,
+        bytes calldata secondSignature
+    ) external;
+
+    /**
      * @notice Request an unpause; executable 12h later.
      * @param poolId Pool to unpause
      * @param guardian Guardian that signed

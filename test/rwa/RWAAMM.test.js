@@ -1290,6 +1290,16 @@ describe('RWAAMM Protocol', function () {
     });
 
     describe('Emergency state machine', function () {
+        beforeEach(async function () {
+            const deadline = await futureDeadline();
+            await xomToken.connect(owner).approve(await amm.getAddress(), INITIAL_LIQUIDITY);
+            await rwaToken.connect(owner).approve(await amm.getAddress(), INITIAL_LIQUIDITY);
+            await amm.connect(owner).addLiquidity(
+                await xomToken.getAddress(), await rwaToken.getAddress(),
+                INITIAL_LIQUIDITY, INITIAL_LIQUIDITY, 0n, 0n, deadline, ethers.ZeroAddress,
+            );
+        });
+
         async function sign(kind, poolId, signer, nonce, deadline, reason = 'x') {
             const chainId = (await ethers.provider.getNetwork()).chainId;
             const ammAddr = await amm.getAddress();
@@ -1300,7 +1310,7 @@ describe('RWAAMM Protocol', function () {
                 )
                 : ethers.solidityPackedKeccak256(
                     ['string', 'bytes32', 'uint256', 'uint256', 'uint256', 'address'],
-                    ['UNPAUSE_REQUEST', poolId, deadline, nonce, chainId, ammAddr],
+                    [kind, poolId, deadline, nonce, chainId, ammAddr],
                 );
             return signer.signMessage(ethers.getBytes(h));
         }
@@ -1309,12 +1319,6 @@ describe('RWAAMM Protocol', function () {
             const xomAddr = await xomToken.getAddress();
             const rwaAddr = await rwaToken.getAddress();
             const deadline = await futureDeadline();
-
-            await xomToken.connect(owner).approve(await amm.getAddress(), INITIAL_LIQUIDITY);
-            await rwaToken.connect(owner).approve(await amm.getAddress(), INITIAL_LIQUIDITY);
-            await amm.connect(owner).addLiquidity(
-                xomAddr, rwaAddr, INITIAL_LIQUIDITY, INITIAL_LIQUIDITY, 0n, 0n, deadline, ethers.ZeroAddress,
-            );
 
             const poolAddr = await amm['getPool(address,address)'](xomAddr, rwaAddr);
             const pool = await ethers.getContractAt('RWAPool', poolAddr);
@@ -1384,13 +1388,14 @@ describe('RWAAMM Protocol', function () {
 
             await time.increase(24 * 3600 + 1);
             expect(await amm.isPaused(ethers.ZeroHash)).to.be.false;
-            // Enforcement agrees with the view: a swap is no longer blocked.
+            // Enforcement agrees with the view: the swap actually executes.
+            await xomToken.connect(user1).approve(await amm.getAddress(), SWAP_AMOUNT);
             await expect(
                 amm.connect(user1).swap(
                     await xomToken.getAddress(), await rwaToken.getAddress(),
                     SWAP_AMOUNT, 0n, await futureDeadline(), ethers.ZeroAddress,
                 ),
-            ).to.not.be.revertedWithCustomError(amm, 'GloballyPaused');
+            ).to.emit(amm, 'Swap');
             await expect(amm.connect(user1).executeUnpause(ethers.ZeroHash))
                 .to.emit(amm, 'EmergencyUnpaused');
 
@@ -1427,6 +1432,32 @@ describe('RWAAMM Protocol', function () {
             await expect(
                 amm.emergencyPause(ethers.ZeroHash, 'x', signer.address, deadline, 0n, sig),
             ).to.be.revertedWithCustomError(amm, 'SignatureExpired');
+        });
+
+        it('should let two guardians extend a live pause', async function () {
+            const [g1, g2] = emergencySigners;
+            const d1 = (await time.latest()) + 3500;
+            const sig = await sign('PAUSE', ethers.ZeroHash, g1, 0n, d1, 'x');
+            await amm.emergencyPause(ethers.ZeroHash, 'x', g1.address, d1, 0n, sig);
+
+            const before = await amm.pauseExpiry(ethers.ZeroHash);
+            const e1 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g1, 1n, d1);
+            const e2 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g2, 0n, d1);
+            await amm.extendPause(ethers.ZeroHash, g1.address, d1, 1n, e1, g2.address, d1, 0n, e2);
+
+            expect(await amm.pauseExpiry(ethers.ZeroHash)).to.be.gt(before);
+        });
+
+        it('should refuse an extension signed by the same guardian twice', async function () {
+            const [g1] = emergencySigners;
+            const d1 = (await time.latest()) + 3500;
+            const sig = await sign('PAUSE', ethers.ZeroHash, g1, 0n, d1, 'x');
+            await amm.emergencyPause(ethers.ZeroHash, 'x', g1.address, d1, 0n, sig);
+            const e1 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g1, 1n, d1);
+            const e2 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g1, 2n, d1);
+            await expect(
+                amm.extendPause(ethers.ZeroHash, g1.address, d1, 1n, e1, g1.address, d1, 2n, e2),
+            ).to.be.revertedWithCustomError(amm, 'DuplicateSignature');
         });
 
         it('should not accept a signature signed for another pool', async function () {
@@ -1563,7 +1594,7 @@ describe('RWAAMM Protocol', function () {
 
         it('Should expose a one-day maximum guardian pause', async function () {
             expect(await amm.MAX_PAUSE_DURATION()).to.equal(24n * 60n * 60n);
-            expect(await amm.GUARDIAN_PAUSE_COOLDOWN()).to.equal(7n * 24n * 60n * 60n);
+            expect(await amm.GUARDIAN_PAUSE_COOLDOWN()).to.equal(72n * 60n * 60n);
         });
 
         it('Should return EMERGENCY_GUARDIAN address', async function () {
