@@ -991,6 +991,13 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      *      a timelock operation (3-of-5 in EmergencyGuardian). Only a live
      *      pause may be extended, so the cooldown between episodes is not
      *      bypassable, and the total is capped at MAX_TOTAL_PAUSE.
+     *
+     *      Limit worth stating plainly: an unpause request needs ONE
+     *      guardian and matures in 12 hours, and anyone may execute it. A
+     *      single guardian who wants the market open therefore caps any
+     *      halt at roughly one request cycle, no matter how many others
+     *      sign extensions. The 30-day cap only binds when the guardian set
+     *      agrees; the runbook must include watching the pending eta.
      * @param poolId Pool (bytes32(0) = global)
      * @param newExpiry The expiry the signers are authorising
      * @param first First guardian and its deadline, nonce, signature
@@ -1184,7 +1191,11 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         }
         // solhint-disable-next-line not-rely-on-time
         pauseExpiry[poolId] = byGuardian ? block.timestamp + MAX_PAUSE_DURATION : 0;
-        if (byGuardian && pauseStartedAt[poolId] == 0) {
+        if (byGuardian) {
+            // Every guardian pause that reaches this point is a new episode:
+            // _requireGuardianCanPause has already rejected a live pause, so
+            // the 30-day extension budget restarts here rather than being
+            // inherited from a long-lapsed one.
             // solhint-disable-next-line not-rely-on-time
             pauseStartedAt[poolId] = block.timestamp;
         }

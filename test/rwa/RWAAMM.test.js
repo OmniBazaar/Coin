@@ -1503,6 +1503,26 @@ describe('RWAAMM Protocol', function () {
             ).to.be.revertedWithCustomError(amm, 'NotGuardianPause');
         });
 
+        it('should restart the extension budget on a new episode after a lapse', async function () {
+            const [g1, g2, g3] = emergencySigners;
+            const d1 = (await time.latest()) + 3500;
+            const sig = await sign('PAUSE', ethers.ZeroHash, g1, 0n, d1, 'first');
+            await amm.emergencyPause(ethers.ZeroHash, 'first', g1.address, d1, 0n, sig);
+
+            // Let it lapse with NO cleanup, then wait out the cooldown.
+            await time.increase(24 * 3600 + 72 * 3600 + 60);
+            const d2 = (await time.latest()) + 3500;
+            const sig2 = await sign('PAUSE', ethers.ZeroHash, g1, 1n, d2, 'second');
+            await amm.emergencyPause(ethers.ZeroHash, 'second', g1.address, d2, 1n, sig2);
+
+            const started = await amm.pauseStartedAt(ethers.ZeroHash);
+            expect(started).to.equal(BigInt(await time.latest()));
+
+            const expiry = await amm.pauseExpiry(ethers.ZeroHash);
+            await expect(extendWith(ethers.ZeroHash, expiry + 24n * 3600n, g1, g2, g3))
+                .to.emit(amm, 'PauseExtended');
+        });
+
         it('should cap extensions at MAX_TOTAL_PAUSE', async function () {
             const [g1, g2, g3] = emergencySigners;
             const d1 = (await time.latest()) + 3500;
