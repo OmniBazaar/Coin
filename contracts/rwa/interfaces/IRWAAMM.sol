@@ -355,12 +355,43 @@ interface IRWAAMM {
     ) external;
 
     /**
-     * @notice Emergency unpause (requires multi-sig)
+     * @notice Request an unpause; executable UNPAUSE_DELAY (12h) later.
      * @param poolId Pool to unpause (bytes32(0) for all)
-     * @param signatures Multi-sig signatures
+     * @param signatures One guardian signature
      */
-    function emergencyUnpause(
+    function requestUnpause(
         bytes32 poolId,
         bytes[] calldata signatures
     ) external;
+
+    /**
+     * @notice Execute a matured unpause request (permissionless).
+     * @param poolId Pool to unpause
+     */
+    function executeUnpause(bytes32 poolId) external;
+
+    /**
+     * @notice Cancel a pending unpause request (ADMIN only).
+     * @param poolId Pool whose request is cancelled
+     */
+    function cancelUnpause(bytes32 poolId) external;
+
+    /**
+     * @notice Governance unpause (ADMIN only, immediate).
+     * @param poolId Pool to unpause
+     */
+    function adminUnpause(bytes32 poolId) external;
+
+    /**
+     * @notice Governance pause (ADMIN only, immediate).
+     * @param poolId Pool to pause (bytes32(0) for all)
+     * @param reason Reason for pause
+     */
+    function adminPause(bytes32 poolId, string calldata reason) external;
+
+    /**
+     * @notice True when the pool (or the global flag for bytes32(0)) is paused.
+     * @param poolId Pool to query
+     */
+    function isPaused(bytes32 poolId) external view returns (bool);
 }

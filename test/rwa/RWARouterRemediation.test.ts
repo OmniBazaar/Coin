@@ -94,6 +94,7 @@ describe("RWARouter + RWAAMM remediation (2026-08-04 audit fixes)", function () 
     const RWAAMM = await ethers.getContractFactory("RWAAMM");
     amm = await RWAAMM.deploy(
       await emergencyGuardian.getAddress(),
+      await (await ethers.getSigners())[1].getAddress(),
       feeVault.address,
       await tokenA.getAddress(),
       await complianceOracle.getAddress(),
@@ -101,6 +102,7 @@ describe("RWARouter + RWAAMM remediation (2026-08-04 audit fixes)", function () 
       [futureRouterAddress]
     );
     await amm.waitForDeployment();
+    await amm.connect(signers[1]).setPoolCreator(signers[0].address, true);
 
     const RWARouter = await ethers.getContractFactory("RWARouter");
     router = await RWARouter.deploy(await amm.getAddress(), forwarder.address);
@@ -284,6 +286,7 @@ describe("RWARouter + RWAAMM remediation (2026-08-04 audit fixes)", function () 
       await expect(
         RWAAMM.deploy(
           await emergencyGuardian.getAddress(),
+          await (await ethers.getSigners())[1].getAddress(),
           feeVault.address,
           await tokenA.getAddress(),
           await complianceOracle.getAddress(),

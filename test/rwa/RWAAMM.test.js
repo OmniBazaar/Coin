@@ -104,6 +104,7 @@ describe('RWAAMM Protocol', function () {
         const RWAAMM = await ethers.getContractFactory('RWAAMM');
         amm = await RWAAMM.deploy(
             await emergencyGuardian.getAddress(),
+            user2.address,
             feeVault.address,
             await xomToken.getAddress(),
             await complianceOracle.getAddress(),
@@ -124,6 +125,10 @@ describe('RWAAMM Protocol', function () {
                 `Router address prediction mismatch: expected ${futureRouterAddress}, got ${await router.getAddress()}`
             );
         }
+
+        // The AMM no longer auto-grants the deployer; governance grants
+        // creators explicitly. In tests the owner plays ADMIN.
+        await amm.connect(user2).setPoolCreator(owner.address, true);
 
         // Register tokens with compliance oracle (audit fix H-02:
         // pool creation now requires at least one registered token)
@@ -167,6 +172,7 @@ describe('RWAAMM Protocol', function () {
             await expect(
                 RWAAMM.deploy(
                     await emergencyGuardian.getAddress(),
+                    owner.address,
                     ethers.ZeroAddress, // Invalid fee vault
                     await xomToken.getAddress(),
                     await complianceOracle.getAddress(),
@@ -621,19 +627,40 @@ describe('RWAAMM Protocol', function () {
     });
 
     describe('Emergency Controls', function () {
-        it('Should require 3-of-5 signatures to pause', async function () {
-            const poolId = ethers.ZeroHash;
+        it('Should pause immediately with one guardian signature', async function () {
+            expect(await amm.PAUSE_THRESHOLD()).to.equal(1n);
+        });
 
-            // Try to pause with only 2 signatures (should fail, need 3)
-            const twoSignatures = ['0x', '0x'];
+        it('Should let ADMIN pause and unpause immediately', async function () {
+            const xomAddr = await xomToken.getAddress();
+            const rwaAddr = await rwaToken.getAddress();
 
+            await amm.connect(user2).adminPause(ethers.ZeroHash, 'test');
+            expect(await amm.isPaused(ethers.ZeroHash)).to.be.true;
+
+            const deadline = await futureDeadline();
             await expect(
-                amm.connect(emergencySigners[0]).emergencyPause(
-                    poolId,
-                    'Test pause',
-                    twoSignatures,
-                ),
-            ).to.be.revertedWithCustomError(amm, 'InsufficientSignatures');
+                amm.connect(user1).swap(xomAddr, rwaAddr, SWAP_AMOUNT, 0n, deadline, ethers.ZeroAddress),
+            ).to.be.revertedWithCustomError(amm, 'GloballyPaused');
+
+            await amm.connect(user2).adminUnpause(ethers.ZeroHash);
+            expect(await amm.isPaused(ethers.ZeroHash)).to.be.false;
+        });
+
+        it('Should reject adminPause from a non-admin', async function () {
+            await expect(
+                amm.connect(user1).adminPause(ethers.ZeroHash, 'nope'),
+            ).to.be.revertedWithCustomError(amm, 'NotAdmin');
+        });
+
+        it('Should refuse to execute an unpause that was never requested', async function () {
+            await expect(
+                amm.executeUnpause(ethers.ZeroHash),
+            ).to.be.revertedWithCustomError(amm, 'NoUnpauseRequest');
+        });
+
+        it('Should expose the 12-hour unpause delay', async function () {
+            expect(await amm.UNPAUSE_DELAY()).to.equal(12n * 60n * 60n);
         });
     });
 
@@ -952,8 +979,27 @@ describe('RWAAMM Protocol', function () {
             ).to.emit(amm, 'PoolCreated');
         });
 
-        it('Should verify deployer is initial pool creator', async function () {
-            expect(await amm.isPoolCreator(owner.address)).to.be.true;
+        it('Should not auto-grant the deployer as a pool creator', async function () {
+            // ADMIN (owner) granted itself explicitly in beforeEach; a fresh
+            // deployment must grant nobody.
+            const RWAAMM2 = await ethers.getContractFactory('RWAAMM');
+            const fresh = await RWAAMM2.deploy(
+                await emergencyGuardian.getAddress(),
+                owner.address,
+                feeVault.address,
+                await xomToken.getAddress(),
+                await complianceOracle.getAddress(),
+                ethers.ZeroAddress,
+                [feeVault.address],
+            );
+            await fresh.waitForDeployment();
+            expect(await fresh.isPoolCreator(owner.address)).to.be.false;
+        });
+
+        it('Should reject setPoolCreator from a non-admin', async function () {
+            await expect(
+                amm.connect(user1).setPoolCreator(user1.address, true),
+            ).to.be.revertedWithCustomError(amm, 'NotAdmin');
         });
 
         it('Should reject pool creation from non-pool-creator via createPool', async function () {
@@ -1227,6 +1273,7 @@ describe('RWAAMM Protocol', function () {
             await expect(
                 RWAAMM.deploy(
                     await emergencyGuardian.getAddress(),
+                    owner.address,
                     feeVault.address,
                     ethers.ZeroAddress, // Zero XOM
                     await complianceOracle.getAddress(),
@@ -1242,6 +1289,7 @@ describe('RWAAMM Protocol', function () {
             await expect(
                 RWAAMM.deploy(
                     await emergencyGuardian.getAddress(),
+                    owner.address,
                     feeVault.address,
                     await xomToken.getAddress(),
                     ethers.ZeroAddress, // Zero oracle
@@ -1257,6 +1305,7 @@ describe('RWAAMM Protocol', function () {
             await expect(
                 RWAAMM.deploy(
                     ethers.ZeroAddress, // Zero guardian
+                    owner.address,
                     feeVault.address,
                     await xomToken.getAddress(),
                     await complianceOracle.getAddress(),
@@ -1328,15 +1377,14 @@ describe('RWAAMM Protocol', function () {
 
         it('Should return initial nonce of 0', async function () {
             expect(await amm.emergencyNonce()).to.equal(0n);
-            expect(await amm.poolCreatorNonce()).to.equal(0n);
         });
 
         it('Should return MINIMUM_LIQUIDITY constant as 1000', async function () {
             expect(await amm.MINIMUM_LIQUIDITY()).to.equal(1000n);
         });
 
-        it('Should return PAUSE_THRESHOLD as 3', async function () {
-            expect(await amm.PAUSE_THRESHOLD()).to.equal(3n);
+        it('Should return PAUSE_THRESHOLD as 1', async function () {
+            expect(await amm.PAUSE_THRESHOLD()).to.equal(1n);
         });
 
         it('Should return EMERGENCY_GUARDIAN address', async function () {

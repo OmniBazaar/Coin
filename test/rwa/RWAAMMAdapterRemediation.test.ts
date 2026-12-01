@@ -103,6 +103,7 @@ describe("RWAAMMAdapter + RWAAMM + RWARouter atomic remediation deploy (2026-08-
     const RWAAMM = await ethers.getContractFactory("RWAAMM");
     amm = await RWAAMM.deploy(
       await emergencyGuardian.getAddress(),
+      await (await ethers.getSigners())[1].getAddress(),
       feeVault.address,
       await tokenA.getAddress(),
       await complianceOracle.getAddress(),
@@ -110,6 +111,7 @@ describe("RWAAMMAdapter + RWAAMM + RWARouter atomic remediation deploy (2026-08-
       [futureRouterAddress, futureAdapterAddress]
     );
     await amm.waitForDeployment();
+    await amm.connect(signers[1]).setPoolCreator(signers[0].address, true);
 
     const RWARouter = await ethers.getContractFactory("RWARouter");
     router = await RWARouter.deploy(await amm.getAddress(), forwarder.address);
@@ -188,6 +190,7 @@ describe("RWAAMMAdapter + RWAAMM + RWARouter atomic remediation deploy (2026-08-
       const RWAAMM = await ethers.getContractFactory("RWAAMM");
       const brokenAmm = await RWAAMM.deploy(
         await emergencyGuardian.getAddress(),
+        await (await ethers.getSigners())[1].getAddress(),
         feeVault.address,
         await tokenA.getAddress(),
         await complianceOracle.getAddress(),
@@ -195,6 +198,7 @@ describe("RWAAMMAdapter + RWAAMM + RWARouter atomic remediation deploy (2026-08-
         [futureRouterAddress] // adapter deliberately omitted, matching the pre-fix bug
       );
       await brokenAmm.waitForDeployment();
+      await brokenAmm.connect((await ethers.getSigners())[1]).setPoolCreator(owner.address, true);
       const RWARouter = await ethers.getContractFactory("RWARouter");
       const brokenRouter = await RWARouter.deploy(await brokenAmm.getAddress(), forwarder.address);
       await brokenRouter.waitForDeployment();

@@ -73,6 +73,7 @@ describe("LP migration mechanics (2026-08-04 live-pool migration tooling)", func
     const RWAAMM = await ethers.getContractFactory("RWAAMM");
     oldAmm = await RWAAMM.deploy(
       await emergencyGuardian.getAddress(),
+      await (await ethers.getSigners())[1].getAddress(),
       feeVault.address,
       await xomToken.getAddress(),
       await complianceOracle.getAddress(),
@@ -80,6 +81,7 @@ describe("LP migration mechanics (2026-08-04 live-pool migration tooling)", func
       [owner.address] // placeholder trusted caller — not exercised by this test's direct self-service calls
     );
     await oldAmm.waitForDeployment();
+    await oldAmm.connect(signers[1]).setPoolCreator(signers[0].address, true);
 
     await xomToken.connect(owner).approve(await oldAmm.getAddress(), INITIAL_LIQUIDITY_XOM);
     await usdcToken.connect(owner).approve(await oldAmm.getAddress(), INITIAL_LIQUIDITY_USDC);
@@ -99,6 +101,7 @@ describe("LP migration mechanics (2026-08-04 live-pool migration tooling)", func
     // "NEW" RWAAMM — the audit-fixed instance, pool-less until migration.
     newAmm = await RWAAMM.deploy(
       await emergencyGuardian.getAddress(),
+      await (await ethers.getSigners())[1].getAddress(),
       feeVault.address,
       await xomToken.getAddress(),
       await complianceOracle.getAddress(),
@@ -106,6 +109,7 @@ describe("LP migration mechanics (2026-08-04 live-pool migration tooling)", func
       [owner.address]
     );
     await newAmm.waitForDeployment();
+    await newAmm.connect(signers[1]).setPoolCreator(signers[0].address, true);
 
     // LiquidityOverflowPool, pool #3 = the old pool's LP token (mirrors
     // the live mainnet layout per memory/early_lp_system.md).

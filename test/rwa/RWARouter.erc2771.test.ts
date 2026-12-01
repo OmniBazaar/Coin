@@ -219,6 +219,7 @@ describe("RWARouter ERC-2771 trusted-forwarder wiring", function () {
     const RWAAMM = await ethers.getContractFactory("RWAAMM");
     amm = await RWAAMM.deploy(
       await emergencyGuardian.getAddress(),
+      await (await ethers.getSigners())[1].getAddress(),
       await feeVault.getAddress(),
       await tokenA.getAddress(),
       await complianceOracle.getAddress(),
@@ -226,6 +227,7 @@ describe("RWARouter ERC-2771 trusted-forwarder wiring", function () {
       [futureFixedRouterAddress]
     );
     await amm.waitForDeployment();
+    await amm.connect(signers[1]).setPoolCreator(signers[0].address, true);
 
     // 6. Deploy TWO routers against the same AMM:
     //    - fixedRouter: constructor wired correctly (the fix); deployed

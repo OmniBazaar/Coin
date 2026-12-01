@@ -103,8 +103,17 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     /// @notice Minimum liquidity locked on first deposit
     uint256 public constant MINIMUM_LIQUIDITY = 1000;
 
-    /// @notice Emergency pause requires 3-of-5 multi-sig
-    uint256 public constant PAUSE_THRESHOLD = 3;
+    /// @notice Pause is immediate: any single guardian can trigger it.
+    /// @dev A pause only stops state-changing AMM entry points; withdrawals
+    ///      and emergency exits stay available where they were before.
+    uint256 public constant PAUSE_THRESHOLD = 1;
+
+    /// @notice An unpause requested by a guardian matures after this delay.
+    /// @dev Bounds emergency downtime to 12 hours while ensuring no single
+    ///      key can silently lift a pause. Governance (ADMIN) may unpause
+    ///      immediately, but reaching ADMIN already costs a full timelock
+    ///      cycle, so it can never be faster than this window.
+    uint256 public constant UNPAUSE_DELAY = 12 hours;
 
     // ========================================================================
     // IMMUTABLE STATE (SET AT DEPLOYMENT)
@@ -115,6 +124,11 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     ///      guardian rotation via timelock governance without AMM redeploy.
     IEmergencyGuardian public immutable EMERGENCY_GUARDIAN;
 
+    /// @notice Governance anchor (the OmniTimelockController). Manages pool
+    ///         creators, can pause instantly, cancel a pending unpause and
+    ///         unpause directly. Never holds user funds.
+    address public immutable ADMIN;
+
     /// @notice Fee vault contract address (UnifiedFeeVault)
     address public immutable FEE_VAULT;
 
@@ -123,10 +137,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
 
     /// @notice Compliance oracle contract
     IRWAComplianceOracle public immutable COMPLIANCE_ORACLE;
-
-    /// @notice Deployer address (initial pool creator)
-    // solhint-disable-next-line var-name-mixedcase
-    address private immutable DEPLOYER;
 
     /// @notice Contracts trusted to specify a non-zero `onBehalfOf` for a
     ///         different end user (audit fix M-02, 2026-08-04). Populated
@@ -149,16 +159,19 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     /// @notice Global pause flag
     bool private _globalPause;
 
+    /// @notice Timestamp at which a requested unpause becomes executable
+    ///         (0 = no request pending). Keyed by poolId, with bytes32(0)
+    ///         meaning the global pause.
+    mapping(bytes32 => uint256) public unpauseEta;
+
+    /// @notice Nonce for unpause requests (separate from pause so a pause
+    ///         and an unpause request can be prepared at the same time)
+    uint256 private _unpauseRequestNonce;
+
     /// @notice Nonce for pause/unpause operations (replay protection)
     /// @dev Audit fix M-02: Separated from pool-creator nonce so that
     ///      concurrent multi-sig operations do not block each other.
     uint256 private _emergencyNonce;
-
-    /// @notice Nonce for pool creator management (replay protection)
-    /// @dev Audit fix M-02: Independent counter for setPoolCreator()
-    ///      so emergency pause and pool-creator operations can be
-    ///      prepared and submitted simultaneously.
-    uint256 private _poolCreatorNonce;
 
     /// @notice Array of all pool IDs
     bytes32[] private _allPoolIds;
@@ -202,6 +215,11 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
 
     /// @notice Thrown when caller lacks the pool creator role
     error NotPoolCreator();
+    error NotAdmin();
+    error GuardianNotContract();
+    error NoUnpauseRequest();
+    error UnpauseNotReady(uint256 executableAt);
+    error UnpauseAlreadyRequested(uint256 executableAt);
 
     /// @notice Thrown when neither token in a new pool is registered
     ///         with the compliance oracle (audit fix H-02)
@@ -232,6 +250,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      *      EmergencyGuardian contract, enabling guardian rotation
      *      via timelock governance without redeploying the AMM.
      * @param _emergencyGuardian EmergencyGuardian contract address
+     * @param _admin Governance anchor (the timelock)
      * @param _feeVault Fee vault contract address (UnifiedFeeVault)
      * @param _xomToken XOM token address
      * @param _complianceOracle Compliance oracle contract
@@ -245,8 +264,10 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      *        at least one address, since a direct caller may otherwise
      *        never pass a non-zero `onBehalfOf`.
      */
+    // solhint-disable-next-line code-complexity
     constructor(
         address _emergencyGuardian,
+        address _admin,
         address _feeVault,
         address _xomToken,
         address _complianceOracle,
@@ -254,21 +275,22 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         address[] memory trustedCallers_
     ) ERC2771Context(trustedForwarder_) {
         if (_emergencyGuardian == address(0)) revert ZeroAddress();
+        if (_emergencyGuardian.code.length == 0) revert GuardianNotContract();
+        if (_admin == address(0)) revert ZeroAddress();
         if (_feeVault == address(0)) revert ZeroAddress();
         if (_xomToken == address(0)) revert ZeroAddress();
         if (_complianceOracle == address(0)) revert ZeroAddress();
         if (trustedCallers_.length == 0) revert ZeroAddress();
 
         EMERGENCY_GUARDIAN = IEmergencyGuardian(_emergencyGuardian);
+        ADMIN = _admin;
         FEE_VAULT = _feeVault;
         XOM_TOKEN = _xomToken;
         COMPLIANCE_ORACLE = IRWAComplianceOracle(_complianceOracle);
 
         _setTrustedCallers(trustedCallers_);
-
-        // Deployer is the initial pool creator
-        DEPLOYER = msg.sender;
-        _poolCreators[msg.sender] = true;
+        // No creator is granted here on purpose: the deployer key must not
+        // be able to create pools. ADMIN grants creators explicitly.
     }
 
     /**
@@ -289,6 +311,15 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     // ========================================================================
     // MODIFIERS
     // ========================================================================
+
+    /**
+     * @notice Restrict a call to the governance anchor
+     */
+    // solhint-disable-next-line ordering
+    modifier onlyAdmin() {
+        if (_msgSender() != ADMIN) revert NotAdmin();
+        _;
+    }
 
     /**
      * @notice Ensure deadline has not passed
@@ -468,12 +499,11 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     }
 
     /**
-     * @notice Get current pool creator management nonce
-     * @dev Audit fix M-02: Independent nonce for setPoolCreator().
-     * @return Current pool creator nonce value
+     * @notice Get the current unpause-request nonce
+     * @return Current nonce value
      */
-    function poolCreatorNonce() external view returns (uint256) {
-        return _poolCreatorNonce;
+    function unpauseRequestNonce() external view returns (uint256) {
+        return _unpauseRequestNonce;
     }
 
     // ========================================================================
@@ -832,39 +862,33 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         bool indexed authorized
     );
 
+    /// @notice Emitted when an unpause has been requested and is maturing
+    /// @param poolId Pool whose unpause was requested
+    /// @param executableAt Timestamp after which executeUnpause will work
+    event UnpauseRequested(
+        bytes32 indexed poolId,
+        uint256 indexed executableAt
+    );
+
+    /// @notice Emitted when a pending unpause request is cancelled
+    /// @param poolId Pool whose request was cancelled
+    event UnpauseRequestedCancelled(bytes32 indexed poolId);
+
     /**
      * @notice Add or remove an authorized pool creator
-     * @dev Only callable via multi-sig (3-of-5) for security.
-     *      Pool creation must be controlled to prevent creation of
-     *      pools for unregistered wrapper tokens that bypass compliance.
+     * @dev Governance-only (the timelock). Pool creation must be
+     *      controlled to prevent pools for unregistered wrapper tokens
+     *      that bypass compliance. Deliberately not a guardian action:
+     *      the emergency set must not be able to invent pools.
      * @param creator Address to authorize or deauthorize
      * @param authorized True to add, false to remove
-     * @param signatures Multi-sig signatures
      */
     function setPoolCreator(
         address creator,
-        bool authorized,
-        bytes[] calldata signatures
-    ) external {
+        bool authorized
+    ) external onlyAdmin {
         if (creator == address(0)) revert ZeroAddress();
-
-        // Audit fix M-02: Use _poolCreatorNonce instead of the
-        // shared _emergencyNonce so that pause/unpause and pool
-        // creator operations can be prepared simultaneously.
-        bytes32 messageHash = keccak256(abi.encodePacked(
-            "SET_POOL_CREATOR",
-            creator,
-            authorized,
-            _poolCreatorNonce,
-            block.chainid,
-            address(this)
-        ));
-
-        _verifyMultiSig(messageHash, signatures);
-        ++_poolCreatorNonce;
-
         _poolCreators[creator] = authorized;
-
         emit PoolCreatorUpdated(creator, authorized);
     }
 
@@ -906,44 +930,106 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         // Increment nonce for replay protection
         ++_emergencyNonce;
 
-        // Apply pause
-        if (poolId == bytes32(0)) {
-            _globalPause = true;
-        } else {
-            _poolPaused[poolId] = true;
-        }
-
-        emit EmergencyPaused(poolId, _msgSender(), reason);
+        _applyPause(poolId, reason);
     }
 
     /**
-     * @inheritdoc IRWAAMM
+     * @notice Request an unpause. Matures after UNPAUSE_DELAY (12 hours).
+     * @dev One guardian signature is enough to start the clock, so a single
+     *      compromised key can neither hold a pause forever nor lift one
+     *      instantly. Re-requesting an already matured request is a no-op.
+     * @param poolId Pool to unpause (bytes32(0) = global pause)
+     * @param signatures One guardian signature over the request digest
      */
-    function emergencyUnpause(
+    function requestUnpause(
         bytes32 poolId,
         bytes[] calldata signatures
-    ) external override {
-        // Verify multi-sig
+    ) external {
         bytes32 messageHash = keccak256(abi.encodePacked(
-            "UNPAUSE",
+            "UNPAUSE_REQUEST",
             poolId,
-            _emergencyNonce,
+            _unpauseRequestNonce,
             block.chainid,
             address(this)
         ));
 
         _verifyMultiSig(messageHash, signatures);
+        ++_unpauseRequestNonce;
 
-        // Increment nonce for replay protection
-        ++_emergencyNonce;
+        // solhint-disable-next-line not-rely-on-time
+        uint256 eta = block.timestamp + UNPAUSE_DELAY;
+        unpauseEta[poolId] = eta;
 
-        // Remove pause
+        emit UnpauseRequested(poolId, eta);
+    }
+
+    /**
+     * @notice Cancel a pending unpause request
+     * @dev ADMIN only. A guardian that pauses can also re-pause at any
+     *      time, which clears the request, so this is a convenience for
+     *      governance rather than the primary defence.
+     * @param poolId Pool whose request is cancelled
+     */
+    function cancelUnpause(bytes32 poolId) external onlyAdmin {
+        unpauseEta[poolId] = 0;
+        emit UnpauseRequestedCancelled(poolId);
+    }
+
+    /**
+     * @notice Execute a matured unpause request. Permissionless.
+     * @param poolId Pool to unpause
+     */
+    function executeUnpause(bytes32 poolId) external {
+        uint256 eta = unpauseEta[poolId];
+        if (eta == 0) revert NoUnpauseRequest();
+        // solhint-disable-next-line not-rely-on-time
+        if (block.timestamp < eta) revert UnpauseNotReady(eta);
+
+        delete unpauseEta[poolId];
+        _applyUnpause(poolId);
+    }
+
+    /**
+     * @notice Governance unpause, immediate. Only reachable after a full
+     *         timelock cycle, so it cannot beat the 12-hour guardian path.
+     * @param poolId Pool to unpause
+     */
+    function adminUnpause(bytes32 poolId) external onlyAdmin {
+        delete unpauseEta[poolId];
+        _applyUnpause(poolId);
+    }
+
+    /**
+     * @notice Governance pause, immediate.
+     * @param poolId Pool to pause (bytes32(0) = global pause)
+     * @param reason Free-text reason, emitted in the pause event
+     */
+    function adminPause(bytes32 poolId, string calldata reason) external onlyAdmin {
+        _applyPause(poolId, reason);
+    }
+
+    /// @notice True when the given pool (or the global flag) is paused
+    /// @param poolId Pool to query (bytes32(0) = global pause)
+    function isPaused(bytes32 poolId) external view returns (bool) {
+        return poolId == bytes32(0) ? _globalPause : _poolPaused[poolId];
+    }
+
+    function _applyPause(bytes32 poolId, string memory reason) private {
+        if (poolId == bytes32(0)) {
+            _globalPause = true;
+        } else {
+            _poolPaused[poolId] = true;
+        }
+        delete unpauseEta[poolId];
+        emit EmergencyPaused(poolId, _msgSender(), reason);
+    }
+
+    function _applyUnpause(bytes32 poolId) private {
         if (poolId == bytes32(0)) {
             _globalPause = false;
         } else {
             _poolPaused[poolId] = false;
         }
-
         emit EmergencyUnpaused(poolId, _msgSender());
     }
 
