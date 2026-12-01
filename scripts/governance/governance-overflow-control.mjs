@@ -147,7 +147,14 @@ async function preflight(provider, guardian, actions, label) {
 }
 
 async function loadSigner(provider) {
-  const keyFile = process.env.GOV_KEY_FILE || path.join(os.homedir(), ".avalanche-cli", "key", "iceberg-omnibazaar.pk");
+  // 🛑 Treasury key, cold and on the founder's machine — no private key on a
+  // server (founder directive 2026-12-01). This used to default to the RETIRED,
+  // compromised `iceberg-omnibazaar.pk`, which would now fail the address check
+  // anyway. Set GOV_KEY_FILE, or TREASURY_KEY_FILE, to the treasury key.
+  const keyFile =
+    process.env.GOV_KEY_FILE ||
+    process.env.TREASURY_KEY_FILE ||
+    path.join(os.homedir(), ".avalanche-cli", "key", "treasury.pk");
   const key = fs.readFileSync(keyFile.replace(/^~/, os.homedir()), "utf8").trim();
   const wallet = new ethers.Wallet(key.startsWith("0x") ? key : `0x${key}`, provider);
   const address = await wallet.getAddress();

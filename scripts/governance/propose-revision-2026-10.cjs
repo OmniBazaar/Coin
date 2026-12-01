@@ -21,7 +21,7 @@
  * `setArbitrationContract` (scripts/post-revision-wiring.cjs).
  *
  * Usage:
- *   GOVERNANCE_PROPOSER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/iceberg-omnibazaar.pk) \
+ *   GOVERNANCE_PROPOSER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/treasury.pk) \
  *     npx hardhat run scripts/governance/propose-revision-2026-10.cjs --network mainnet
  * Add DRY_RUN=1 to print the calldata without submitting.
  *

@@ -4,7 +4,7 @@
  * legal step, so running it early or twice is harmless.
  *
  * Usage:
- *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/iceberg-omnibazaar.pk) \
+ *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/treasury.pk) \
  *     npx hardhat run scripts/governance/finalize-revision-2026-10.cjs --network mainnet
  * Options (env): PROPOSAL_ID (default 16), DRY_RUN=1 to only report the state.
  */

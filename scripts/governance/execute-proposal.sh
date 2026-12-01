@@ -67,9 +67,19 @@ ERR_STATE=${GOV_EXEC_ERR_STATE:-/tmp/.gov-exec-last-error}
 # broadcast with a wallet that could not pay for its own transaction and died on
 # "insufficient funds for gas * price + value" (NODE-3F, 2026-12-01T19:15Z).
 # Two lessons are encoded here: the executor must never share a key with a
-# public-facing payout wallet, and a plaintext key file can go stale, so the
-# gas is now checked BEFORE broadcasting (preflight_gas below).
-GAS_KEY_FILE=${GOV_EXEC_GAS_KEY_FILE:-/home/omnirick/.omnibazaar-keys/gov-exec-gas.pk}
+# public-facing payout wallet, and the gas is checked BEFORE broadcasting
+# (preflight_gas below).
+#
+# 🛑 2026-12-01 (founder): NO private key lives as a plaintext file on a server.
+# The executor key is in the sealed store and is read into memory for the length
+# of one process — same path as every other credential on this host:
+#     sudo -n /usr/local/sbin/ob-agent env get GOV_EXEC_GAS_KEY
+# GOV_EXEC_GAS_KEY_FILE stays supported for a machine that holds the key as a
+# mode-600 file (the founder's), and for tests; it is never the default here.
+GAS_KEY_ENV=${GOV_EXEC_GAS_KEY_ENV:-GOV_EXEC_GAS_KEY}
+GAS_KEY_FILE=${GOV_EXEC_GAS_KEY_FILE:-}
+GAS_KEY_ADDR=${GOV_EXEC_GAS_ADDR:-0x41f874818D98CD00fE655265c5186aFAaF20ed7B}
+OB_AGENT=${OB_AGENT_BIN:-/usr/local/sbin/ob-agent}
 now=$(date +%s)
 
 emit() { gov_emit "$LOG_TAG" "$@"; }
@@ -102,28 +112,44 @@ need_key() {  # need_key <step> — stop, and page, when no signing key is confi
     exit 1
 }
 
-exec_signer() {  # print the path of the key that signs EXECUTE; non-zero if none
+exec_signer() {  # print the KEY MATERIAL that signs queue/execute; non-zero if none
     # Prefer the treasury key when it happens to be on this host (same outcome,
-    # one fewer key in play); otherwise the local gas key, which is all that is
-    # needed. Both are optional — a missing key is never fatal here.
-    if [[ -n "$KEY_FILE" && -r "$KEY_FILE" ]]; then printf '%s' "$KEY_FILE"; return 0; fi
-    if [[ -n "$GAS_KEY_FILE" && -r "$GAS_KEY_FILE" ]]; then printf '%s' "$GAS_KEY_FILE"; return 0; fi
+    # one fewer key in play); then an explicitly configured key file (a machine
+    # that holds one); then the sealed store, which is the normal case. Nothing
+    # here writes a key to disk: the value lives in this process and the one
+    # child it signs with.
+    local k=""
+    if [[ -n "$KEY_FILE" && -r "$KEY_FILE" ]]; then
+        tr -d '\n\r' <"$KEY_FILE"
+        return 0
+    fi
+    if [[ -n "$GAS_KEY_FILE" && -r "$GAS_KEY_FILE" ]]; then
+        tr -d '\n\r' <"$GAS_KEY_FILE"
+        return 0
+    fi
+    k=$(sudo -n "$OB_AGENT" env get "$GAS_KEY_ENV" 2>/dev/null | tr -d '\n\r') || true
+    if [[ -n "$k" ]]; then printf '%s' "$k"; return 0; fi
     return 1
 }
 
-preflight_gas() {  # preflight_gas <keyfile> <fn> <step> — non-zero when it cannot pay
+signer_address() {  # signer_address <key-material> -> address, or "" if unusable
+    "$CAST" wallet address --private-key "$1" 2>/dev/null | head -1
+}
+
+preflight_gas() {  # preflight_gas <key-material> <fn> <step> — non-zero when it cannot pay
     # 🛑 A broadcast from an unfunded key is not a transient error: it retries
     # identically every 15 minutes and the raw RPC string ("insufficient funds
     # for gas * price + value: balance …, tx cost …") says nothing about WHICH
     # key was dry or what to do. So compare balance against the real price of
     # the call first and page `gas-low` with the address, the balance and the
     # shortfall — an actionable step, not a mystery (NODE-3F, 2026-12-01).
-    local keyfile="$1" fn="$2" step="$3" addr bal price gas need
-    addr=$("$CAST" wallet address --private-key "$(cat "$keyfile")" 2>/dev/null) || {
+    local key="$1" fn="$2" step="$3" addr bal price gas need
+    addr=$(signer_address "$key")
+    if [[ -z "$addr" ]]; then
         emit_failure "gov.proposal.${ID}.gas-low" \
-            "proposal $ID is $step, but the signing key $keyfile could not be read — check GOV_EXEC_GAS_KEY_FILE"
+            "proposal $ID is $step, but the executor key could not be read (store name $GAS_KEY_ENV via ob-agent, or GOV_EXEC_GAS_KEY_FILE) — check that the credential exists: sudo -n $OB_AGENT env list"
         return 1
-    }
+    fi
     bal=$("$CAST" balance "$addr" --rpc-url "$RPC" 2>/dev/null | head -1)
     price=$("$CAST" gas-price --rpc-url "$RPC" 2>/dev/null | head -1)
     if [[ ! "$bal" =~ ^[0-9]+$ || ! "$price" =~ ^[0-9]+$ ]]; then
@@ -159,10 +185,12 @@ disarm() {
     sudo -n systemctl disable --now "$unit" 2>/dev/null || true
 }
 
-run_finalizer() {  # run_finalizer [key-file] — stdout+stderr of the hardhat script
-    local keyfile="${1:-$KEY_FILE}"
+run_finalizer() {  # run_finalizer <key-material> — stdout+stderr of the hardhat script
+    # The key reaches the child through its environment only. It is never
+    # written to a temp file and never echoed.
+    local key="${1:-}"
     ( cd "$COIN_DIR" && \
-      MAINNET_DEPLOYER_PRIVATE_KEY="$(cat "$keyfile")" PROPOSAL_ID="$ID" \
+      MAINNET_DEPLOYER_PRIVATE_KEY="$key" PROPOSAL_ID="$ID" \
       timeout 900 npx hardhat run "$FINALIZER" --network mainnet 2>&1 )
 }
 
@@ -230,12 +258,10 @@ case "$st" in
         # step (founder decision 2026-11-23).
         QUEUE_KEY=$(exec_signer) || {
             emit_failure "gov.proposal.${ID}.key-missing" \
-                "proposal $ID is Succeeded, but neither GOV_KEY_FILE nor the local gas key ($GAS_KEY_FILE) is readable — queue is permissionless, so any funded key works; set GOV_EXEC_GAS_KEY_FILE"
+                "proposal $ID is Succeeded, but no executor key is available — queue is permissionless, so any funded key works: the store credential $GAS_KEY_ENV (sudo -n $OB_AGENT env get $GAS_KEY_ENV) or GOV_EXEC_GAS_KEY_FILE"
             exit 1
         }
-        if [[ "$QUEUE_KEY" != "$KEY_FILE" ]]; then
-            echo "signing queue with the local gas key $QUEUE_KEY (queue is permissionless; the signer holds no authority, it only pays gas)"
-        fi
+        echo "signing queue with $(signer_address "$QUEUE_KEY") from the store (queue is permissionless; the signer holds no authority, it only pays gas)"
         preflight_gas "$QUEUE_KEY" queue "Succeeded (queue due)" || exit 1
         out=$(run_finalizer "$QUEUE_KEY") || {
             emit "gov.proposal.${ID}.queue-failed" user.warning \
@@ -261,12 +287,10 @@ case "$st" in
         echo "timelock expired at $(date -u -d "@$eta" '+%Y-%m-%dT%H:%MZ') — executing"
         EXEC_KEY=$(exec_signer) || {
             emit_failure "gov.proposal.${ID}.key-missing" \
-                "proposal $ID is Queued and past its timelock ETA, but neither GOV_KEY_FILE nor the local gas key ($GAS_KEY_FILE) is readable — execute is permissionless, so any funded key works; set GOV_EXEC_GAS_KEY_FILE"
+                "proposal $ID is Queued and past its timelock ETA, but no executor key is available — execute is permissionless, so any funded key works: the store credential $GAS_KEY_ENV (sudo -n $OB_AGENT env get $GAS_KEY_ENV) or GOV_EXEC_GAS_KEY_FILE"
             exit 1
         }
-        if [[ "$EXEC_KEY" != "$KEY_FILE" ]]; then
-            echo "signing execute with the local gas key $EXEC_KEY (execute is permissionless; the signer holds no authority, it only pays gas)"
-        fi
+        echo "signing execute with $(signer_address "$EXEC_KEY") from the store (execute is permissionless; the signer holds no authority, it only pays gas)"
         preflight_gas "$EXEC_KEY" execute "Queued and past its timelock ETA" || exit 1
         out=$(run_finalizer "$EXEC_KEY")
         rc=$?

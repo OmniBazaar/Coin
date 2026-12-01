@@ -6,7 +6,7 @@
  * `InsufficientVotingPower` below 1.7M XOM and a vote would carry zero weight.
  *
  * Usage:
- *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/iceberg-omnibazaar.pk) \
+ *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/treasury.pk) \
  *     npx hardhat run scripts/governance/vote-revision-2026-10.cjs --network mainnet
  * Options (env): PROPOSAL_ID (default 16), VOTE_SUPPORT (0 against, 1 for, 2 abstain; default 1)
  */

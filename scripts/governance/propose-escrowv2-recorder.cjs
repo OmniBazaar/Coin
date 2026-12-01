@@ -13,7 +13,7 @@
  * `EscrowFeeRouter.recordFirstSale` swallows the failure.
  *
  * Usage:
- *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/iceberg-omnibazaar.pk) \
+ *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/treasury.pk) \
  *     npx hardhat run scripts/governance/propose-escrowv2-recorder.cjs --network mainnet
  *   DRY_RUN=1   print the calldata and the state, broadcast nothing.
  *

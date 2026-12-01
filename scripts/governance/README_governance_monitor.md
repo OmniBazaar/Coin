@@ -98,20 +98,26 @@ description hash and delegates here.
 check only the state), so the signer of those two steps pays gas and nothing
 more. That means any funded key works; it does **not** mean any key works.
 
-- `GAS_KEY_FILE` (default `~/.omnibazaar-keys/gov-exec-gas.pk`, address
-  `0x41f87481…ed7B`) signs queue + execute.
+- The executor key lives in the **sealed store** as `GOV_EXEC_GAS_KEY`
+  (address `0x41f87481…ed7B`) and is read with
+  `sudo -n /usr/local/sbin/ob-agent env get GOV_EXEC_GAS_KEY` for the length of
+  one process. No private key sits as a plaintext file on a server — founder
+  directive 2026-12-01, and the reason the 2026-12-01 outage happened at all was
+  a stale plaintext `.pk`. `GOV_EXEC_GAS_KEY_FILE` still works for a machine that
+  holds the key as a mode-600 file.
 - `GOV_KEY_FILE` (treasury successor `0x5169ce02…`, cold, not on this host)
   signs **vote** — that one needs the voting weight.
 
-🛑 **The 2026-12-01 failure (NODE-3F):** `GAS_KEY_FILE` used to point at a
-plaintext copy of the *public node gas faucet* key. That key was rotated out on
+🛑 **The 2026-12-01 failure (NODE-3F):** the executor used to read a plaintext
+`.pk` copy of the *public node gas faucet* key. That key was rotated out on
 2026-11-28 (it had leaked into a log) and the file was left behind holding
 0.00616 XOM, so proposal 18's execute broadcast from a wallet that could not pay
-for its own transaction: `insufficient funds for gas * price + value`. Two
+for its own transaction: `insufficient funds for gas * price + value`. Three
 rules came out of it:
 
 1. The executor never shares a key with a public-facing payout wallet.
-2. `preflight_gas` checks balance against `cast estimate × gas price × 1.3`
+2. The executor key lives in the sealed store, never as a plaintext file.
+3. `preflight_gas` checks balance against `cast estimate × gas price × 1.3`
    **before** broadcasting, and pages
    `gov.proposal.<id>.gas-low` with the address, the balance and the shortfall.
    A dry key is now an actionable one-line page instead of a raw node error
