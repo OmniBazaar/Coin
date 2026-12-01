@@ -1434,30 +1434,91 @@ describe('RWAAMM Protocol', function () {
             ).to.be.revertedWithCustomError(amm, 'SignatureExpired');
         });
 
-        it('should let two guardians extend a live pause', async function () {
-            const [g1, g2] = emergencySigners;
+        async function signExtend(poolId, newExpiry, signer, deadline) {
+            const chainId = (await ethers.provider.getNetwork()).chainId;
+            const ammAddr = await amm.getAddress();
+            const nonce = await amm.guardianNonceOf(signer.address);
+            const h = ethers.solidityPackedKeccak256(
+                ['string', 'bytes32', 'uint256', 'uint256', 'uint256', 'uint256', 'address'],
+                ['EXTEND_PAUSE', poolId, newExpiry, deadline, nonce, chainId, ammAddr],
+            );
+            return { sig: await signer.signMessage(ethers.getBytes(h)), nonce, deadline };
+        }
+
+        async function extendWith(poolId, newExpiry, g1, g2, g3) {
+            const d = (await time.latest()) + 3500;
+            const a = await signExtend(poolId, newExpiry, g1, d);
+            const b = await signExtend(poolId, newExpiry, g2, d);
+            const c = await signExtend(poolId, newExpiry, g3, d);
+            return amm.extendPause(
+                poolId, newExpiry,
+                g1.address, a.deadline, a.nonce, a.sig,
+                g2.address, b.deadline, b.nonce, b.sig,
+                g3.address, c.deadline, c.nonce, c.sig,
+            );
+        }
+
+        it('should let three guardians extend a live pause', async function () {
+            const [g1, g2, g3] = emergencySigners;
             const d1 = (await time.latest()) + 3500;
             const sig = await sign('PAUSE', ethers.ZeroHash, g1, 0n, d1, 'x');
             await amm.emergencyPause(ethers.ZeroHash, 'x', g1.address, d1, 0n, sig);
 
             const before = await amm.pauseExpiry(ethers.ZeroHash);
-            const e1 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g1, 1n, d1);
-            const e2 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g2, 0n, d1);
-            await amm.extendPause(ethers.ZeroHash, g1.address, d1, 1n, e1, g2.address, d1, 0n, e2);
-
-            expect(await amm.pauseExpiry(ethers.ZeroHash)).to.be.gt(before);
+            await expect(extendWith(ethers.ZeroHash, before + 24n * 3600n, g1, g2, g3))
+                .to.emit(amm, 'PauseExtended');
+            expect(await amm.pauseExpiry(ethers.ZeroHash)).to.equal(before + 24n * 3600n);
         });
 
         it('should refuse an extension signed by the same guardian twice', async function () {
-            const [g1] = emergencySigners;
+            const [g1, g2] = emergencySigners;
             const d1 = (await time.latest()) + 3500;
             const sig = await sign('PAUSE', ethers.ZeroHash, g1, 0n, d1, 'x');
             await amm.emergencyPause(ethers.ZeroHash, 'x', g1.address, d1, 0n, sig);
-            const e1 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g1, 1n, d1);
-            const e2 = await sign('EXTEND_PAUSE', ethers.ZeroHash, g1, 2n, d1);
+            const next = (await amm.pauseExpiry(ethers.ZeroHash)) + 24n * 3600n;
+            const a = await signExtend(ethers.ZeroHash, next, g1, d1);
+            const b = await signExtend(ethers.ZeroHash, next, g2, d1);
             await expect(
-                amm.extendPause(ethers.ZeroHash, g1.address, d1, 1n, e1, g1.address, d1, 2n, e2),
+                amm.extendPause(
+                    ethers.ZeroHash, next,
+                    g1.address, a.deadline, a.nonce, a.sig,
+                    g1.address, b.deadline, b.nonce, b.sig,
+                    g2.address, b.deadline, b.nonce, b.sig,
+                ),
             ).to.be.revertedWithCustomError(amm, 'DuplicateSignature');
+        });
+
+        it('should refuse to extend a pause that is not live', async function () {
+            const [g1, g2, g3] = emergencySigners;
+            await expect(
+                extendWith(ethers.ZeroHash, BigInt(await time.latest()) + 86400n, g1, g2, g3),
+            ).to.be.revertedWithCustomError(amm, 'NotGuardianPause');
+        });
+
+        it('should refuse to extend a governance pause', async function () {
+            const [g1, g2, g3] = emergencySigners;
+            await amm.connect(user2).adminPause(ethers.ZeroHash, 'gov');
+            await expect(
+                extendWith(ethers.ZeroHash, BigInt(await time.latest()) + 86400n, g1, g2, g3),
+            ).to.be.revertedWithCustomError(amm, 'NotGuardianPause');
+        });
+
+        it('should cap extensions at MAX_TOTAL_PAUSE', async function () {
+            const [g1, g2, g3] = emergencySigners;
+            const d1 = (await time.latest()) + 3500;
+            const sig = await sign('PAUSE', ethers.ZeroHash, g1, 0n, d1, 'x');
+            await amm.emergencyPause(ethers.ZeroHash, 'x', g1.address, d1, 0n, sig);
+
+            const start = await amm.pauseStartedAt(ethers.ZeroHash);
+            let expiry = await amm.pauseExpiry(ethers.ZeroHash);
+            for (let i = 0; i < 29; i++) {
+                expiry += 24n * 3600n;
+                await extendWith(ethers.ZeroHash, expiry, g1, g2, g3);
+            }
+            await expect(
+                extendWith(ethers.ZeroHash, expiry + 24n * 3600n, g1, g2, g3),
+            ).to.be.revertedWithCustomError(amm, 'PauseTooLong');
+            expect(start).to.be.gt(0n);
         });
 
         it('should not accept a signature signed for another pool', async function () {

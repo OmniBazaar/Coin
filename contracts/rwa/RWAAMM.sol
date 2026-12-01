@@ -239,6 +239,8 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     error NotPaused(bytes32 poolId);
     error PauseCooldown(uint256 allowedAt);
     error PauseTooLong(uint256 limit);
+    error NotGuardianPause(bytes32 poolId);
+    error ExpiryMismatch(uint256 expected, uint256 provided);
     error DuplicateSignature(address signer);
     error NoUnpauseRequest();
     error UnpauseNotReady(uint256 executableAt);
@@ -875,10 +877,21 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         address indexed guardian
     );
 
-    /// @notice Emitted when two guardians extend a pause
+    // solhint-disable gas-indexed-events
+    /// @notice Emitted when three guardians extend a pause
     /// @param poolId Pool extended
     /// @param newExpiry New expiry timestamp
-    event PauseExtended(bytes32 indexed poolId, uint256 indexed newExpiry);
+    /// @param first First signer
+    /// @param second Second signer
+    /// @param third Third signer
+    event PauseExtended(
+        bytes32 indexed poolId,
+        uint256 indexed newExpiry,
+        address first,
+        address second,
+        address third
+    );
+    // solhint-enable gas-indexed-events
 
     /// @notice Emitted when a pending unpause request is cancelled
     /// @param poolId Pool whose request was cancelled
@@ -972,23 +985,30 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     }
 
     /**
-     * @notice Extend a guardian pause with two distinct guardian signatures.
-     * @dev One key can pause for 24h; keeping the market closed longer is a
-     *      deliberate act that needs a second guardian. Extension also works
-     *      after the pause has lapsed, in which case it re-pauses. Never
-     *      beyond MAX_TOTAL_PAUSE from the first pause.
+     * @notice Extend a live guardian pause with three guardian signatures.
+     * @dev One key pauses for 24h. Keeping the market closed longer is a
+     *      deliberate act by the same threshold the protocol uses to cancel
+     *      a timelock operation (3-of-5 in EmergencyGuardian). Only a live
+     *      pause may be extended, so the cooldown between episodes is not
+     *      bypassable, and the total is capped at MAX_TOTAL_PAUSE.
      * @param poolId Pool (bytes32(0) = global)
-     * @param first First guardian
+     * @param newExpiry The expiry the signers are authorising
+     * @param first First guardian and its deadline, nonce, signature
      * @param firstDeadline Deadline for the first signature
      * @param firstNonce Nonce for the first guardian
      * @param firstSignature First signature
-     * @param second Second guardian (must differ)
+     * @param second Second guardian and its deadline, nonce, signature
      * @param secondDeadline Deadline for the second signature
      * @param secondNonce Nonce for the second guardian
      * @param secondSignature Second signature
+     * @param third Third guardian and its deadline, nonce, signature
+     * @param thirdDeadline Deadline for the third signature
+     * @param thirdNonce Nonce for the third guardian
+     * @param thirdSignature Third signature
      */
     function extendPause(
         bytes32 poolId,
+        uint256 newExpiry,
         address first,
         uint256 firstDeadline,
         uint256 firstNonce,
@@ -996,32 +1016,41 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         address second,
         uint256 secondDeadline,
         uint256 secondNonce,
-        bytes calldata secondSignature
+        bytes calldata secondSignature,
+        address third,
+        uint256 thirdDeadline,
+        uint256 thirdNonce,
+        bytes calldata thirdSignature
     ) external {
-        if (first == second) revert DuplicateSignature(first);
+        if (first == second || first == third || second == third) {
+            revert DuplicateSignature(first == second ? first : third);
+        }
         _requireRealPool(poolId);
-
-        _verifyGuardian(_extendDigest(poolId, firstDeadline, firstNonce),
-            first, firstDeadline, firstNonce, firstSignature);
-        _verifyGuardian(_extendDigest(poolId, secondDeadline, secondNonce),
-            second, secondDeadline, secondNonce, secondSignature);
-
-        // A governance pause is indefinite already; a guardian must not
-        // shorten it by extending.
-        if (_rawPaused(poolId) && pauseExpiry[poolId] == 0) revert AlreadyPaused(poolId);
+        if (!_rawPaused(poolId) || pauseExpiry[poolId] == 0) revert NotGuardianPause(poolId);
+        // solhint-disable-next-line not-rely-on-time, gas-strict-inequalities
+        if (block.timestamp >= pauseExpiry[poolId]) revert NotGuardianPause(poolId);
 
         // solhint-disable-next-line not-rely-on-time
         uint256 start = pauseStartedAt[poolId] == 0 ? block.timestamp : pauseStartedAt[poolId];
-        // solhint-disable-next-line not-rely-on-time
-        uint256 base = block.timestamp > pauseExpiry[poolId] ? block.timestamp : pauseExpiry[poolId];
-        uint256 next = base + MAX_PAUSE_DURATION;
+        uint256 next = pauseExpiry[poolId] + MAX_PAUSE_DURATION;
         if (next > start + MAX_TOTAL_PAUSE) revert PauseTooLong(start + MAX_TOTAL_PAUSE);
+        if (newExpiry != next) revert ExpiryMismatch(next, newExpiry);
 
-        _applyPause(poolId, "extended", second, true);
+        bytes32 digest = _extendDigest(poolId, newExpiry, firstDeadline, firstNonce);
+        _verifyGuardian(digest, first, firstDeadline, firstNonce, firstSignature);
+        digest = _extendDigest(poolId, newExpiry, secondDeadline, secondNonce);
+        _verifyGuardian(digest, second, secondDeadline, secondNonce, secondSignature);
+        digest = _extendDigest(poolId, newExpiry, thirdDeadline, thirdNonce);
+        _verifyGuardian(digest, third, thirdDeadline, thirdNonce, thirdSignature);
+
+        bool hadRequest = unpauseEta[poolId] != 0;
+        delete unpauseEta[poolId];
+        if (hadRequest) emit UnpauseRequestedCancelled(poolId);
+
         pauseExpiry[poolId] = next;
         pauseStartedAt[poolId] = start;
 
-        emit PauseExtended(poolId, next);
+        emit PauseExtended(poolId, next, first, second, third);
     }
 
     /**
@@ -1218,9 +1247,15 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         }
     }
 
-    function _extendDigest(bytes32 poolId, uint256 deadline, uint256 nonce) private view returns (bytes32) {
+    function _extendDigest(
+        bytes32 poolId,
+        uint256 newExpiry,
+        uint256 deadline,
+        uint256 nonce
+    ) private view returns (bytes32) {
         return keccak256(abi.encodePacked(
-            "EXTEND_PAUSE", poolId, deadline, nonce, block.chainid, address(this)
+            "EXTEND_PAUSE", poolId, newExpiry, deadline, nonce,
+            block.chainid, address(this)
         ));
     }
 
