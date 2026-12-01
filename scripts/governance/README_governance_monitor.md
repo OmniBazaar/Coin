@@ -27,6 +27,7 @@ TODO 13a7).
 | Queued, timelock pending | — | journald line only |
 | Defeated / Cancelled | — | journald line only (nothing to do) |
 | Monitor cannot read state | `gov.monitor.failed` | **ALERT** — silence must never look like health |
+| A legal step cannot pay for its own gas | `gov.proposal.<id>.gas-low` | **ALERT** — fund the printed address, next tick acts |
 
 ALERT = `logger -p user.warning` (files a Sentry issue). Recovery (`…resolved`)
 and one-off success notices are `user.info`, which the forwarder drops: a
@@ -84,3 +85,37 @@ auto-executing arbitrary governance actions is a policy decision, not a default.
 For another proposal, copy the pair with the new id in `ExecStart`, set
 `GOV_EXEC_DISARM_UNIT` to the new timer, and `systemctl daemon-reload && enable
 --now`. The monitor pages for it either way.
+
+**Since 2026-11-25 there are also cron entries** (`crontab -l`, lines
+`*/15 * * * * execute-proposal.sh <id>`), which is how proposals 18, 19 and the
+registry repair are advanced. Same contract: one id per entry, idempotent, reads
+the on-chain state first. `advance-registry-repair.sh` finds its proposal by
+description hash and delegates here.
+
+## The execute/queue signer carries no authority — but it must be funded
+
+`execute(id)` and `queue(id)` are permissionless (`OmniGovernance.sol:700,639`
+check only the state), so the signer of those two steps pays gas and nothing
+more. That means any funded key works; it does **not** mean any key works.
+
+- `GAS_KEY_FILE` (default `~/.omnibazaar-keys/gov-exec-gas.pk`, address
+  `0x41f87481…ed7B`) signs queue + execute.
+- `GOV_KEY_FILE` (treasury successor `0x5169ce02…`, cold, not on this host)
+  signs **vote** — that one needs the voting weight.
+
+🛑 **The 2026-12-01 failure (NODE-3F):** `GAS_KEY_FILE` used to point at a
+plaintext copy of the *public node gas faucet* key. That key was rotated out on
+2026-11-28 (it had leaked into a log) and the file was left behind holding
+0.00616 XOM, so proposal 18's execute broadcast from a wallet that could not pay
+for its own transaction: `insufficient funds for gas * price + value`. Two
+rules came out of it:
+
+1. The executor never shares a key with a public-facing payout wallet.
+2. `preflight_gas` checks balance against `cast estimate × gas price × 1.3`
+   **before** broadcasting, and pages
+   `gov.proposal.<id>.gas-low` with the address, the balance and the shortfall.
+   A dry key is now an actionable one-line page instead of a raw node error
+   that retries identically every 15 minutes.
+
+When the page says the key is dry: send XOM to the printed address and the next
+15-minute tick executes the proposal. Nothing else needs touching.

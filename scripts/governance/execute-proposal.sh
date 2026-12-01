@@ -59,9 +59,17 @@ ERR_STATE=${GOV_EXEC_ERR_STATE:-/tmp/.gov-exec-last-error}
 # stall on a cold key again. Verified that day by executing proposal 17 with this
 # key (tx 0xb4a26e98…b55c, block 3311430) — the recorder authorization landed.
 #
-# The default is the node gas faucet: it is dedicated, always funded, and already
-# holds no special privilege anywhere.
-GAS_KEY_FILE=${GOV_EXEC_GAS_KEY_FILE:-/home/omnirick/.omnibazaar-keys/node-gas-faucet.pk}
+# GAS_KEY_FILE is a DEDICATED executor key (0x41f87481…ed7B), not the node gas
+# faucet. 🛑 History: until 2026-12-01 this defaulted to
+# ~/.omnibazaar-keys/node-gas-faucet.pk, a plaintext copy of the OLD public
+# faucet key. That key was rotated out on 2026-11-28 (leaked in a log) and the
+# file was left behind as dust — 0.00616 XOM. Proposal 18's execute therefore
+# broadcast with a wallet that could not pay for its own transaction and died on
+# "insufficient funds for gas * price + value" (NODE-3F, 2026-12-01T19:15Z).
+# Two lessons are encoded here: the executor must never share a key with a
+# public-facing payout wallet, and a plaintext key file can go stale, so the
+# gas is now checked BEFORE broadcasting (preflight_gas below).
+GAS_KEY_FILE=${GOV_EXEC_GAS_KEY_FILE:-/home/omnirick/.omnibazaar-keys/gov-exec-gas.pk}
 now=$(date +%s)
 
 emit() { gov_emit "$LOG_TAG" "$@"; }
@@ -101,6 +109,44 @@ exec_signer() {  # print the path of the key that signs EXECUTE; non-zero if non
     if [[ -n "$KEY_FILE" && -r "$KEY_FILE" ]]; then printf '%s' "$KEY_FILE"; return 0; fi
     if [[ -n "$GAS_KEY_FILE" && -r "$GAS_KEY_FILE" ]]; then printf '%s' "$GAS_KEY_FILE"; return 0; fi
     return 1
+}
+
+preflight_gas() {  # preflight_gas <keyfile> <fn> <step> — non-zero when it cannot pay
+    # 🛑 A broadcast from an unfunded key is not a transient error: it retries
+    # identically every 15 minutes and the raw RPC string ("insufficient funds
+    # for gas * price + value: balance …, tx cost …") says nothing about WHICH
+    # key was dry or what to do. So compare balance against the real price of
+    # the call first and page `gas-low` with the address, the balance and the
+    # shortfall — an actionable step, not a mystery (NODE-3F, 2026-12-01).
+    local keyfile="$1" fn="$2" step="$3" addr bal price gas need
+    addr=$("$CAST" wallet address --private-key "$(cat "$keyfile")" 2>/dev/null) || {
+        emit_failure "gov.proposal.${ID}.gas-low" \
+            "proposal $ID is $step, but the signing key $keyfile could not be read — check GOV_EXEC_GAS_KEY_FILE"
+        return 1
+    }
+    bal=$("$CAST" balance "$addr" --rpc-url "$RPC" 2>/dev/null | head -1)
+    price=$("$CAST" gas-price --rpc-url "$RPC" 2>/dev/null | head -1)
+    if [[ ! "$bal" =~ ^[0-9]+$ || ! "$price" =~ ^[0-9]+$ ]]; then
+        emit_failure "gov.proposal.${ID}.gas-low" \
+            "proposal $ID is $step, but the gas balance of $addr could not be read (balance=…$bal… price=…$price…) — refusing to broadcast blind"
+        return 1
+    fi
+    # Exact cost when the chain will estimate it; otherwise a deliberately
+    # generous 10M-gas ceiling, which is above every governance op we have run.
+    gas=$("$CAST" estimate "$GOV" "${fn}(uint256)" "$ID" --from "$addr" --rpc-url "$RPC" 2>/dev/null | head -1)
+    [[ "$gas" =~ ^[0-9]+$ ]] || gas=10000000
+    need=$(( gas * price * 13 / 10 ))
+    if [[ ! "$need" =~ ^[0-9]+$ ]]; then need=$(( gas * price )); fi
+    # 🛑 Compare in awk, never in bash `(( ))`: a healthy balance (1e19 wei)
+    # overflows int64 and silently reads as NEGATIVE, which made the first
+    # version of this gate page "DRY" for a properly funded key.
+    if ! awk -v b="$bal" -v n="$need" 'BEGIN{exit !(b+0 >= n+0)}'; then
+        emit_failure "gov.proposal.${ID}.gas-low" \
+            "proposal $ID is $step but its gas key $addr is DRY: balance $bal wei, needs ~$need wei ($gas gas @ $price wei) — send XOM to $addr, then the next 15-minute tick executes. Nothing else is wrong."
+        return 1
+    fi
+    echo "gas preflight ok: $addr balance $bal wei >= ~$need wei"
+    return 0
 }
 
 disarm() {
@@ -190,6 +236,7 @@ case "$st" in
         if [[ "$QUEUE_KEY" != "$KEY_FILE" ]]; then
             echo "signing queue with the local gas key $QUEUE_KEY (queue is permissionless; the signer holds no authority, it only pays gas)"
         fi
+        preflight_gas "$QUEUE_KEY" queue "Succeeded (queue due)" || exit 1
         out=$(run_finalizer "$QUEUE_KEY") || {
             emit "gov.proposal.${ID}.queue-failed" user.warning \
                 "queueing proposal $ID FAILED — $(tail -3 <<<"$out" | tr '\n' ' ' | cut -c1-300)"
@@ -220,6 +267,7 @@ case "$st" in
         if [[ "$EXEC_KEY" != "$KEY_FILE" ]]; then
             echo "signing execute with the local gas key $EXEC_KEY (execute is permissionless; the signer holds no authority, it only pays gas)"
         fi
+        preflight_gas "$EXEC_KEY" execute "Queued and past its timelock ETA" || exit 1
         out=$(run_finalizer "$EXEC_KEY")
         rc=$?
         st2=$(gov_prop_state "$ID")
