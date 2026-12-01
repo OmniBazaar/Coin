@@ -42,7 +42,10 @@ const EXPECTED_PRESIDENT = '0x062A30E755cC3633EeCd3cDa505725aa50ef222C';
 // deadline always reverts. Give an hour of headroom for the funding wait.
 const DEADLINE = BigInt(Math.floor(Date.now() / 1000) + 3600);
 
-const GAS = { claim: 200000n, approve: 65000n, unstake: 220000n, remove: 280000n, transfer: 90000n };
+// Measured on Polygon: claimRewards 237,295 and unstake 246,265. The old limits
+// (200k/220k) reverted out of gas there. These are ceilings; only gas used is
+// paid, and the excess costs nothing at 100-500 gwei.
+const GAS = { claim: 400000n, approve: 100000n, unstake: 400000n, remove: 400000n, transfer: 120000n };
 
 const I = {
   pool: new Interface([
@@ -166,7 +169,11 @@ function planOf(chain, g) {
         I.amm.getFunction('removeLiquidity(address,address,uint256,uint256,uint256,uint256)'),
         [chain.xom, chain.usdc, g.lpTotal, 0n, 0n, DEADLINE]);
   if (g.claim > 0n) txs.push({ label: 'claimRewards', to: chain.pool, data: I.pool.encodeFunctionData('claimRewards', [chain.poolId]), gas: GAS.claim });
-  if (g.lpTotal > 0n) txs.push({ label: 'approve LP', to: chain.pair, data: I.erc20.encodeFunctionData('approve', [chain.pair, g.lpTotal]), gas: GAS.approve });
+  // The LP token IS the pool; removeLiquidity on the AMM calls transferFrom, so
+  // the token sees the AMM as msg.sender and checks allowance[user][AMM].
+  // Approving the pair leaves that allowance at 0 (ERC20InsufficientAllowance
+  // 0xfb8f41b2) and the removal reverts at ~38k gas.
+  if (g.lpTotal > 0n) txs.push({ label: 'approve LP', to: chain.pair, data: I.erc20.encodeFunctionData('approve', [chain.amm, g.lpTotal]), gas: GAS.approve });
   if (g.st[0] > 0n) txs.push({ label: 'unstake', to: chain.pool, data: I.pool.encodeFunctionData('unstake', [chain.poolId, g.st[0]]), gas: GAS.unstake });
   if (g.lpTotal > 0n) txs.push({ label: 'removeLiquidity', to: chain.amm, data: removeData, gas: GAS.remove });
   if (COLLECTOR) {
@@ -240,6 +247,7 @@ async function run(chain, founderOrWallet, rpcUrl, providers) {
   // ---- burst: broadcast once, then wait. Never restarts the chain. ----
   broadcastStarted = true;
   const hashes = new Array(signed.length).fill(null);
+  const failed = [];
   for (let i = 0; i < signed.length; i++) {
     for (let attempt = 0; attempt < 40 && !hashes[i]; attempt++) {
       try { hashes[i] = (await provider.broadcastTransaction(signed[i])).hash; }
@@ -257,8 +265,10 @@ async function run(chain, founderOrWallet, rpcUrl, providers) {
     if (hashes[i] && !String(hashes[i]).startsWith('REJECTED') && hashes[i] !== 'already-mined-or-used') {
       const rc = await waitReceipt(hashes[i], providers, 180000);
       console.log(rc ? `      mined in block ${rc.blockNumber} status ${rc.status}` : '      no receipt after 3 minutes');
+      if (rc && rc.status === 0) { failed.push(txs[i].label); console.error(`      *** ${txs[i].label} REVERTED`); }
     }
   }
+  if (failed.length) { console.error(`   ${failed.length} transaction(s) reverted: ${failed.join(', ')} — re-run to resume`); process.exitCode = 1; }
   try {
     const after = await gather(chain, founder, provider);
     console.log(`   residual: ${fmt(after.xomBal)} XOM, ${fmt(after.usdcBal, 6)} USDC, staked ${after.st[0]}, free LP ${after.lpFree}`);
