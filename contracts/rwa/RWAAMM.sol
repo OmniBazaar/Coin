@@ -120,8 +120,8 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     ///         4 days (~25% downtime) absent governance action.
     uint256 public constant GUARDIAN_PAUSE_COOLDOWN = 72 hours;
 
-    /// @notice Two distinct guardians may extend a pause, but never beyond
-    ///         this long after it started.
+    /// @notice Three distinct guardians may extend a pause, but never
+    ///         beyond this long after it started.
     uint256 public constant MAX_TOTAL_PAUSE = 30 days;
 
     /// @notice A signature may not be dated further ahead than this, so a
@@ -1037,6 +1037,9 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         // solhint-disable-next-line not-rely-on-time, gas-strict-inequalities
         if (block.timestamp >= pauseExpiry[poolId]) revert NotGuardianPause(poolId);
 
+        // A live guardian pause always carries a start (only
+        // _applyPause(byGuardian=true) creates one, and it always stamps),
+        // so the zero branch is defensive only.
         // solhint-disable-next-line not-rely-on-time
         uint256 start = pauseStartedAt[poolId] == 0 ? block.timestamp : pauseStartedAt[poolId];
         uint256 next = pauseExpiry[poolId] + MAX_PAUSE_DURATION;
