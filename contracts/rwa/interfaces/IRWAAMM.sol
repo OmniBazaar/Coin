@@ -172,7 +172,6 @@ interface IRWAAMM {
     /// @notice Thrown when caller lacks required signatures
     /// @param required Required signatures
     /// @param provided Provided signatures
-    error InsufficientSignatures(uint256 required, uint256 provided);
 
     // ========================================================================
     // VIEW FUNCTIONS

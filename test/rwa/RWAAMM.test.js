@@ -628,10 +628,6 @@ describe('RWAAMM Protocol', function () {
     });
 
     describe('Emergency Controls', function () {
-        it('Should pause immediately with one guardian signature', async function () {
-            expect(await amm.PAUSE_THRESHOLD()).to.equal(1n);
-        });
-
         it('Should let ADMIN pause and unpause immediately', async function () {
             const xomAddr = await xomToken.getAddress();
             const rwaAddr = await rwaToken.getAddress();
@@ -1342,7 +1338,7 @@ describe('RWAAMM Protocol', function () {
 
         it('should enforce the 12-hour unpause delay exactly', async function () {
             const signer = emergencySigners[0];
-            const deadline = (await time.latest()) + 7200;
+            const deadline = (await time.latest()) + 3500;
 
             const pauseSig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'incident');
             await amm.emergencyPause(ethers.ZeroHash, 'incident', signer.address, deadline, 0n, pauseSig);
@@ -1364,7 +1360,7 @@ describe('RWAAMM Protocol', function () {
 
         it('should refuse to overwrite a pending unpause request', async function () {
             const signer = emergencySigners[0];
-            const deadline = (await time.latest()) + 7200;
+            const deadline = (await time.latest()) + 3500;
 
             const pauseSig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'incident');
             await amm.emergencyPause(ethers.ZeroHash, 'incident', signer.address, deadline, 0n, pauseSig);
@@ -1380,21 +1376,62 @@ describe('RWAAMM Protocol', function () {
 
         it('should expire a guardian pause after MAX_PAUSE_DURATION', async function () {
             const signer = emergencySigners[0];
-            const deadline = (await time.latest()) + 7200;
+            const deadline = (await time.latest()) + 3500;
 
             const sig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'incident');
             await amm.emergencyPause(ethers.ZeroHash, 'incident', signer.address, deadline, 0n, sig);
             expect(await amm.isPaused(ethers.ZeroHash)).to.be.true;
 
-            await time.increase(7 * 24 * 3600 + 1);
+            await time.increase(24 * 3600 + 1);
             expect(await amm.isPaused(ethers.ZeroHash)).to.be.false;
+            // Enforcement agrees with the view: a swap is no longer blocked.
+            await expect(
+                amm.connect(user1).swap(
+                    await xomToken.getAddress(), await rwaToken.getAddress(),
+                    SWAP_AMOUNT, 0n, await futureDeadline(), ethers.ZeroAddress,
+                ),
+            ).to.not.be.revertedWithCustomError(amm, 'GloballyPaused');
             await expect(amm.connect(user1).executeUnpause(ethers.ZeroHash))
                 .to.emit(amm, 'EmergencyUnpaused');
+
+            // A guardian cannot immediately start a new pause: the cooldown is
+            // measured from the expiry, not from an explicit unpause.
+            const sig2 = await sign('PAUSE', ethers.ZeroHash, signer, 1n, (await time.latest()) + 3600, 'again');
+            await expect(
+                amm.emergencyPause(ethers.ZeroHash, 'again', signer.address, (await time.latest()) + 3600, 1n, sig2),
+            ).to.be.revertedWithCustomError(amm, 'PauseCooldown');
+        });
+
+        it('should refuse to re-issue a governance pause', async function () {
+            await amm.connect(user2).adminPause(ethers.ZeroHash, 'first');
+            await expect(
+                amm.connect(user2).adminPause(ethers.ZeroHash, 'again'),
+            ).to.be.revertedWithCustomError(amm, 'AlreadyPaused');
+        });
+
+        it('should let governance convert a live guardian pause', async function () {
+            const signer = emergencySigners[0];
+            const deadline = (await time.latest()) + 3500;
+            const sig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'x');
+            await amm.emergencyPause(ethers.ZeroHash, 'x', signer.address, deadline, 0n, sig);
+            await amm.connect(user2).adminPause(ethers.ZeroHash, 'converted');
+            expect(await amm.pauseExpiry(ethers.ZeroHash)).to.equal(0n);
+            await amm.connect(user2).adminUnpause(ethers.ZeroHash);
+            expect(await amm.isPaused(ethers.ZeroHash)).to.be.false;
+        });
+
+        it('should reject a signature dated too far in the future', async function () {
+            const signer = emergencySigners[0];
+            const deadline = (await time.latest()) + 48 * 3600;
+            const sig = await sign('PAUSE', ethers.ZeroHash, signer, 0n, deadline, 'x');
+            await expect(
+                amm.emergencyPause(ethers.ZeroHash, 'x', signer.address, deadline, 0n, sig),
+            ).to.be.revertedWithCustomError(amm, 'SignatureExpired');
         });
 
         it('should not accept a signature signed for another pool', async function () {
             const signer = emergencySigners[0];
-            const deadline = (await time.latest()) + 7200;
+            const deadline = (await time.latest()) + 3500;
             const sig = await sign('PAUSE', ethers.keccak256(ethers.toUtf8Bytes('A')), signer, 0n, deadline);
             await expect(
                 amm.emergencyPause(
@@ -1524,8 +1561,9 @@ describe('RWAAMM Protocol', function () {
             expect(await amm.MINIMUM_LIQUIDITY()).to.equal(1000n);
         });
 
-        it('Should return PAUSE_THRESHOLD as 1', async function () {
-            expect(await amm.PAUSE_THRESHOLD()).to.equal(1n);
+        it('Should expose a one-day maximum guardian pause', async function () {
+            expect(await amm.MAX_PAUSE_DURATION()).to.equal(24n * 60n * 60n);
+            expect(await amm.GUARDIAN_PAUSE_COOLDOWN()).to.equal(7n * 24n * 60n * 60n);
         });
 
         it('Should return EMERGENCY_GUARDIAN address', async function () {

@@ -104,11 +104,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     /// @notice Minimum liquidity locked on first deposit
     uint256 public constant MINIMUM_LIQUIDITY = 1000;
 
-    /// @notice Pause is immediate: any single guardian can trigger it.
-    /// @dev A pause only stops state-changing AMM entry points; withdrawals
-    ///      and emergency exits stay available where they were before.
-    uint256 public constant PAUSE_THRESHOLD = 1;
-
     /// @notice An unpause requested by a guardian matures after this delay.
     /// @dev Bounds emergency downtime to 12 hours while ensuring no single
     ///      key can silently lift a pause. Governance (ADMIN) may unpause
@@ -118,12 +113,16 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
 
     /// @notice A guardian pause expires on its own after this long, so no
     ///         single key can hold the protocol paused forever.
-    uint256 public constant MAX_PAUSE_DURATION = 7 days;
+    uint256 public constant MAX_PAUSE_DURATION = 24 hours;
 
     /// @notice A guardian cannot start a new pause until this long after
-    ///         the previous one ended, which caps sustained griefing to
-    ///         MAX_PAUSE_DURATION on / GUARDIAN_PAUSE_COOLDOWN off.
-    uint256 public constant GUARDIAN_PAUSE_COOLDOWN = 24 hours;
+    ///         the previous one ended. With MAX_PAUSE_DURATION this caps a
+    ///         single key at 24h paused per 8 days (~12.5% downtime).
+    uint256 public constant GUARDIAN_PAUSE_COOLDOWN = 7 days;
+
+    /// @notice A signature may not be dated further ahead than this, so a
+    ///         leak cannot be parked for months and used later.
+    uint256 public constant MAX_SIGNATURE_LIFETIME = 1 hours;
 
     // ========================================================================
     // IMMUTABLE STATE (SET AT DEPLOYMENT)
@@ -179,9 +178,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
     ///         already-signed payload by consuming a shared counter.
     mapping(address => uint256) public guardianNonce;
 
-    /// @notice When the current pause began (0 = not paused)
-    mapping(bytes32 => uint256) public pauseStartedAt;
-
     /// @notice When the current pause expires on its own. 0 = governance
     ///         pause with no expiry. Guardian pauses always expire.
     mapping(bytes32 => uint256) public pauseExpiry;
@@ -222,8 +218,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
 
     /// @notice Thrown when signer is not authorized
     error UnauthorizedSigner(address signer);
-
-    /// @notice Thrown when duplicate signature detected
 
     /// @notice Thrown when nonce is invalid
     error InvalidNonce(uint256 expected, uint256 provided);
@@ -337,7 +331,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      */
     // solhint-disable-next-line ordering
     modifier onlyAdmin() {
-        if (_msgSender() != ADMIN) revert NotAdmin();
+        if (msg.sender != ADMIN) revert NotAdmin();
         _;
     }
 
@@ -359,7 +353,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      * @notice Ensure system is not paused
      */
     modifier whenNotPaused() {
-        if (_globalPause) revert GloballyPaused();
+        if (_isPaused(bytes32(0))) revert GloballyPaused();
         _;
     }
 
@@ -387,7 +381,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
             reserve1: reserve1,
             totalLiquidity: IERC20(poolAddr).totalSupply(),
             lastUpdateTimestamp: block.timestamp, // solhint-disable-line not-rely-on-time
-            status: (_globalPause || _poolPaused[poolId]) ? PoolStatus.PAUSED : PoolStatus.ACTIVE,
+            status: _isPaused(poolId) ? PoolStatus.PAUSED : PoolStatus.ACTIVE,
             complianceRequired: _poolComplianceRequired[poolId]
         });
     }
@@ -492,7 +486,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      * @return True if globally paused
      */
     function isGloballyPaused() external view returns (bool) {
-        return _globalPause;
+        return _isPaused(bytes32(0));
     }
 
     /**
@@ -570,7 +564,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         );
 
         bytes32 poolId = getPoolId(tokenIn, tokenOut);
-        if (_poolPaused[poolId]) revert PoolPaused(poolId);
+        if (_isPaused(poolId)) revert PoolPaused(poolId);
 
         address poolAddr = _pools[poolId];
         if (poolAddr == address(0)) revert PoolNotFound(poolId);
@@ -708,7 +702,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
             (, poolAddr) = _createPool(token0, token1);
         }
 
-        if (_poolPaused[poolId]) revert PoolPaused(poolId);
+        if (_isPaused(poolId)) revert PoolPaused(poolId);
 
         // Check compliance against the actual end user, not the
         // calling contract (fixes audit finding C-01/C-02)
@@ -943,11 +937,7 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         _verifyGuardian(digest, guardian, deadline, nonce, signature);
 
         _requireRealPool(poolId);
-        if (_isPaused(poolId)) revert AlreadyPaused(poolId);
-        // solhint-disable-next-line not-rely-on-time
-        uint256 cooldownEnd = lastPauseEndedAt[poolId] + GUARDIAN_PAUSE_COOLDOWN;
-        // solhint-disable-next-line not-rely-on-time
-        if (block.timestamp < cooldownEnd) revert PauseCooldown(cooldownEnd);
+        _requireGuardianCanPause(poolId);
 
         _applyPause(poolId, reason, guardian, true);
     }
@@ -957,14 +947,13 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      * @dev EmergencyGuardian.pauseContract() calls `pause()` on registered
      *      targets, so a single guardian can halt the AMM in one transaction
      *      without preparing a signature. Same expiry and cooldown rules.
+     *      The human guardian is NOT known here: msg.sender is the guardian
+     *      contract. Attribute the pause from EmergencyGuardian's own
+     *      EmergencyPause event in the same transaction.
      */
     function pause() external {
         if (msg.sender != address(EMERGENCY_GUARDIAN)) revert NotGuardian(msg.sender);
-        if (_isPaused(bytes32(0))) revert AlreadyPaused(bytes32(0));
-        // solhint-disable-next-line not-rely-on-time
-        uint256 cooldownEnd = lastPauseEndedAt[bytes32(0)] + GUARDIAN_PAUSE_COOLDOWN;
-        // solhint-disable-next-line not-rely-on-time
-        if (block.timestamp < cooldownEnd) revert PauseCooldown(cooldownEnd);
+        _requireGuardianCanPause(bytes32(0));
         _applyPause(bytes32(0), "guardian", msg.sender, true);
     }
 
@@ -1055,8 +1044,10 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
      * @param reason Free-text reason, emitted in the pause event
      */
     function adminPause(bytes32 poolId, string calldata reason) external onlyAdmin {
-        if (_isPaused(poolId)) revert AlreadyPaused(poolId);
-        _applyPause(poolId, reason, _msgSender(), false);
+        // A live guardian pause may be converted to an indefinite governance
+        // pause; an existing governance pause may not be re-issued.
+        if (_rawPaused(poolId) && pauseExpiry[poolId] == 0) revert AlreadyPaused(poolId);
+        _applyPause(poolId, reason, msg.sender, false);
     }
 
     /**
@@ -1095,8 +1086,6 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
             _poolPaused[poolId] = true;
         }
         // solhint-disable-next-line not-rely-on-time
-        pauseStartedAt[poolId] = block.timestamp;
-        // solhint-disable-next-line not-rely-on-time
         pauseExpiry[poolId] = byGuardian ? block.timestamp + MAX_PAUSE_DURATION : 0;
         delete unpauseEta[poolId];
 
@@ -1109,13 +1098,43 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         } else {
             _poolPaused[poolId] = false;
         }
-        delete pauseStartedAt[poolId];
+        uint256 expiry = pauseExpiry[poolId];
         delete pauseExpiry[poolId];
         delete unpauseEta[poolId];
-        // solhint-disable-next-line not-rely-on-time
-        lastPauseEndedAt[poolId] = block.timestamp;
+        // Only a guardian pause arms the guardian cooldown. Otherwise using
+        // governance to end a governance pause would disarm the emergency
+        // stop for 24 hours.
+        if (expiry != 0) {
+            // solhint-disable-next-line not-rely-on-time
+            lastPauseEndedAt[poolId] = block.timestamp;
+        }
 
         emit EmergencyUnpaused(poolId, _msgSender());
+    }
+
+    /**
+     * @notice Gate a new guardian pause.
+     * @dev A pause that has expired still holds the raw flag, so the cooldown
+     *      is measured from the later of the explicit unpause time and the
+     *      expiry. Without this a guardian could re-pause at the expiry
+     *      instant and never let the market open.
+     * @param poolId Pool (bytes32(0) = global)
+     */
+    function _requireGuardianCanPause(bytes32 poolId) private view {
+        uint256 endedAt = lastPauseEndedAt[poolId];
+        if (_rawPaused(poolId)) {
+            uint256 expiry = pauseExpiry[poolId];
+            if (expiry == 0) revert AlreadyPaused(poolId);
+            // solhint-disable-next-line not-rely-on-time
+            if (block.timestamp < expiry) revert AlreadyPaused(poolId);
+            if (expiry > endedAt) endedAt = expiry;
+        }
+        if (endedAt != 0) {
+            // solhint-disable-next-line not-rely-on-time
+            if (block.timestamp < endedAt + GUARDIAN_PAUSE_COOLDOWN) {
+                revert PauseCooldown(endedAt + GUARDIAN_PAUSE_COOLDOWN);
+            }
+        }
     }
 
     function _requireRealPool(bytes32 poolId) private view {
@@ -1140,6 +1159,10 @@ contract RWAAMM is IRWAAMM, ReentrancyGuard, ERC2771Context {
         bytes calldata signature
     ) private {
         if (guardian == address(0)) revert ZeroAddress();
+        // solhint-disable-next-line not-rely-on-time
+        if (deadline > block.timestamp + MAX_SIGNATURE_LIFETIME) {
+            revert SignatureExpired(deadline);
+        }
         // solhint-disable-next-line not-rely-on-time
         if (block.timestamp > deadline) revert SignatureExpired(deadline);
 
