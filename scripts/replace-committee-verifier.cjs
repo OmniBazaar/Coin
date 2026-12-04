@@ -1,0 +1,331 @@
+#!/usr/bin/env node
+/**
+ * Replace the committee verifier the KYC attestation gateway points at, so
+ * committee eligibility is decided by the LIVE Bootstrap registry instead of
+ * the abandoned `Bootstrap_Old_RedTeamCampaign` (`0x6B96a836…`, last written
+ * 2026-08-14).
+ *
+ * The verifier's `bootstrap` is `immutable` and neither verifier is a proxy, so
+ * the only way to change the pointer is to deploy a new verifier and repoint the
+ * consumer. This script does exactly that, plus the refresh the gateway's
+ * setter requires (`pool >= committeeSize`).
+ *
+ *   1. resolve both keys by DERIVED ADDRESS (never by file name)
+ *   2. dust-fund the gateway owner from the successor (one setter call of gas)
+ *   3. deploy RandomCommitteeVerifierV2(owner=successor, bootstrap=live, 5/4/3/1e24)
+ *   4. refreshEligibleSet() on the new verifier and assert the snapshot is exactly
+ *      the set of active gateway nodes in the live registry
+ *   5. gateway.setCommitteeVerifier(new) from the gateway owner
+ *   6. read everything back and print a ledger block
+ *
+ * Usage (PowerShell, from C:\Users\rickc\ob-keys):
+ *   node replace-committee-verifier.mjs
+ *   node replace-committee-verifier.mjs --execute
+ *
+ * Flags:
+ *   --execute            broadcast (default is a dry run that only reads)
+ *   --key-dir <dir>      where the key files live (default C:\Users\rickc\ob-keys)
+ *   --rpc <url>          RPC override (default https://rpc.omnicoin.net)
+ *
+ * 🛑 The file name of a key proves nothing. This script derives the address from
+ * every key-shaped string in the directory and refuses to continue unless it
+ * finds EXACTLY the two addresses it needs. No key material is ever printed.
+ */
+
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { ethers } = require("ethers");
+
+// ─── Fixed facts (measured 2026-12-04) ──────────────────────────────────────
+const DEFAULT_RPC = "https://rpc.omnicoin.net";
+const CHAIN_ID = 88008;
+const GATEWAY = "0x633Ae1a137A658818513f16a5C041ac20a1862Ee"; // KYC path gateway
+const OLD_VERIFIER = "0xE6c069565248feBa3C211465f32D89eB42D5193c"; // reads the abandoned registry
+const LIVE_BOOTSTRAP = "0xB7317dF915464eD08b287843b67cD750966e79F8"; // what the code registers into
+const OLD_BOOTSTRAP = "0x6B96a83655040aB3C315195C3cB0CabAD42C981b"; // what the old verifiers read
+const OMNI_CORE = "0xa7680b25C0483E6d9E8AdD01e3FeEE33ABD43ce6";
+const OMNI_REGISTRATION = "0x2B05cbA7740EE483f6151Fa40CF5D48C45A1AD88";
+const SUCCESSOR = "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e"; // new verifier owner
+const DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321"; // gateway owner (must sign the setter)
+const COMMITTEE_SIZE = 5n;
+const QUORUM = 4n;
+const MIN_KYC_TIER = 3n;
+const MIN_STAKE = 10n ** 24n; // 1,000,000 XOM
+const EXPECTED_VERSION = "random-committee-ecdsa-v3-pinned";
+const MAX_FEE_PER_GAS = 100n; // chain 88008 caps this at 100 wei
+const DUST_TO_DEPLOYER = ethers.parseEther("0.00001"); // ~2000x the setter's gas at the 100-wei cap
+
+const CREATION_CODE_SHA256 = "0x562bf18120d6e6383ea95c8077c9d6ecb1ab0b11618e86553e455e73224c8db7";
+const BYTECODE = "0x60e03461027857601f611f0838819003918201601f191683019291906001600160401b0384118385101761027d578161010092849260409687528339810103126102785761004c81610293565b9061005960208201610293565b91610065848301610293565b9061007260608401610293565b9060808401519160a08501519360e060c08701519601519660018060a01b03809416801561026057600180546001600160a01b031990811690915560008054918216831781558b51939092879283167f8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e08580a3169182158015610256575b801561024c575b61023d5750600386108015610233575b61021b576003870287810460031488151715610207578660011b91878304600214881517156101f35750106101d6578486116101b957600387106101a157608052821660a0521660c05260025560035560045560055551611c6090816102a882396080518181816102f3015281816109a50152611754015260a05181818161046a0152611813015260c0518181816106aa01526117b50152f35b88516328ab7de760e21b815260048101889052602490fd5b604486868b5191632900250160e01b835260048301526024820152fd5b604486868b51916309b2b30360e31b835260048301526024820152fd5b634e487b7160e01b81526011600452602490fd5b634e487b7160e01b82526011600452602482fd5b89516301491b3b60e61b815260048101879052602490fd5b50601f8611610107565b63d92e233d60e01b8152600490fd5b50858516156100f7565b50858416156100f0565b8951631e4fbdf760e01b815260006004820152602490fd5b600080fd5b634e487b7160e01b600052604160045260246000fd5b51906001600160a01b03821682036102785756fe608060408181526004908136101561001657600080fd5b600092833560e01c9081630b69609814610d2757508063258ae58214610cf05780632db9519b146109645780632fb4e19b14610948578063375b3c0a146109295780633c766863146108f85780633cb81541146108bd5780633dabcae8146107c657806344bfc8ce14610795578063540bc5ea146107795780635ad0d2d11461075c5780635d02d0481461073e578063715018a6146106d95780637189fb381461069557806379ba5097146106145780637b7a91dd146104365780637f10792d146105f85780638da5cb5b146105d05780639cf4364b146105b15780639f0f5b721461056a578063a3f966a9146104b8578063ae7f945314610499578063bb948821146103ce578063be20bee514610455578063c171604e14610436578063c29bd9f614610417578063c54039a4146103fc578063e30c3978146103d3578063f03a4898146103ce578063f2fde38b14610363578063facd743b14610326578063fb969b0a146102de5763fcd9da441461018f57600080fd5b346102da5760803660031901126102da57813591602491823560443592606435946101b8611abf565b6003871080156102d0575b6102bb5760038302838104600314841517156102a9578760011b9088820460021489151715610297571061027d57868311610263576003851061024e57509183918694608096947fbca959adb5aa52aaea5a17838313a61bebf160bf6064e31593c79c8432c79fea98600255826003555583600555815194855260208501528301526060820152a180f35b83516328ab7de760e21b815291820185905290fd5b8691926044945193632900250160e01b8552840152820152fd5b86919260449451936309b2b30360e31b8552840152820152fd5b634e487b7160e01b8a5260118452828afd5b50634e487b7160e01b88526011825287fd5b83516301491b3b60e61b815291820187905290fd5b50601f87116101c3565b8280fd5b838234610322578160031936011261032257517f00000000000000000000000000000000000000000000000000000000000000006001600160a01b03168152602090f35b5080fd5b5090346102da5760203660031901126102da5735916001600160a01b03831683036103605750610357602092611284565b90519015158152f35b80fd5b50503461032257602036600319011261032257356001600160a01b03818116918290036102da57610392611abf565b600180546001600160a01b031916831790558254167f38d16b8cac22d99fc7c124b9cd0de2d3fa1faef420bfe791d8c362d765e227008380a380f35b610e34565b83823461032257816003193601126103225760015490516001600160a01b039091168152602090f35b83823461032257816003193601126103225760209051818152f35b8382346103225781600319360112610322576020906006549051908152f35b8382346103225781600319360112610322576020906003549051908152f35b838234610322578160031936011261032257517f00000000000000000000000000000000000000000000000000000000000000006001600160a01b03168152602090f35b8382346103225781600319360112610322576020906007549051908152f35b5090346102da57826003193601126102da57815190828201908282106001600160401b03831117610557575082526020908181527f72616e646f6d2d636f6d6d69747465652d65636473612d76332d70696e6e65648282015282519382859384528251928382860152825b84811061054157505050828201840152601f01601f19168101030190f35b8181018301518882018801528795508201610523565b634e487b7160e01b855260419052602484fd5b50913461036057602036600319011261036057506105a39035600052600960205260406000205490600a60205260ff6040600020541690565b825191825215156020820152f35b8382346103225781600319360112610322576020906002549051908152f35b838234610322578160031936011261032257905490516001600160a01b039091168152602090f35b83823461032257816003193601126103225760209051601f8152f35b50346102da57826003193601126102da57600154916001600160a01b0391338385160361067e5750506001600160a01b031991821660015582543392811683178455167f8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e08380a380f35b60249250519063118cdaa760e01b82523390820152fd5b838234610322578160031936011261032257517f00000000000000000000000000000000000000000000000000000000000000006001600160a01b03168152602090f35b83346103605780600319360112610360576106f2611abf565b600180546001600160a01b03199081169091558154908116825581906001600160a01b03167f8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e08280a380f35b5090346102da57826003193601126102da5760209250549051908152f35b838234610322578160031936011261032257602090516101008152f35b8382346103225781600319360112610322576020905160418152f35b50823461036057506107af6107a936610de3565b916111ae565b825191151582526001600160a01b03166020820152f35b50346102da576020928360031936011261036057823590818152600a855260ff838220541661086d575b600243019384431161085a57508082849252600986528482822055600a8652818120600160ff1982541617905584837f475ebe4fc80bacb5ee71c66620812972d5a99d1a2914c57f2f3bfa995cd2c9b98380a361084b6112d2565b928152600b8652205551908152f35b634e487b7160e01b825260119052602490fd5b600985528281205461010081018082116108aa5743111561088e57506107f0565b846044918486519263287a38cd60e11b84528301526024820152fd5b634e487b7160e01b835260118652602483fd5b508234610360578160031936011261036057506108e16108f4926024359035611114565b9051918291602083526020830190610da6565b0390f35b5090346102da5760203660031901126102da5735916001600160a01b03831683036103605750610357602092611723565b8382346103225781600319360112610322576020906005549051908152f35b8382346103225781600319360112610322576020905160028152f35b5082903461032257816003193601126103225780516304ed57a360e21b8152808401839052610100602480830191909152936001600160a01b0384836044817f000000000000000000000000000000000000000000000000000000000000000085165afa928315610ce6578593610c41575b508251956109e387610ef7565b968694875b828110610c00575050506109fb84610ef7565b96865b858110610bdf57505086516001905b808210610b3e5750506006918254875b818110610b11575050825487845580610ae2575b50865b858110610a7257877f70b9b83f356a5009553097a1aac3b723290922cb37a924f3a03cb6d7a9ef9f008888436007558151908152436020820152a180f35b81610a7d828b6110c5565b5116845468010000000000000000811015610ad05790610aa48260018095940188556110ef565b81549060031b908684831b921b1916179055895260086020528789208260ff1982541617905501610a34565b634e487b7160e01b8a5260418752848afd5b838852600080516020611c0b833981519152908101905b818110610b065750610a31565b888155600101610af9565b8083610b1e6001936110ef565b90549060031b1c168a526008602052888a2060ff19815416905501610a1d565b909193979692949585610b51848a6110c5565b511696835b80151580610bbe575b15610ba057600019810190808211610b8e57610b8889610b7f848e6110c5565b5116918c6110c5565b52610b56565b634e487b7160e01b875260118c528787fd5b97610bb6600193999b97959298969a9b8c6110c5565b520190610a0d565b506000198101818111610b8e5788610bd78b928d6110c5565b511611610b5f565b8084610bed600193856110c5565b5116610bf9828c6110c5565b52016109fe565b84610c0b82846110c5565b51168a610c1782611723565b610c26575b50506001016109e8565b976001929891610c378285946110c5565b520196908a610c1c565b9092503d8086833e610c538183610e9c565b8101906020908181840312610cde578051906001600160401b038211610ce257019180601f84011215610cde578251610c8b81610ee0565b93610c9888519586610e9c565b818552838086019260051b820101928311610cda578301905b828210610cc3575050505091866109d6565b838091610ccf846110b1565b815201910190610cb1565b8880fd5b8680fd5b8780fd5b84513d87823e3d90fd5b50823461036057506108f4610d0d610d0736610de3565b91610f29565b839291925193849315158452806020850152830190610da6565b925050346102da57826003193601126102da5760068054808452908452602080840194600080516020611c0b83398151915292915b828210610d86576108f48686610d74828b0383610e9c565b51918291602083526020830190610da6565b83546001600160a01b031687529586019560019384019390910190610d5c565b90815180825260208080930193019160005b828110610dc6575050505090565b83516001600160a01b031685529381019392810192600101610db8565b6040600319820112610e2f57600435916024356001600160401b0392838211610e2f5780602383011215610e2f578160040135938411610e2f5760248483010111610e2f576024019190565b600080fd5b34610e2f576000366003190112610e2f57602060405160038152f35b602081019081106001600160401b03821117610e6b57604052565b634e487b7160e01b600052604160045260246000fd5b606081019081106001600160401b03821117610e6b57604052565b90601f801991011681019081106001600160401b03821117610e6b57604052565b91908201809211610eca57565b634e487b7160e01b600052601160045260246000fd5b6001600160401b038111610e6b5760051b60200190565b90610f0182610ee0565b610f0e6040519182610e9c565b8281528092610f1f601f1991610ee0565b0190602036910137565b9291606181106110a157601f198101818111610eca576041810661108f57604190049160025460035484108015611086575b61107357813595610f6c87826112ad565b1561105057600096818852600b60205260409283892054610f8b6112d2565b0361103e57610f9a8284611341565b801561102b5790610faa916113ab565b9283511561100e5780519160208301933085524683850152606084015260808301526080825260a08201908282106001600160401b03831117610ffa57610ff6989950525190206115a8565b9091565b634e487b7160e01b8a52604160045260248afd5b95505050505050519161102083610e50565b808352803681379190565b5050505092505050519161102083610e50565b50505092505050519161102083610e50565b505050505090506040519061106482610e50565b60008252600036813760009190565b5050505090506040519061106482610e50565b50808411610f5b565b50505090506040519061106482610e50565b5050604051915061106482610e50565b51906001600160a01b0382168203610e2f57565b80518210156110d95760209160051b010190565b634e487b7160e01b600052603260045260246000fd5b6006548110156110d9576006600052600080516020611c0b8339815191520190600090565b9061111f9082611341565b9081156111a05761114a81600052600960205260406000205490600a60205260ff6040600020541690565b91905081611180575b5061116757600254611164916113ab565b90565b5060405161117481610e50565b60008152600036813790565b9050600052600b6020526040600020546111986112d2565b141538611153565b505060405161117481610e50565b92919260418403611278576111c290611a46565b6001600160401b038411610e6b57604051906111e8601f8601601f191660200183610e9c565b8482523685840111610e2f578460209561120e9487850137600095869184010152611a83565b5060048194929410156112645715801590611253575b61124d576001600160a01b03831681526008602052604081205460ff161561124d575060019190565b91508190565b506001600160a01b03831615611224565b634e487b7160e01b82526021600452602482fd5b50509050600090600090565b6001600160a01b031680156112a757600052600860205260ff6040600020541690565b50600090565b600052600a60205260ff60406000205416156112a75760096020526040600020541490565b604051602090602081019181836006546006600052600080516020611c0b833981519152936000905b82821061131e57505050611318925003601f198101835282610e9c565b51902090565b85546001600160a01b0316845260019586019587955093810193909101906112fb565b81156113a457814091821561139c576000198101908111610eca574090811561139c5760405191602083019384526040830152606082015260608152608081018181106001600160401b03821117610e6b5760405251902090565b505050600090565b5050600090565b9060065481811080156115a0575b611591576113c681610ef7565b9260005b828110611566575060005b8381106114d3575050506113e881610ef7565b9160005b8281106114ab57505060019060015b8181106114085750505090565b82906001600160a01b03828161141e84896110c5565b51169183915b61143b575b5061143490876110c5565b52016113fb565b9091929382151580611488575b1561147f57506000198201828111610eca5786926114738361146a848c6110c5565b5116918a6110c5565b52919392919084611424565b93929190611429565b50506000198201828111610eca5783826114a389938b6110c5565b511611611448565b6001906001600160a01b036114c082856110c5565b51166114cc82876110c5565b52016113ec565b604080516020810191848352838183015281526114ef81610e81565b5190209080840391848311610eca5781851461155057600192611513910682610ebd565b828060a01b039061153e82611528838b6110c5565b511692611535858b6110c5565b511691896110c5565b5261154982886110c5565b52016113d5565b634e487b7160e01b600052601260045260246000fd5b806115726001926110ef565b838060a01b0391549060031b1c1661158a82886110c5565b52016113ca565b50505060405161117481610e50565b5080156113b9565b6115b790959493919295611a46565b906115c184610ef7565b95600092835b8685106115db575050505050505060019190565b60419081860291868304811487151715610eca5760209083820193848311610eca57606194858201809111610eca578810610e2f578601604094855192608084018481106001600160401b038211176116f35787528084523682840111610e2f578461165295600094019085013782015284611a83565b506004939193808210156116de5750158015906116cd575b6116b7576001600160a01b0383811692168211156116b75761168c8389611aeb565b156116b75761169a83611723565b156116b75750906001916116ae878c6110c5565b529401936115c7565b9899505050505050505050519061106482610e50565b506001600160a01b0383161561166a565b602190634e487b7160e01b6000525260246000fd5b50634e487b7160e01b60005260045260246000fd5b51908115158203610e2f57565b519060ff82168203610e2f57565b6001600160a01b0390811680156113a45760408051639407af1f60e01b8152600480820184905293919081816024817f000000000000000000000000000000000000000000000000000000000000000087165afa908115611a3b576000906000926119f7575b50159081156119ea575b506119e1578051633939883160e11b81528481018490529261010080856024817f000000000000000000000000000000000000000000000000000000000000000088165afa9485156119d65760009561190d575b505060ff60a0809501511685541161190357839060248351809581936303d3b32360e51b8352898301527f0000000000000000000000000000000000000000000000000000000000000000165afa9384156118f857600094611865575b505050506080810151156112a757516005541161186057600190565b600090565b909192938484813d83116118f1575b61187e8183610e9c565b81010312610360578251948501918583106001600160401b038411176118de57505091816118d09360809352815185526020820151602086015280820151908501526060810151606085015201611708565b608082015238808080611844565b634e487b7160e01b825260419052602490fd5b503d611874565b50513d6000823e3d90fd5b5050505050600090565b9091948282813d83116119cf575b6119258183610e9c565b81010312610360578351928301908382106001600160401b038311176119bc57506119af9160e09185528051845261195f602082016110b1565b602085015261196f8582016110b1565b85850152606081015160608501526080810151608085015261199360a08201611715565b60a08501526119a460c08201611708565b60c085015201611708565b60e08201529238806117e7565b634e487b7160e01b815260418852602490fd5b503d61191b565b83513d6000823e3d90fd5b50505050600090565b60ff915016151538611793565b809250838092503d8311611a34575b611a108183610e9c565b81010312610e2f57611a2d6020611a2683611708565b9201611715565b9038611789565b503d611a06565b82513d6000823e3d90fd5b60405160208101917f19457468657265756d205369676e6564204d6573736167653a0a3332000000008352603c820152603c815261131881610e81565b8151919060418303611ab457611aad92506020820151906060604084015193015160001a90611b7a565b9192909190565b505060009160029190565b6000546001600160a01b03163303611ad357565b60405163118cdaa760e01b8152336004820152602490fd5b919060008351905b818110611b035750600093505050565b611b0d8282610ebd565b600190811c916001600160a01b0380611b26858a6110c5565b511690808716809214611b6f57611b3d858a6110c5565b51161015611b665750810180911115611af357634e487b7160e01b600052601160045260246000fd5b92505090611af3565b509196505050505050565b91907f7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a08411611bfe57926020929160ff608095604051948552168484015260408301526060820152600092839182805260015afa15611bf25780516001600160a01b03811615611be957918190565b50809160019190565b604051903d90823e3d90fd5b5050506000916003919056fef652222313e28459528d920b65115c16c04f3efc82aaedc97be59f3f377c0d3fa2646970667358221220a4885e2be17aebab93dba2db3465e6f25698cc58eee71b613eabc6947ab8ad0164736f6c63430008190033";
+
+const VERIFIER_ABI = [
+  "constructor(address owner_, address bootstrap_, address omniCore_, address omniRegistration_, uint256 initialCommitteeSize, uint256 initialQuorumM, uint256 initialMinKycTier, uint256 initialMinStake)",
+  "function bootstrap() view returns (address)",
+  "function omniCore() view returns (address)",
+  "function omniRegistration() view returns (address)",
+  "function committeeSize() view returns (uint256)",
+  "function quorumThreshold() view returns (uint256)",
+  "function minKycTier() view returns (uint256)",
+  "function minStake() view returns (uint256)",
+  "function eligibleSnapshot() view returns (address[])",
+  "function eligibleSnapshotLength() view returns (uint256)",
+  "function isEligibleNow(address) view returns (bool)",
+  "function verifierVersion() view returns (string)",
+  "function owner() view returns (address)",
+  "function refreshEligibleSet()",
+];
+const GATEWAY_ABI = [
+  "function owner() view returns (address)",
+  "function committeeVerifier() view returns (address)",
+  "function minAttestersForCommittee() view returns (uint256)",
+  "function legacyDisabled() view returns (bool)",
+  "function approvedVerifierVersions(bytes32) view returns (bool)",
+  "function setCommitteeVerifier(address)",
+];
+const BOOTSTRAP_ABI = [
+  "function getActiveNodes(uint8,uint256) view returns (address[])",
+  "function isNodeActive(address) view returns (bool,uint8)",
+];
+
+// ─── args ───────────────────────────────────────────────────────────────────
+const argv = process.argv.slice(2);
+const argVal = (name, dflt) => {
+  const i = argv.indexOf(name);
+  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : dflt;
+};
+const EXECUTE = argv.includes("--execute");
+const KEY_DIR = argVal("--key-dir", "C:\\Users\\rickc\\ob-keys");
+const RPC = argVal("--rpc", DEFAULT_RPC);
+
+const OVERRIDES = { maxFeePerGas: MAX_FEE_PER_GAS, maxPriorityFeePerGas: 0n };
+
+function fail(msg) {
+  console.error("\n🛑 STOP: " + msg);
+  process.exit(1);
+}
+function assert(cond, msg) {
+  if (!cond) fail(msg);
+}
+function h(n) {
+  return "0x" + BigInt(n).toString(16);
+}
+
+// ─── key discovery: address from content, never from the file name ──────────
+function loadKeys(dir) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    fail(`cannot read key directory ${dir}: ${e.message}`);
+  }
+  const found = new Map(); // lowercase address -> { path, wallet }
+  for (const name of names) {
+    const full = path.join(dir, name);
+    let st;
+    try {
+      st = fs.statSync(full);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.size > 65536) continue;
+    let text;
+    try {
+      text = fs.readFileSync(full, "utf8");
+    } catch {
+      continue;
+    }
+    const m = text.match(/(?:0x)?[0-9a-fA-F]{64}/);
+    if (!m) continue;
+    let wallet;
+    try {
+      wallet = new ethers.Wallet("0x" + m[0].replace(/^0x/i, ""));
+    } catch {
+      continue;
+    }
+    const addr = wallet.address.toLowerCase();
+    if (!found.has(addr)) found.set(addr, { path: full, wallet });
+  }
+  return found;
+}
+
+(async () => {
+  console.log("OmniBazaar — replace the KYC committee verifier");
+  console.log("mode:", EXECUTE ? "EXECUTE (broadcasts)" : "DRY RUN (read-only)");
+  console.log("key dir:", KEY_DIR);
+  console.log("rpc:", RPC);
+
+  const provider = new ethers.JsonRpcProvider(RPC, CHAIN_ID, { staticNetwork: true });
+  const net = await provider.getNetwork();
+  assert(Number(net.chainId) === CHAIN_ID, `wrong chain: ${net.chainId}, expected ${CHAIN_ID}`);
+  const blockNumber = await provider.getBlockNumber();
+  console.log("chain 88008, block", blockNumber);
+
+  const gateway = new ethers.Contract(GATEWAY, GATEWAY_ABI, provider);
+  const oldV = new ethers.Contract(OLD_VERIFIER, VERIFIER_ABI, provider);
+  const bootstrap = new ethers.Contract(LIVE_BOOTSTRAP, BOOTSTRAP_ABI, provider);
+
+  const [gwOwner, gwVerifier, legacyDisabled] = await Promise.all([
+    gateway.owner(),
+    gateway.committeeVerifier(),
+    gateway.legacyDisabled(),
+  ]);
+  const [oldBootstrap, oldVersion, oldSize, oldQuorum, oldMinKyc, oldMinStake] = await Promise.all([
+    oldV.bootstrap(),
+    oldV.verifierVersion(),
+    oldV.committeeSize(),
+    oldV.quorumThreshold(),
+    oldV.minKycTier(),
+    oldV.minStake(),
+  ]);
+  const activeGateways = (await bootstrap.getActiveNodes(0, 256)).map((a) => a.toLowerCase());
+
+  console.log("\ncurrent state");
+  console.log("  gateway owner           ", gwOwner);
+  console.log("  gateway committeeVerifier", gwVerifier);
+  console.log("  gateway legacyDisabled  ", legacyDisabled);
+  console.log("  old verifier version    ", oldVersion);
+  console.log("  old verifier bootstrap  ", oldBootstrap, oldBootstrap.toLowerCase() === OLD_BOOTSTRAP.toLowerCase() ? "(ABANDONED registry)" : "");
+  console.log("  old verifier params     ", `${oldSize}/${oldQuorum}/${oldMinKyc}/${oldMinStake}`);
+  console.log("  live registry gateways  ", activeGateways.length, "(passing the same params is the point of the swap)");
+
+  // preconditions — nothing may be broadcast unless every one holds
+  assert(gwOwner.toLowerCase() === DEPLOYER.toLowerCase(), `gateway owner is ${gwOwner}, expected the deployer ${DEPLOYER}`);
+  assert(gwVerifier.toLowerCase() === OLD_VERIFIER.toLowerCase(), `gateway already points at ${gwVerifier} — nothing to do, or a different swap is in progress`);
+  assert(oldVersion === EXPECTED_VERSION, `old verifier version is "${oldVersion}" — the new one would be "${EXPECTED_VERSION}", so the gateway's whitelist no longer matches`);
+  assert(oldBootstrap.toLowerCase() === OLD_BOOTSTRAP.toLowerCase(), "the old verifier does not read the abandoned registry as expected — re-measure before swapping");
+  assert(Number(oldSize) === Number(COMMITTEE_SIZE) && Number(oldQuorum) === Number(QUORUM), "old verifier parameters differ from 5/4 — do not assume");
+  assert(Number(oldMinKyc) === Number(MIN_KYC_TIER) && oldMinStake === MIN_STAKE, "old verifier KYC/stake thresholds differ — do not assume");
+  assert(activeGateways.length >= Number(COMMITTEE_SIZE), `live registry has only ${activeGateways.length} active gateway nodes; the gateway setter needs >= ${COMMITTEE_SIZE}`);
+
+  const versionApproved = await gateway.approvedVerifierVersions(ethers.keccak256(ethers.toUtf8Bytes(EXPECTED_VERSION)));
+  assert(versionApproved, `"${EXPECTED_VERSION}" is not on the gateway's approved-verifier whitelist`);
+
+  const keys = loadKeys(KEY_DIR);
+  const succ = keys.get(SUCCESSOR.toLowerCase());
+  const dep = keys.get(DEPLOYER.toLowerCase());
+  assert(succ !== undefined, `no key in ${KEY_DIR} derives to the successor ${SUCCESSOR}`);
+  assert(dep !== undefined, `no key in ${KEY_DIR} derives to the gateway owner ${DEPLOYER}`);
+  console.log("\nkeys resolved by derived address");
+  console.log("  successor", SUCCESSOR, "->", succ.path);
+  console.log("  deployer ", DEPLOYER, "->", dep.path);
+
+  // NonceManager: the deploy is immediately followed by another transaction
+  // from the same account, and a stale nonce read would burn a broadcast.
+  const succSigner = new ethers.NonceManager(succ.wallet.connect(provider));
+  const depSigner = new ethers.NonceManager(dep.wallet.connect(provider));
+  let succBal = await provider.getBalance(SUCCESSOR);
+  let depBal = await provider.getBalance(DEPLOYER);
+  const succNonce = await provider.getTransactionCount(SUCCESSOR);
+  console.log("  successor balance", ethers.formatEther(succBal), "native, nonce", succNonce);
+  console.log("  deployer  balance", ethers.formatEther(depBal), "native, nonce", await provider.getTransactionCount(DEPLOYER));
+
+  const needsFunding = succBal >= 0n && (await provider.getBalance(DEPLOYER)) < 5_000_000_000_000n;
+  const predicted = ethers.getCreateAddress({ from: SUCCESSOR, nonce: succNonce + (needsFunding ? 1 : 0) });
+  console.log("\nplan");
+  console.log("  1. deploy RandomCommitteeVerifierV2 at (predicted)", predicted);
+  console.log("     owner", SUCCESSOR, "bootstrap", LIVE_BOOTSTRAP);
+  console.log("     params", `${COMMITTEE_SIZE}/${QUORUM}/${MIN_KYC_TIER}/1e24`);
+  console.log("  2. refreshEligibleSet() on the new verifier");
+  console.log("  3. gateway.setCommitteeVerifier(new) signed by the deployer");
+  if (needsFunding) {
+    console.log("  0. fund the deployer with", ethers.formatEther(DUST_TO_DEPLOYER), "native XOM for the setter's gas (from the successor)");
+  }
+
+  if (!EXECUTE) {
+    console.log("\nDRY RUN OK — every precondition holds. Re-run with --execute to broadcast.");
+    return;
+  }
+
+  const out = {};
+
+  // 0. gas for the gateway setter
+  depBal = await provider.getBalance(DEPLOYER);
+  if (depBal < DUST_TO_DEPLOYER / 2n) {
+    console.log("\n[0] funding the deployer with", ethers.formatEther(DUST_TO_DEPLOYER), "native XOM…");
+    const tx = await succSigner.sendTransaction({ to: DEPLOYER, value: DUST_TO_DEPLOYER, gasLimit: 21000n, ...OVERRIDES });
+    const rc = await tx.wait();
+    console.log("    tx", tx.hash, "status", rc.status);
+    out.fundTx = tx.hash;
+  }
+
+  // 1. deploy
+  console.log("\n[1] deploying…");
+  assert(ethers.sha256(BYTECODE) === CREATION_CODE_SHA256, "embedded creation bytecode does not match its recorded hash — refusing to deploy");
+  const factory = new ethers.ContractFactory(VERIFIER_ABI, BYTECODE, succSigner);
+  const verifier = await factory.deploy(
+    SUCCESSOR, LIVE_BOOTSTRAP, OMNI_CORE, OMNI_REGISTRATION,
+    COMMITTEE_SIZE, QUORUM, MIN_KYC_TIER, MIN_STAKE,
+    { ...OVERRIDES, gasLimit: 4000000n },
+  );
+  const deployTx = verifier.deploymentTransaction();
+  console.log("    tx", deployTx.hash);
+  const deployRc = await deployTx.wait();
+  const newVerifier = await verifier.getAddress();
+  console.log("    deployed at", newVerifier, "status", deployRc.status, "gasUsed", deployRc.gasUsed.toString());
+
+  // sanity on the fresh contract
+  const [nBoot, nVersion, nSize, nQuorum, nKyc, nStake, nOwner] = await Promise.all([
+    verifier.bootstrap(), verifier.verifierVersion(), verifier.committeeSize(),
+    verifier.quorumThreshold(), verifier.minKycTier(), verifier.minStake(), verifier.owner(),
+  ]);
+  assert(nBoot.toLowerCase() === LIVE_BOOTSTRAP.toLowerCase(), "new verifier bootstrap is wrong");
+  assert(nVersion === EXPECTED_VERSION, `new verifier version "${nVersion}" is not what the gateway whitelists`);
+  assert(nSize === COMMITTEE_SIZE && nQuorum === QUORUM && nKyc === MIN_KYC_TIER && nStake === MIN_STAKE, "new verifier parameters are wrong");
+  assert(nOwner.toLowerCase() === SUCCESSOR.toLowerCase(), "new verifier owner is wrong");
+
+  // 2. refresh
+  console.log("\n[2] refreshEligibleSet()…");
+  const rTx = await verifier.refreshEligibleSet({ ...OVERRIDES, gasLimit: 8000000n });
+  const rRc = await rTx.wait();
+  console.log("    tx", rTx.hash, "status", rRc.status, "gasUsed", rRc.gasUsed.toString());
+  const snapshot = (await verifier.eligibleSnapshot()).map((a) => a.toLowerCase());
+  console.log("    snapshot", snapshot.length, snapshot.join(" "));
+  assert(snapshot.length >= Number(COMMITTEE_SIZE), `snapshot has ${snapshot.length} entries, committeeSize is ${COMMITTEE_SIZE} — the gateway setter would revert`);
+  const snapSet = new Set(snapshot);
+  const missing = activeGateways.filter((a) => !snapSet.has(a));
+  if (missing.length > 0) {
+    console.log("    ⚠ active gateway nodes that are NOT eligible (tier/stake/heartbeat):", missing.join(" "));
+  }
+  for (const a of snapshot) {
+    const active = await bootstrap.isNodeActive(a);
+    assert(active[0], `snapshot member ${a} is not an active gateway in the live registry — the snapshot is not what it should be`);
+  }
+  assert(snapshot.length === activeGateways.length - missing.length, "snapshot does not match the live registry's active gateway set");
+
+  // 3. repoint the gateway
+  console.log("\n[3] gateway.setCommitteeVerifier(" + newVerifier + ") from the deployer…");
+  const sTx = await gateway.connect(depSigner).setCommitteeVerifier(newVerifier, { ...OVERRIDES, gasLimit: 300000n });
+  const sRc = await sTx.wait();
+  console.log("    tx", sTx.hash, "status", sRc.status, "gasUsed", sRc.gasUsed.toString());
+  assert(sRc.status === 1, "setCommitteeVerifier reverted");
+
+  // 4. read back
+  const finalVerifier = await gateway.committeeVerifier();
+  const finalMinAttesters = await gateway.minAttestersForCommittee();
+  const finalSnapshot = await verifier.eligibleSnapshotLength();
+  assert(finalVerifier.toLowerCase() === newVerifier.toLowerCase(), "gateway read-back does not show the new verifier");
+  assert(Number(finalMinAttesters) === Number(QUORUM), `gateway minAttestersForCommittee is ${finalMinAttesters}, expected ${QUORUM}`);
+
+  console.log("\n✅ DONE — report this block back");
+  console.log(JSON.stringify({
+    newVerifier,
+    predicted,
+    deployTx: deployTx.hash,
+    refreshTx: rTx.hash,
+    setterTx: sTx.hash,
+    fundTx: out.fundTx ?? null,
+    deployGasUsed: deployRc.gasUsed.toString(),
+    setterGasUsed: sRc.gasUsed.toString(),
+    gatewayVerifier: finalVerifier,
+    gatewayMinAttesters: finalMinAttesters.toString(),
+    verifierSnapshotLength: finalSnapshot.toString(),
+    verifierOwner: nOwner,
+    verifierBootstrap: nBoot,
+  }, null, 2));
+  console.log("\nDo NOT restart any gateway now; the code change ships after this.");
+})().catch((e) => {
+  console.error("\n🛑 FAILED:", e.shortMessage || e.message);
+  process.exit(1);
+});
