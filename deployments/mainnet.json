@@ -6,9 +6,10 @@
   "deployer": "0x021868f2E3D49C059EF52B539AAa933B437e0321",
   "oddaoTreasury": "0x664B6347a69A22b35348D42E4640CA92e1609378",
   "deployedAt": "2026-08-17T18:53:56.694Z",
-  "lastUpdated": "2026-11-18",
+  "lastUpdated": "2026-12-04",
   "notes": {
-    "OmniVotingPowerCap": "Corrected 2026-11-18. OmniGovernance.votingPowerCap() returns 0x5E5ad7D97E9b3283883d6d62C797f9F57773e7e2 and capBps(treasury) reads 700 there. The previously recorded 0xDe100e9830271B3c53F218bb3edD2cbd8e73E874 is an older deployment that still has bytecode but caps nobody (capBps reads 0 for every address measured); believing it was live is what made two remediation sessions conclude no address was capped."
+    "OmniVotingPowerCap": "Corrected 2026-11-18. OmniGovernance.votingPowerCap() returns 0x5E5ad7D97E9b3283883d6d62C797f9F57773e7e2 and capBps(treasury) reads 700 there. The previously recorded 0xDe100e9830271B3c53F218bb3edD2cbd8e73E874 is an older deployment that still has bytecode but caps nobody (capBps reads 0 for every address measured); believing it was live is what made two remediation sessions conclude no address was capped.",
+    "RandomCommitteeVerifierV2": "Replaced 2026-12-04. The previous verifier 0xE6c069565248feBa3C211465f32D89eB42D5193c reads Bootstrap_Old_RedTeamCampaign 0x6B96a83655040aB3C315195C3cB0CabAD42C981b (last written 2026-08-14), so no newly onboarded address could ever become committee-eligible; bootstrap is immutable and the contract is not a proxy. The replacement 0x543af7B01261a561e74744f7cb0851f3FFDDb90d is byte-identical apart from its immutable pointer to the live Bootstrap 0xB7317dF915464eD08b287843b67cD750966e79F8. The KYC gateway 0x633Ae1a137A658818513f16a5C041ac20a1862Ee was repointed by setCommitteeVerifier (tx 0x0476f4b923c3be1a4b647def279607948f1d2c1d363b94e6950b4402b9f378ba). The old verifier stays deployed, verified and refreshed for rollback (one setter call)."
   },
   "contracts": {
     "Multicall3": "0x36B7d688Ba216049c1ed5d349F9c4282920Ddd99",
@@ -118,7 +119,7 @@
     "MarketplaceRootRegistry": "0x85d9D4Df11aD55FAF2DA7c4bd8D2B74625520d5A",
     "OmniConduit": "0xEb887943613a83Ec76fDA6C7ceb908ec9b4ebBc9",
     "NFTExchange": "0x57Ff032B71167A6fF6D33f5912f33df4328BD360",
-    "RandomCommitteeVerifierV2": "0xE6c069565248feBa3C211465f32D89eB42D5193c",
+    "RandomCommitteeVerifierV2": "0x543af7B01261a561e74744f7cb0851f3FFDDb90d",
     "PerpetualSettlement": "0x25d1DcA5909d8106cF54395763d3D221B52af5B5",
     "PerpetualSettlementImplementation": "0x0737032E6220F9d90d2900305F87a29380e4F9F4",
     "PioneerAllowlist": "0xcC123970D1b5E3161D0CD5A4fFD34d9B16dC281d",
