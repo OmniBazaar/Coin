@@ -88,6 +88,8 @@ const BOOTSTRAP_ABI = ["function getActiveNodes(uint8,uint256) view returns (add
 const GOVERNOR_ABI = [
   "function propose(uint8 proposalType,address[] targets,uint256[] values,bytes[] calldatas,string description) returns (uint256)",
   "function state(uint256) view returns (uint8)",
+  "function getVotingPowerAt(address,uint256) view returns (uint256)",
+  "function proposalThreshold() view returns (uint256)",
   "event ProposalCreated(uint256 proposalId,address proposer,uint8 proposalType,uint256 voteStart)",
 ];
 const STATE = [
@@ -264,6 +266,15 @@ async function propose(provider, keyDir, verifier, execute) {
   console.log(`  target ${REGISTRY}`);
   console.log(`  calldata ${calldata}`);
   console.log(`  selector setVerifier = ${calldata.slice(0, 10)} (routine)`);
+  const block = await provider.getBlockNumber();
+  const [power, threshold] = await Promise.all([
+    governor.getVotingPowerAt(wallet.address, block - 1),
+    governor.proposalThreshold(),
+  ]);
+  console.log(`  voting power ${ethers.formatEther(power)} (threshold ${ethers.formatEther(threshold)})`);
+  if (power < threshold) {
+    throw new Error("This account cannot propose: voting power is below the threshold.");
+  }
 
   if (!execute) {
     console.log("  DRY RUN — proposal not sent. Re-run with --propose --execute.");
