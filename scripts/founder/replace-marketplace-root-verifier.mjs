@@ -88,6 +88,7 @@ const BOOTSTRAP_ABI = ["function getActiveNodes(uint8,uint256) view returns (add
 const GOVERNOR_ABI = [
   "function propose(uint8 proposalType,address[] targets,uint256[] values,bytes[] calldatas,string description) returns (uint256)",
   "function state(uint256) view returns (uint8)",
+  "event ProposalCreated(uint256 proposalId,address proposer,uint8 proposalType,uint256 voteStart)",
 ];
 const STATE = [
   "Pending", "Active", "Defeated", "Succeeded",
@@ -275,12 +276,30 @@ async function propose(provider, keyDir, verifier, execute) {
     maxPriorityFeePerGas: 0n,
   });
   console.log(`  propose tx ${tx.hash}`);
-  await tx.wait();
-  // The proposal id is the hash of the description-plus-payload, not the tx
-  // return value; read the counter and the state instead of guessing.
-  const count = await provider.getTransactionCount(wallet.address);
-  console.log(`  treasury nonce now ${count}; read the new proposal with --status`);
-  return undefined;
+  const receipt = await tx.wait();
+  // Read the id from the event rather than a counter: the event is the
+  // governor's own record of what it created.
+  let proposalId;
+  for (const log of receipt.logs) {
+    try {
+      const parsed = governor.interface.parseLog(log);
+      if (parsed?.name === "ProposalCreated") {
+        proposalId = parsed.args[0];
+        break;
+      }
+    } catch {
+      /* not ours */
+    }
+  }
+  if (proposalId === undefined) {
+    throw new Error("propose confirmed but no ProposalCreated event was found");
+  }
+  console.log(`  proposal ${proposalId.toString()} created, state ${STATE[Number(await governor.state(proposalId))]}`);
+  console.log(
+    `  next: vote For after the 48-hour delay (Coin/scripts/governance/vote-proposal.mjs --id ${proposalId.toString()}), ` +
+      "then queue after the 7-day vote and execute after the 48-hour timelock.",
+  );
+  return proposalId.toString();
 }
 
 async function status(provider, verifier) {
