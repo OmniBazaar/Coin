@@ -2,25 +2,23 @@
 /**
  * Restore RECORDER_ROLE to the five rotated validator signers.
  *
- * Measured 2026-12-07: the five gateway validators run with new signer keys
- * (the 2026-12-04 rotation), but ValidatorActivityLedger still authorizes the
- * five OLD signer addresses. Every `recordEpochActivity` call therefore reverts
- * with AccessControlUnauthorizedAccount, so no validator is marked active, so
- * OmniValidatorRewards pays nobody and routes no overflow.
+ * Measured 2026-12-07: the gateway signer keys were rotated on 2026-12-04, but
+ * ValidatorActivityLedger still authorizes the five OLD signer addresses.
+ * Every recordEpochActivity call reverts AccessControlUnauthorizedAccount, so
+ * no validator is marked active, no validator is paid, and no overflow is
+ * routed. The ledger's DEFAULT_ADMIN_ROLE is the cold successor.
  *
- * The ledger's DEFAULT_ADMIN_ROLE is the cold successor
- * 0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e. This script dry-runs or sends
- * the five `grantRole` calls. It never prints or stores a secret.
+ * RUN IT (Windows PowerShell, from C:\Users\rickc\ob-keys):
+ *   node restore-recorder.cjs
+ *       -> dry run: prints the role state and whether each grant would pass
+ *   node restore-recorder.cjs --execute
+ *       -> sends the five grants and prints each transaction hash
  *
- * Commands:
- *   dryrun   (default) simulate all five grants from the successor; no key
- *   send     send the five grants (needs the successor key)
- *
- * Key lookup: --key-file <path>, else SUCCESSOR_KEY_FILE, else
- *   ~/.avalanche-cli/key/deployer.pk
+ * The successor key is chosen BY DERIVED ADDRESS across every .pk in the
+ * current folder, never by file name (the names in this folder are inverted).
+ * READ-ONLY without --execute.
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { ethers } from "ethers";
 
@@ -39,7 +37,7 @@ const VALIDATORS = [
   "0x45580E16Ef40dc032f1ec181FD495B9A073aD3d2", // gateway 5
 ];
 
-const LEDGER_ABI = [
+const ABI = [
   "function hasRole(bytes32,address) view returns (bool)",
   "function grantRole(bytes32,address)",
 ];
@@ -48,80 +46,78 @@ function log(message) {
   console.log(`[recorder-roles] ${message}`);
 }
 
-function argValue(flag) {
-  const i = process.argv.indexOf(flag);
-  return i === -1 ? undefined : process.argv[i + 1];
+function parseArgs() {
+  const argv = process.argv.slice(2);
+  return {
+    execute: argv.includes("--execute"),
+    keyDir:
+      argv.find((a) => a.startsWith("--key-dir="))?.slice("--key-dir=".length) ??
+      (argv.includes("--key-dir")
+        ? argv[argv.indexOf("--key-dir") + 1]
+        : process.cwd()),
+  };
 }
 
-function keyFile() {
-  return (
-    argValue("--key-file") ||
-    process.env.SUCCESSOR_KEY_FILE ||
-    process.env.GOV_KEY_FILE ||
-    path.join(os.homedir(), ".avalanche-cli", "key", "deployer.pk")
-  ).replace(/^~/, os.homedir());
+/** Find the key whose derived address is `wanted`; ignore file names. */
+function keyByAddress(keyDir, wanted) {
+  for (const name of fs.readdirSync(keyDir)) {
+    if (!name.toLowerCase().endsWith(".pk")) continue;
+    const raw = fs
+      .readFileSync(path.join(keyDir, name), "utf8")
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    const hex = raw.startsWith("0x") ? raw : `0x${raw}`;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) continue;
+    const wallet = new ethers.Wallet(hex);
+    if (wallet.address.toLowerCase() === wanted.toLowerCase()) {
+      return { wallet, file: name };
+    }
+  }
+  throw new Error(`no .pk in ${keyDir} derives ${wanted}`);
 }
 
 async function main() {
-  const command = process.argv[2] ?? "dryrun";
+  const { execute, keyDir } = parseArgs();
   const provider = new ethers.JsonRpcProvider(RPC_URL, 88008);
-  const ledger = new ethers.Contract(LEDGER, LEDGER_ABI, provider);
+  const ledger = new ethers.Contract(LEDGER, ABI, provider);
 
   log(`ledger ${LEDGER}`);
   log(`role ${RECORDER_ROLE}`);
-  log(`admin ${SUCCESSOR}`);
+  log(`admin (successor) ${SUCCESSOR}`);
 
   for (const validator of VALIDATORS) {
-    const held = await ledger.hasRole(RECORDER_ROLE, validator);
-    log(`${validator} holds RECORDER_ROLE: ${held}`);
+    log(
+      `${validator} holds RECORDER_ROLE: ${await ledger.hasRole(
+        RECORDER_ROLE,
+        validator,
+      )}`,
+    );
   }
 
-  if (command === "dryrun") {
-    for (const validator of VALIDATORS) {
-      if (await ledger.hasRole(RECORDER_ROLE, validator)) {
-        log(`${validator} already authorized — skipping simulation`);
-        continue;
-      }
-      await provider.call({
-        from: SUCCESSOR,
-        to: LEDGER,
-        data: ledger.interface.encodeFunctionData("grantRole", [
-          RECORDER_ROLE,
-          validator,
-        ]),
-      });
-      log(`${validator} grant simulated OK`);
-    }
-    log("dryrun complete; no transaction sent");
+  for (const validator of VALIDATORS) {
+    if (await ledger.hasRole(RECORDER_ROLE, validator)) continue;
+    await provider.call({
+      from: SUCCESSOR,
+      to: LEDGER,
+      data: ledger.interface.encodeFunctionData("grantRole", [
+        RECORDER_ROLE,
+        validator,
+      ]),
+    });
+    log(`${validator} grant simulated OK`);
+  }
+  log("dry run complete");
+
+  if (!execute) {
+    log("no transaction sent; add --execute to send");
     return;
   }
 
-  if (command !== "send") {
-    throw new Error(`unknown command ${command}; use dryrun|send`);
-  }
+  const { wallet, file } = keyByAddress(keyDir, SUCCESSOR);
+  log(`using key file ${file}`);
+  const signer = wallet.connect(provider);
+  const writable = new ethers.Contract(LEDGER, ABI, signer);
 
-  const file = keyFile();
-  if (!fs.existsSync(file)) {
-    throw new Error(
-      `successor key file not found at ${file}. Run on the machine that holds ` +
-        "the cold successor key, or pass --key-file.",
-    );
-  }
-  const raw = fs
-    .readFileSync(file, "utf8")
-    .trim()
-    .replace(/^["']|["']$/g, "");
-  const wallet = new ethers.Wallet(
-    raw.startsWith("0x") ? raw : `0x${raw}`,
-    provider,
-  );
-  if (wallet.address.toLowerCase() !== SUCCESSOR.toLowerCase()) {
-    throw new Error(
-      `the key derives ${wallet.address}, expected ${SUCCESSOR}. Nothing sent.`,
-    );
-  }
-
-  const writable = new ethers.Contract(LEDGER, LEDGER_ABI, wallet);
   for (const validator of VALIDATORS) {
     if (await writable.hasRole(RECORDER_ROLE, validator)) {
       log(`${validator} already authorized — skipping`);
