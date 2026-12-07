@@ -42,7 +42,11 @@ const ABI = [
   "function state(uint256 proposalId) view returns (uint8)",
   "function castVote(uint256 proposalId, uint8 support)",
   "function getVotingPowerAt(address account, uint256 blockNumber) view returns (uint256)",
-  "function proposals(uint256 proposalId) view returns (address proposer, uint8 proposalType, bool executed, uint64 voteStart, uint64 voteEnd, uint256 forVotes, uint256 againstVotes, uint256 abstainVotes, bytes32 descriptionHash)",
+  // Field order copied from the deployed contract's own artifact. The earlier
+  // form put voteStart right after `executed`, which is where `cancelled` sits,
+  // so any read of this tuple would have reported the wrong numbers while still
+  // decoding without error.
+  "function proposals(uint256 proposalId) view returns (address proposer, uint8 proposalType, bool executed, bool cancelled, bool queued, bytes32 descriptionHash, uint256 snapshotBlock, uint256 snapshotTotalSupply, uint256 voteStart, uint256 voteEnd, uint256 forVotes, uint256 againstVotes, uint256 abstainVotes)",
 ];
 
 /** Parse the flags this script accepts. */
