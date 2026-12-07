@@ -115,7 +115,7 @@ function parseArgs(argv) {
 }
 
 /** Read every plausible key file in a directory and index it by address. */
-function keysByAddress(dir) {
+function keysByAddress(dir, provider) {
   const found = new Map();
   for (const name of fs.readdirSync(dir)) {
     const file = path.join(dir, name);
@@ -130,7 +130,10 @@ function keysByAddress(dir) {
     const m = text.match(/(?:0x)?([0-9a-fA-F]{64})/);
     if (!m) continue;
     try {
-      const wallet = new ethers.Wallet(`0x${m[1]}`);
+      // The provider is attached BEFORE anything signs. Without it every send
+      // fails with "missing provider (operation=sendTransaction)", a failure a
+      // dry run cannot surface because a dry run returns before sending.
+      const wallet = new ethers.Wallet(`0x${m[1]}`, provider);
       found.set(wallet.address.toLowerCase(), { wallet, file });
     } catch {
       /* not a key */
@@ -139,8 +142,8 @@ function keysByAddress(dir) {
   return found;
 }
 
-function signerFor(dir, expected, role) {
-  const keys = keysByAddress(dir);
+function signerFor(dir, expected, role, provider) {
+  const keys = keysByAddress(dir, provider);
   const hit = keys.get(expected.toLowerCase());
   if (!hit) {
     throw new Error(
@@ -149,7 +152,16 @@ function signerFor(dir, expected, role) {
         `Do not rename files to make this pass — the name proves nothing.`,
     );
   }
-  return hit;
+  // A NonceManager is required, not cosmetic. A deploy followed immediately by
+  // a second transaction re-used nonce 0: the provider answers
+  // eth_getTransactionCount from a short-lived cache, so the refresh call could
+  // not see the deploy it had just mined (reproduced on an anvil fork of chain
+  // 88008, 2026-12-07). The manager tracks the account's nonce itself.
+  return {
+    ...hit,
+    wallet: new ethers.NonceManager(hit.wallet),
+    address: hit.wallet.address,
+  };
 }
 
 function artifact() {
@@ -182,16 +194,16 @@ async function explainCurrent(provider) {
 }
 
 async function deploy(provider, keyDir, execute) {
-  const { wallet, file } = signerFor(keyDir, SUCCESSOR, "successor");
-  console.log(`\nDeployer: successor ${wallet.address} (${path.basename(file)})`);
-  console.log(`  nonce ${await provider.getTransactionCount(wallet.address)}`);
-  console.log(`  balance ${ethers.formatEther(await provider.getBalance(wallet.address))} native`);
+  const { wallet, file, address } = signerFor(keyDir, SUCCESSOR, "successor", provider);
+  console.log(`\nDeployer: successor ${address} (${path.basename(file)})`);
+  console.log(`  nonce ${await provider.getTransactionCount(address)}`);
+  console.log(`  balance ${ethers.formatEther(await provider.getBalance(address))} native`);
 
   const art = artifact();
   const factory = new ethers.ContractFactory(art.abi, art.bytecode, wallet);
   const predicted = ethers.getCreateAddress({
-    from: wallet.address,
-    nonce: await provider.getTransactionCount(wallet.address),
+    from: address,
+    nonce: await provider.getTransactionCount(address),
   });
   console.log(`  predicted verifier: ${predicted}`);
   const args = [
@@ -213,13 +225,13 @@ async function deploy(provider, keyDir, execute) {
   const contract = await factory.deploy(...args);
   console.log(`  deploy tx ${contract.deploymentTransaction().hash}`);
   const receipt = await contract.deploymentTransaction().wait();
-  const address = await contract.getAddress();
-  console.log(`  deployed ${address} in block ${receipt.blockNumber} (gas ${receipt.gasUsed})`);
-  if (address.toLowerCase() !== predicted.toLowerCase()) {
-    throw new Error(`Predicted ${predicted} but deployed ${address}`);
+  const deployed = await contract.getAddress();
+  console.log(`  deployed ${deployed} in block ${receipt.blockNumber} (gas ${receipt.gasUsed})`);
+  if (deployed.toLowerCase() !== predicted.toLowerCase()) {
+    throw new Error(`Predicted ${predicted} but deployed ${deployed}`);
   }
 
-  const v = new ethers.Contract(address, VERIFIER_ABI, wallet);
+  const v = new ethers.Contract(deployed, VERIFIER_ABI, wallet);
   const refreshTx = await v.refreshEligibleSet({ gasLimit: 1_000_000n, maxFeePerGas: 100n, maxPriorityFeePerGas: 0n });
   console.log(`  refreshEligibleSet tx ${refreshTx.hash}`);
   await refreshTx.wait();
@@ -243,11 +255,11 @@ async function deploy(provider, keyDir, execute) {
     }
   }
   console.log(`  all ${active.length} live gateways are eligible.`);
-  return address;
+  return deployed;
 }
 
 async function propose(provider, keyDir, verifier, execute) {
-  const { wallet, file } = signerFor(keyDir, TREASURY, "treasury");
+  const { wallet, file, address } = signerFor(keyDir, TREASURY, "treasury", provider);
   const governor = new ethers.Contract(GOVERNOR, GOVERNOR_ABI, wallet);
   const calldata = new ethers.Interface(REGISTRY_ABI).encodeFunctionData(
     "setVerifier",
@@ -262,13 +274,13 @@ async function propose(provider, keyDir, verifier, execute) {
     "1e24 and the owner is the successor; this changes no root, parameter or ad" +
     "ministrative power, only which registry the committee is read from.";
 
-  console.log(`\nProposer: treasury ${wallet.address} (${path.basename(file)})`);
+  console.log(`\nProposer: treasury ${address} (${path.basename(file)})`);
   console.log(`  target ${REGISTRY}`);
   console.log(`  calldata ${calldata}`);
   console.log(`  selector setVerifier = ${calldata.slice(0, 10)} (routine)`);
   const block = await provider.getBlockNumber();
   const [power, threshold] = await Promise.all([
-    governor.getVotingPowerAt(wallet.address, block - 1),
+    governor.getVotingPowerAt(address, block - 1),
     governor.proposalThreshold(),
   ]);
   console.log(`  voting power ${ethers.formatEther(power)} (threshold ${ethers.formatEther(threshold)})`);
