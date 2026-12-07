@@ -90,7 +90,12 @@ const GOVERNOR_ABI = [
   "function state(uint256) view returns (uint8)",
   "function getVotingPowerAt(address,uint256) view returns (uint256)",
   "function proposalThreshold() view returns (uint256)",
-  "event ProposalCreated(uint256 proposalId,address proposer,uint8 proposalType,uint256 voteStart)",
+  // `indexed` matters: this governor indexes the id, and a fragment that omits it
+  // makes ethers expect the id in `data` instead of `topics`, so parsing the real
+  // log throws "data out-of-bounds". That is what produced "propose confirmed but
+  // no ProposalCreated event was found" on 2026-12-07 even though proposal 24 had
+  // been created (measured from chain: the event's id sits in topics[1]).
+  "event ProposalCreated(uint256 indexed proposalId,address indexed proposer,uint8 indexed proposalType,uint256 voteStart)",
 ];
 const STATE = [
   "Pending", "Active", "Defeated", "Succeeded",
@@ -306,7 +311,11 @@ async function propose(provider, keyDir, verifier, execute) {
   // Read the id from the event rather than a counter: the event is the
   // governor's own record of what it created.
   let proposalId;
+  const PROPOSAL_CREATED = ethers.id(
+    "ProposalCreated(uint256,address,uint8,uint256)",
+  );
   for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== GOVERNOR.toLowerCase()) continue;
     try {
       const parsed = governor.interface.parseLog(log);
       if (parsed?.name === "ProposalCreated") {
@@ -314,11 +323,23 @@ async function propose(provider, keyDir, verifier, execute) {
         break;
       }
     } catch {
-      /* not ours */
+      /* fall through to the topic form below */
+    }
+    // The id is the first indexed argument, so it is topics[1] whether or not
+    // the ABI fragment above can decode the rest of the log.
+    if (
+      log.topics[0]?.toLowerCase() === PROPOSAL_CREATED.toLowerCase() &&
+      log.topics.length >= 2
+    ) {
+      proposalId = BigInt(log.topics[1]);
+      break;
     }
   }
   if (proposalId === undefined) {
-    throw new Error("propose confirmed but no ProposalCreated event was found");
+    throw new Error(
+      `propose confirmed in tx ${tx.hash} but no ProposalCreated event was found; ` +
+        "read the governor's proposalCount to find the id",
+    );
   }
   console.log(`  proposal ${proposalId.toString()} created, state ${STATE[Number(await governor.state(proposalId))]}`);
   console.log(
