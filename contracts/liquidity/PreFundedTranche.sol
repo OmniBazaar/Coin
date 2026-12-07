@@ -612,7 +612,7 @@ contract PreFundedTranche is ReentrancyGuard {
         // actual balance minus the credit still owed to stakers. This is exact
         // and can never overstate, unlike an allocation-based formula (which
         // lags credited dust by a few wei).
-        if (!finalized || nextTrancheStarted) return 0;
+        if (!finalized || stakeToSettle != 0 || nextTrancheStarted) return 0;
         uint256 balance = xom.balanceOf(address(this));
         uint256 owed = totalPaid > totalWithdrawn
             ? totalPaid - totalWithdrawn
