@@ -20,7 +20,6 @@ const { expect } = require('chai');
 const { ethers } = require('hardhat');
 const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
-const GRACE = 7 * 24 * 60 * 60;
 const MODE = { PERSONAL: 0, OVERFLOW: 1, ROLLOVER: 2 };
 const BPS = 10_000n;
 const DURATION = 1000;
@@ -108,13 +107,15 @@ describe('PreFundedTranche — adversarial invariants', function () {
 
             await time.increaseTo(await tranche.rewardEnd());
             const owed = await tranche.pending(staker1.address);
+            expect(owed).to.be.gt(ethers.parseEther('99000'));
+
+            await tranche.finalize();
+            await tranche.connect(attacker).settleFor(staker1.address);
             const free = await tranche.unallocated();
             console.log('    owed / free           =', ethers.formatEther(owed), '/', ethers.formatEther(free));
-            expect(owed).to.be.gt(ethers.parseEther('99000'));
             expect(free).to.be.lt(ethers.parseEther('400')); // only the pre-stake gap
 
             const before = await xom.balanceOf(await tranche.getAddress());
-            await time.increase(GRACE);
             await tranche.connect(attacker).startNextTranche();
             const after = await xom.balanceOf(await tranche.getAddress());
             expect(before - after).to.equal(free);
@@ -132,8 +133,9 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await tranche.open();
             await stakeAs(tranche, lp, staker1, BUDGET);
             await time.increaseTo(await tranche.rewardEnd());
+            await tranche.finalize();
+            await tranche.connect(attacker).settleFor(staker1.address);
 
-            await time.increase(GRACE);
             const receipt = await (await tranche.connect(attacker).startNextTranche()).wait();
             const next = await nextTrancheOf(tranche, receipt);
             const budget = await next.totalDeposited();
@@ -154,7 +156,7 @@ describe('PreFundedTranche — adversarial invariants', function () {
     // FINDING — settlement timing changes the roll budget, stranding XOM
     // ══════════════════════════════════════════════════════════════════
     describe('roll-forward — forfeit is settlement-timing dependent', function () {
-        it('REPRO: rolling before a capped staker settles strands their entire forfeit', async function () {
+        it('a third party settles the capped staker, so the forfeit recycles', async function () {
             const capBps = 5000n; // 50% cap
             const { xom, lp, tranche } = await makeTranche({ capBps });
             await fundTranche(tranche, xom, funder, BUDGET);
@@ -162,27 +164,20 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await stakeAs(tranche, lp, staker1, BUDGET);
             await time.increaseTo(await tranche.rewardEnd());
 
-            // Attacker waits out the grace, then rolls before the staker
-            // settles, so totalForfeited is still 0.
-            await time.increase(GRACE);
-            await tranche.connect(attacker).startNextTranche();
-            const afterRoll = await xom.balanceOf(await tranche.getAddress());
-
-            // Now the staker settles: half the budget is forfeited.
-            await tranche.connect(staker1).claim();
+            // The staker does nothing. Anyone finalises and settles for them.
+            await tranche.finalize();
+            await tranche.connect(attacker).settleFor(staker1.address);
             const forfeited = await tranche.totalForfeited();
-            const leftover = await xom.balanceOf(await tranche.getAddress());
-            console.log('    balance after roll    =', ethers.formatEther(afterRoll));
-            console.log('    forfeited             =', ethers.formatEther(forfeited));
-            console.log('    balance after claim   =', ethers.formatEther(leftover));
+            const free = await tranche.unallocated();
+            expect(forfeited).to.be.gte((BUDGET * capBps) / BPS - ethers.parseEther('500'));
+            expect(free).to.be.gte(forfeited);
 
-            // The forfeit really is dead: no second roll is possible and there
-            // is no sweep, so it sits in the closed tranche forever.
-            await expect(tranche.connect(attacker).startNextTranche()).to.be.revertedWithCustomError(
-                tranche, 'AlreadyStarted',
-            );
-            expect(leftover).to.be.gte(forfeited);
-            expect(forfeited).to.be.gte((BUDGET * capBps) / BPS - ethers.parseEther('500')); // ~50%
+            await tranche.connect(attacker).startNextTranche();
+            const leftover = await xom.balanceOf(await tranche.getAddress());
+            console.log('    forfeited / free      =', ethers.formatEther(forfeited), '/', ethers.formatEther(free));
+            console.log('    leftover after roll   =', ethers.formatEther(leftover));
+            // Everything except dust moved: nothing is stranded.
+            expect(leftover).to.be.lt(ethers.parseEther('1'));
         });
 
         it('CONTROL: settling first lets the same forfeit roll forward', async function () {
@@ -194,11 +189,12 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await time.increaseTo(await tranche.rewardEnd());
 
             await tranche.connect(staker1).claim(); // settle FIRST
+            await tranche.finalize();
+            await tranche.connect(attacker).settleFor(staker1.address);
             const forfeited = await tranche.totalForfeited();
             const budget = await tranche.rollForwardAmount();
             console.log('    forfeited / budget    =', ethers.formatEther(forfeited), '/', ethers.formatEther(budget));
             expect(budget).to.be.gte(forfeited); // the forfeit is recycled, not stranded
-            await time.increase(GRACE);
             await tranche.connect(attacker).startNextTranche();
         });
     });
@@ -228,9 +224,10 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await stakeAs(tranche, lp, staker1, BUDGET);
             await time.increaseTo(await tranche.rewardEnd());
 
+            await tranche.finalize();
+            await tranche.connect(attacker).settleFor(staker1.address);
             const unallocBefore = await tranche.unallocated();
             expect(unallocBefore).to.be.gt(0n);
-            await time.increase(GRACE);
             await tranche.connect(attacker).startNextTranche();
 
             const bal = await xom.balanceOf(await tranche.getAddress());
@@ -419,9 +416,12 @@ describe('PreFundedTranche — adversarial invariants', function () {
 
             // Close out and roll.
             if ((await time.latest()) < Number(rewardEnd)) await time.increaseTo(rewardEnd);
+            await tranche.finalize();
+            for (const a of actors) {
+                await tranche.connect(attacker).settleFor(a.address);
+            }
             const free = await tranche.unallocated();
             const before = await xom.balanceOf(await tranche.getAddress());
-            await time.increase(GRACE);
             await tranche.startNextTranche();
             rolled = before - (await xom.balanceOf(await tranche.getAddress()));
             // The pre-roll view uses the un-floored projection; the write floors
@@ -457,7 +457,7 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await time.increaseTo(await tranche.rewardEnd());
 
             expect(await tranche.rollForwardAmount()).to.be.lt(BigInt(duration));
-            await time.increase(GRACE);
+            await tranche.finalize();
             await expect(tranche.startNextTranche()).to.be.revertedWithCustomError(tranche, 'NothingToRoll');
             expect(await tranche.nextTrancheStarted()).to.equal(false);
             expect(await xom.balanceOf(await tranche.getAddress())).to.equal(deposit);
@@ -468,7 +468,7 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await fundTranche(tranche, xom, funder, BUDGET);
             await tranche.open();
             await time.increaseTo(await tranche.rewardEnd());
-            await time.increase(GRACE);
+            await tranche.finalize();
             const budgetBefore = await tranche.rollForwardAmount();
 
             const receipt = await (await tranche.connect(attacker).startNextTranche()).wait();
@@ -576,7 +576,7 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await expect(tranche.open()).to.be.revertedWithCustomError(tranche, 'NothingFunded');
         });
 
-        it('donations to a closed tranche are stranded (no path out)', async function () {
+        it('a donation to a closed tranche is rolled forward, not stranded', async function () {
             const { xom, lp, tranche } = await makeTranche();
             await fundTranche(tranche, xom, funder, BUDGET);
             await tranche.open();
@@ -584,11 +584,12 @@ describe('PreFundedTranche — adversarial invariants', function () {
             await time.increaseTo(await tranche.rewardEnd());
             await xom.mint(attacker.address, 999n);
             await xom.connect(attacker).transfer(await tranche.getAddress(), 999n);
-            await time.increase(GRACE);
+            await tranche.finalize();
+            await tranche.connect(attacker).settleFor(staker1.address);
             await tranche.connect(attacker).startNextTranche();
             await tranche.connect(staker1).claim();
-            // 999 wei of donation stays behind with no way to move it.
-            expect(await xom.balanceOf(await tranche.getAddress())).to.be.gte(999n);
+            // The donation is part of the free balance and moves with the roll.
+            expect(await xom.balanceOf(await tranche.getAddress())).to.be.lt(999n);
         });
     });
 

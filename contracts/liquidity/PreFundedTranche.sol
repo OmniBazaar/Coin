@@ -69,12 +69,6 @@ contract PreFundedTranche is ReentrancyGuard {
     /// @notice Fixed-point precision for `accRewardPerShare`.
     uint256 public constant PRECISION = 1e18;
 
-    /// @notice Delay after `rewardEnd` before the roll-forward may run.
-    /// @dev Gives capped stakers time to settle, so their forfeited excess is
-    ///      counted in `totalForfeited` and can be recycled. Without it a
-    ///      permissionless roll in the first block after close strands it.
-    uint256 public constant SETTLEMENT_GRACE = 7 days;
-
     // ══════════════════════════════════════════════════════════════════
     //                           IMMUTABLES
     // ══════════════════════════════════════════════════════════════════
@@ -155,6 +149,15 @@ contract PreFundedTranche is ReentrancyGuard {
     /// @notice XOM already moved by the roll-forward.
     uint256 public rolledForward;
 
+    /// @notice Whether the final accrual has been snapshotted at close.
+    bool public finalized;
+
+    /// @notice Staked LP whose final settlement has not been recorded yet.
+    uint256 public stakeToSettle;
+
+    /// @notice Whether a staker's final settlement has been recorded.
+    mapping(address => bool) public finalSettled;
+
     /// @notice Per-staker accounting.
     mapping(address => UserInfo) public users;
 
@@ -205,6 +208,16 @@ contract PreFundedTranche is ReentrancyGuard {
     /// @param staker Address that claimed.
     /// @param amount XOM paid.
     event Claimed(address indexed staker, uint256 amount);
+
+    /// @notice Emitted once the final accrual is snapshotted.
+    /// @param staked LP that must still be settled.
+    /// @param allocated Gross XOM allocated at close.
+    event Finalized(uint256 staked, uint256 allocated);
+
+    /// @notice Emitted when a third party records a staker's final settlement.
+    /// @param staker Address settled.
+    /// @param caller The account that triggered it.
+    event SettledFor(address indexed staker, address indexed caller);
 
     /// @notice Emitted for the capped portion that is never paid.
     /// @param staker Address whose reward was capped.
@@ -268,8 +281,11 @@ contract PreFundedTranche is ReentrancyGuard {
     /// @notice The roll-forward would move XOM still owed to stakers.
     error InsolventRollForward();
 
-    /// @notice The post-close settlement grace has not elapsed.
-    error GraceNotElapsed();
+    /// @notice The tranche has not been finalised at close.
+    error NotFinalized();
+
+    /// @notice Some stakers have not had their final settlement recorded.
+    error NotAllSettled();
 
     /// @notice A constructor argument is invalid.
     error InvalidConfig();
@@ -475,13 +491,8 @@ contract PreFundedTranche is ReentrancyGuard {
         if (status == Status.ACCUMULATING) revert NotOpen();
         _settle(msg.sender);
 
-        paid = credit[msg.sender];
-        if (paid == 0) return 0;
-
-        credit[msg.sender] = 0;
-        totalWithdrawn += paid;
-        xom.safeTransfer(msg.sender, paid);
-        emit Claimed(msg.sender, paid);
+        paid = _payout(msg.sender);
+        if (paid > 0) emit Claimed(msg.sender, paid);
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -497,9 +508,8 @@ contract PreFundedTranche is ReentrancyGuard {
      */
     function startNextTranche() external nonReentrant returns (address tranche) {
         if (state() != Status.CLOSED) revert NotClosed();
-        if (block.timestamp < rewardEnd + SETTLEMENT_GRACE) {
-            revert GraceNotElapsed();
-        }
+        if (!finalized) revert NotFinalized();
+        if (stakeToSettle != 0) revert NotAllSettled();
         if (nextTrancheStarted) revert AlreadyStarted();
 
         // F-1: finalise the accumulator to rewardEnd BEFORE pricing the
@@ -514,12 +524,16 @@ contract PreFundedTranche is ReentrancyGuard {
         // never open (and, in ROLLOVER mode, never abort): leave it in place.
         if (budget < rewardDuration) revert NothingToRoll();
 
-        // Defence in depth: the remaining balance must still cover every
-        // staker's outstanding credit.
-        uint256 owed = totalPaid - totalWithdrawn;
-        if (xom.balanceOf(address(this)) - budget < owed) {
-            revert InsolventRollForward();
-        }
+        // Clamp to the actual movable balance after every staker's credit is
+        // reserved. `unallocated()` already does this; the clamp is defence in
+        // depth against any view/write dust difference.
+        uint256 balance = xom.balanceOf(address(this));
+        uint256 owed = totalPaid > totalWithdrawn
+            ? totalPaid - totalWithdrawn
+            : 0;
+        uint256 movable = balance > owed ? balance - owed : 0;
+        if (budget > movable) budget = movable;
+        if (budget == 0) revert NothingToRoll();
 
         nextTrancheStarted = true;
         rolledForward += budget;
@@ -593,13 +607,17 @@ contract PreFundedTranche is ReentrancyGuard {
      * @return The truly unallocated XOM.
      */
     function unallocated() public view returns (uint256) {
-        if (state() != Status.CLOSED || nextTrancheStarted) return 0;
-        // Use the projected allocation so this view is not stale before the
-        // final settle. It can understate by integer dust, never overstate.
-        uint256 allocated = _projectedAllocated();
-        uint256 base = totalDeposited + totalForfeited;
-        uint256 free = base > allocated ? base - allocated : 0;
-        return free > rolledForward ? free - rolledForward : 0;
+        // Nothing may move until the final accrual is snapshotted and every
+        // staker's settlement is recorded. After that, the free amount is the
+        // actual balance minus the credit still owed to stakers. This is exact
+        // and can never overstate, unlike an allocation-based formula (which
+        // lags credited dust by a few wei).
+        if (!finalized || nextTrancheStarted) return 0;
+        uint256 balance = xom.balanceOf(address(this));
+        uint256 owed = totalPaid > totalWithdrawn
+            ? totalPaid - totalWithdrawn
+            : 0;
+        return balance > owed ? balance - owed : 0;
     }
 
     /**
@@ -613,25 +631,6 @@ contract PreFundedTranche is ReentrancyGuard {
     // ══════════════════════════════════════════════════════════════════
     //                          INTERNALS
     // ══════════════════════════════════════════════════════════════════
-
-    /**
-     * @notice Allocation the accumulator would reach at the current time.
-     * @dev Mirrors `_updatePool` arithmetic without writing state. Used by the
-     *      `unallocated` view so it does not report owed rewards as free.
-     * @return The projected `totalRewardsAllocated`.
-     */
-    function _projectedAllocated() internal view returns (uint256) {
-        uint256 allocated = totalRewardsAllocated;
-        if (status != Status.OPEN || totalStaked == 0) return allocated;
-        uint256 upto = block.timestamp < rewardEnd
-            ? block.timestamp
-            : rewardEnd;
-        if (upto <= lastRewardTime) return allocated;
-        uint256 reward = (upto - lastRewardTime) * rewardPerSecond;
-        uint256 remaining = totalDeposited - allocated;
-        if (reward > remaining) reward = remaining;
-        return allocated + reward;
-    }
 
     /**
      * @notice Advance the reward accumulator to the current time.
@@ -668,6 +667,61 @@ contract PreFundedTranche is ReentrancyGuard {
     }
 
     /**
+     * @notice Snapshot the final accrual at close. Permissionless.
+     * @dev Sets `stakeToSettle` to the LP that still needs a final settlement.
+     *      Safe to call more than once.
+     */
+    function finalize() external nonReentrant {
+        if (state() != Status.CLOSED) revert NotClosed();
+        if (finalized) return;
+        _updatePool();
+        finalized = true;
+        stakeToSettle = totalStaked;
+        emit Finalized(totalStaked, totalRewardsAllocated);
+    }
+
+    /**
+     * @notice Record a staker's final settlement and push their XOM. Anyone
+     *         may call this for any staker; no signature is required.
+     * @dev The push cannot block the roll-forward: if the XOM transfer fails,
+     *      the amount stays as `credit[staker]` for a later `claim`.
+     * @param who Staker address to settle.
+     */
+    function settleFor(address who) external nonReentrant {
+        if (!finalized) revert NotFinalized();
+        _settle(who);
+        uint256 paid = _payout(who);
+        emit SettledFor(who, msg.sender);
+        if (paid > 0) emit Claimed(who, paid);
+    }
+
+    /**
+     * @notice Transfer a staker's credit, restoring it if the token rejects.
+     * @param who Address to pay.
+     * @return paid XOM actually transferred.
+     */
+    function _payout(address who) internal returns (uint256 paid) {
+        paid = credit[who];
+        if (paid == 0) return 0;
+
+        credit[who] = 0;
+        totalWithdrawn += paid;
+        // Intentional low-level call so a non-standard or blocking XOM cannot
+        // revert settlement. Every caller is nonReentrant; the writes after the
+        // call are the rollback path, not a reentrancy surface.
+        // slither-disable-next-line low-level-calls,reentrancy-no-eth
+        (bool success, bytes memory ret) = address(xom).call(
+            abi.encodeWithSelector(IERC20.transfer.selector, who, paid)
+        );
+        if (!success || (ret.length != 0 && !abi.decode(ret, (bool)))) {
+            // A non-standard or blocked XOM must not brick settlement.
+            credit[who] = paid;
+            totalWithdrawn -= paid;
+            return 0;
+        }
+    }
+
+    /**
      * @notice Pay a staker's accrued XOM, applying the per-wallet cap.
      * @dev Any amount above the cap is forfeited and counted in
      *      `totalForfeited`, so `unallocated()` stays exact.
@@ -678,6 +732,11 @@ contract PreFundedTranche is ReentrancyGuard {
         _updatePool();
 
         UserInfo storage user = users[who];
+        if (finalized && !finalSettled[who]) {
+            finalSettled[who] = true;
+            uint256 amount = user.amount;
+            stakeToSettle = amount >= stakeToSettle ? 0 : stakeToSettle - amount;
+        }
         uint256 accrued = (user.amount * accRewardPerShare) / PRECISION;
         uint256 raw = accrued > user.rewardDebt ? accrued - user.rewardDebt : 0;
         user.rewardDebt = accrued;

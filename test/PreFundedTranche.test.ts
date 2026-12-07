@@ -264,7 +264,8 @@ describe('PreFundedTranche', function () {
             const { xom, lp, tranche } = await personalTranche();
             await fund(tranche, xom, funder, BUDGET);
             await tranche.open();
-            await time.increase(DURATION + 7 * 24 * 60 * 60 + 1); // no stakers: nothing allocated
+            await time.increase(DURATION + 1); // no stakers: nothing allocated
+            await tranche.finalize();
 
             expect(await tranche.state()).to.equal(2n); // CLOSED
             expect(await tranche.unallocated()).to.equal(BUDGET);
@@ -306,7 +307,8 @@ describe('PreFundedTranche', function () {
                 tranche,
                 'NotClosed',
             );
-            await time.increase(DURATION + 7 * 24 * 60 * 60 + 1);
+            await time.increase(DURATION + 1);
+            await tranche.finalize();
             await tranche.startNextTranche();
             await expect(tranche.startNextTranche()).to.be.revertedWithCustomError(
                 tranche,
@@ -324,7 +326,10 @@ describe('PreFundedTranche', function () {
             await lp.connect(staker1).approve(await tranche.getAddress(), BUDGET);
             await tranche.connect(staker1).stake(BUDGET, []);
 
-            await time.increase(DURATION + 7 * 24 * 60 * 60 + 1, {});
+            await time.increase(DURATION + 1, {});
+            await tranche.finalize();
+            await tranche.connect(outsider).settleFor(staker1.address);
+
             // The only free XOM is the few seconds before the stake landed.
             const free = await tranche.unallocated();
             expect(free).to.be.lt(ethers.parseEther('1000'));
@@ -333,12 +338,10 @@ describe('PreFundedTranche', function () {
             await tranche.connect(outsider).startNextTranche();
             const after = await xom.balanceOf(await tranche.getAddress());
             expect(before - after).to.equal(free);
+            expect(after).to.equal(0n);
 
-            // Every owed wei is still in the old tranche and the staker can
-            // claim it and recover LP principal.
-            expect(after).to.equal(BUDGET - free);
-            await tranche.connect(staker1).claim();
-            expect(await xom.balanceOf(staker1.address)).to.equal(after);
+            // The staker was paid without acting, and principal is theirs.
+            expect(await xom.balanceOf(staker1.address)).to.equal(BUDGET - free);
             await tranche.connect(staker1).unstake(BUDGET);
             expect(await lp.balanceOf(staker1.address)).to.equal(BUDGET);
         });
@@ -352,9 +355,9 @@ describe('PreFundedTranche', function () {
             await tranche.connect(staker1).stake(BUDGET, []);
 
             await time.increase(DURATION + 1);
-            // Before settlement the cap excess is not yet counted as free.
-            expect(await tranche.unallocated()).to.be.lt(ethers.parseEther('1000'));
-            await tranche.connect(staker1).claim();
+            await tranche.finalize();
+            // A third party settles the capped staker for them.
+            await tranche.connect(outsider).settleFor(staker1.address);
             expect(await tranche.unallocated()).to.equal(ethers.parseEther('50000'));
         });
     });
@@ -369,6 +372,8 @@ describe('PreFundedTranche', function () {
             await tranche.connect(staker1).stake(BUDGET, []);
             await time.increase(DURATION + 1);
             await tranche.connect(staker1).claim();
+            await tranche.finalize();
+            await tranche.connect(staker1).settleFor(staker1.address);
 
             const paid = await tranche.totalPaid();
             expect(paid).to.be.lte(BUDGET);

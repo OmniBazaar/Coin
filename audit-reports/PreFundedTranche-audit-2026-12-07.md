@@ -12,8 +12,7 @@ fixes below are in the committed code.
 
 - Critical: 1 found, fixed, regression-tested.
 - High: 0.
-- Medium: 1 found; mitigated by a settlement grace; one residual requires a
-  founder decision (see F-2b).
+- Medium: 2 found; both fixed.
 - Low/Info: fixed or documented.
 - Tests: 42 hardhat tests pass (18 functional, 24 adversarial).
 - Slither: no Critical/High detector. Remaining notes are `timestamp` and
@@ -27,7 +26,7 @@ fixes below are in the committed code.
 |---|---|---|---|
 | F-1 | Critical | `startNextTranche()` priced the roll-forward from a stale `totalRewardsAllocated`, so unclaimed rewards looked unallocated and could be moved out; the resulting zero balance made `claim()` and `unstake()` revert permanently. | **Fixed.** `_updatePool()` runs before pricing; `unallocated()` uses a projected allocation; a solvency check requires `balance - budget >= outstanding credit`. Two regression tests. |
 | F-2 | Medium | `unstake()` paid XOM before returning LP, so a failing XOM transfer froze principal. | **Fixed.** Rewards are credited (`credit[user]`) and withdrawn by `claim`; `unstake` no longer transfers XOM. |
-| F-2b | Medium | The roll-forward can run before a capped staker settles, so their forfeited excess is not yet in `totalForfeited` and stays in the closed tranche (no sweep). | **Partly fixed.** A 7-day `SETTLEMENT_GRACE` gives time to settle. Residual is never owed to the staker and is not stolen, but it is stranded. **Open:** tranche 1 uses `perWalletCapBps = 10000` (no effective cap) or the founder accepts the residual. |
+| F-2b | Medium | The roll-forward could run before a capped staker settled, so their forfeited excess was not yet in `totalForfeited` and stayed in the closed tranche (no sweep). | **Fixed.** `finalize()` snapshots the close; permissionless `settleFor(address)` records any staker's final settlement and pushes their XOM. Roll requires `stakeToSettle == 0`. A failed push stays as `credit` and cannot block. No cap reduction needed. |
 | F-3 | Low | A roll-forward below one wei/second deployed a tranche that could never open. | **Fixed.** `budget < rewardDuration` reverts `NothingToRoll`; the XOM stays in the parent. |
 | F-3b | Low | `unallocated()` did not decrease after the roll and could double-count. | **Fixed.** `rolledForward` is stored and subtracted; the view returns 0 after the roll. |
 | F-4 | Low | `rollForwardBps == 0` silently burned the whole unallocated budget. | **Fixed.** Constructor rejects zero. Values below 10,000 leave the remainder in the old tranche; tranche 1 uses 10,000. |
@@ -55,8 +54,6 @@ fixes below are in the committed code.
 
 ## Open items before any deployment
 
-1. F-2b decision: `perWalletCapBps = 10000` for tranche 1 (recommended) or
-   accept the stranded-forfeit residual with the 7-day grace.
-2. Founder approval of the tranche-1 parameters (budget, duration, allowlist
-   root, funding source).
-3. Separate deployment CSW. No transaction has been sent.
+1. Founder approval of the tranche-1 parameters (budget, duration, per-wallet
+   cap, allowlist root, funding source).
+2. Separate deployment CSW. No transaction has been sent.
