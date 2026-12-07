@@ -19,8 +19,8 @@ import {IPreFundedTrancheFactory} from "./IPreFundedTrancheFactory.sol";
  *      Funding modes:
  *      - PERSONAL: one funder seeds the tranche. `abort()` returns the seed
  *        before open. The funder is the issuer of the reward, not the protocol.
- *      - OVERFLOW: only a designated overflow sink may fund, one deposit per
- *        epoch. No abort.
+ *      - OVERFLOW: only a designated overflow sink may fund, once per
+ *        epoch by convention. No abort.
  *      - ROLLOVER: created by startNextTranche; only the previous
  *        tranche may fund it. No abort.
  *
@@ -68,6 +68,12 @@ contract PreFundedTranche is ReentrancyGuard {
 
     /// @notice Fixed-point precision for `accRewardPerShare`.
     uint256 public constant PRECISION = 1e18;
+
+    /// @notice Delay after `rewardEnd` before the roll-forward may run.
+    /// @dev Gives capped stakers time to settle, so their forfeited excess is
+    ///      counted in `totalForfeited` and can be recycled. Without it a
+    ///      permissionless roll in the first block after close strands it.
+    uint256 public constant SETTLEMENT_GRACE = 7 days;
 
     // ══════════════════════════════════════════════════════════════════
     //                           IMMUTABLES
@@ -145,6 +151,9 @@ contract PreFundedTranche is ReentrancyGuard {
 
     /// @notice Whether the roll-forward tranche has been started.
     bool public nextTrancheStarted;
+
+    /// @notice XOM already moved by the roll-forward.
+    uint256 public rolledForward;
 
     /// @notice Per-staker accounting.
     mapping(address => UserInfo) public users;
@@ -259,6 +268,9 @@ contract PreFundedTranche is ReentrancyGuard {
     /// @notice The roll-forward would move XOM still owed to stakers.
     error InsolventRollForward();
 
+    /// @notice The post-close settlement grace has not elapsed.
+    error GraceNotElapsed();
+
     /// @notice A constructor argument is invalid.
     error InvalidConfig();
 
@@ -366,12 +378,13 @@ contract PreFundedTranche is ReentrancyGuard {
         if (msg.sender != allowedFunder) revert NotFunder();
         if (status != Status.ACCUMULATING) revert AlreadyOpen();
 
-        uint256 balance = xom.balanceOf(address(this));
-        if (balance == 0) revert NothingToAbort();
+        uint256 amount = totalDeposited;
+        if (amount == 0) revert NothingToAbort();
+        if (xom.balanceOf(address(this)) < amount) revert TransferMismatch();
 
         totalDeposited = 0;
-        xom.safeTransfer(msg.sender, balance);
-        emit Aborted(msg.sender, balance);
+        xom.safeTransfer(msg.sender, amount);
+        emit Aborted(msg.sender, amount);
     }
 
     /**
@@ -484,6 +497,9 @@ contract PreFundedTranche is ReentrancyGuard {
      */
     function startNextTranche() external nonReentrant returns (address tranche) {
         if (state() != Status.CLOSED) revert NotClosed();
+        if (block.timestamp < rewardEnd + SETTLEMENT_GRACE) {
+            revert GraceNotElapsed();
+        }
         if (nextTrancheStarted) revert AlreadyStarted();
 
         // F-1: finalise the accumulator to rewardEnd BEFORE pricing the
@@ -506,6 +522,7 @@ contract PreFundedTranche is ReentrancyGuard {
         }
 
         nextTrancheStarted = true;
+        rolledForward += budget;
 
         address next = IPreFundedTrancheFactory(factory).create(
             address(xom),
@@ -576,12 +593,13 @@ contract PreFundedTranche is ReentrancyGuard {
      * @return The truly unallocated XOM.
      */
     function unallocated() public view returns (uint256) {
-        if (state() != Status.CLOSED) return 0;
+        if (state() != Status.CLOSED || nextTrancheStarted) return 0;
         // Use the projected allocation so this view is not stale before the
         // final settle. It can understate by integer dust, never overstate.
         uint256 allocated = _projectedAllocated();
         uint256 base = totalDeposited + totalForfeited;
-        return base > allocated ? base - allocated : 0;
+        uint256 free = base > allocated ? base - allocated : 0;
+        return free > rolledForward ? free - rolledForward : 0;
     }
 
     /**

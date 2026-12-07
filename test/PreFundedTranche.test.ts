@@ -264,7 +264,7 @@ describe('PreFundedTranche', function () {
             const { xom, lp, tranche } = await personalTranche();
             await fund(tranche, xom, funder, BUDGET);
             await tranche.open();
-            await time.increase(DURATION + 1); // no stakers: nothing allocated
+            await time.increase(DURATION + 7 * 24 * 60 * 60 + 1); // no stakers: nothing allocated
 
             expect(await tranche.state()).to.equal(2n); // CLOSED
             expect(await tranche.unallocated()).to.equal(BUDGET);
@@ -306,7 +306,7 @@ describe('PreFundedTranche', function () {
                 tranche,
                 'NotClosed',
             );
-            await time.increase(DURATION + 1);
+            await time.increase(DURATION + 7 * 24 * 60 * 60 + 1);
             await tranche.startNextTranche();
             await expect(tranche.startNextTranche()).to.be.revertedWithCustomError(
                 tranche,
@@ -324,7 +324,7 @@ describe('PreFundedTranche', function () {
             await lp.connect(staker1).approve(await tranche.getAddress(), BUDGET);
             await tranche.connect(staker1).stake(BUDGET, []);
 
-            await time.increase(DURATION + 1, {});
+            await time.increase(DURATION + 7 * 24 * 60 * 60 + 1, {});
             // The only free XOM is the few seconds before the stake landed.
             const free = await tranche.unallocated();
             expect(free).to.be.lt(ethers.parseEther('1000'));
