@@ -255,6 +255,9 @@ async function deploy(provider, keyDir, execute) {
     }
   }
   console.log(`  all ${active.length} live gateways are eligible.`);
+  console.log(
+    `  next: node .\\replace-marketplace-root-verifier.mjs --propose --verifier ${deployed} --execute`,
+  );
   return deployed;
 }
 
