@@ -49,6 +49,7 @@ const {
   EIP170_LIMIT,
   EXPECTED_DEPLOYER,
   MAINNET_CHAIN_ID,
+  SUCCESSOR_ADMIN,
   buildPlan,
   configure,
   deploy,
@@ -125,7 +126,7 @@ async function main() {
   console.log(`implementation : ${plan.size} bytes of ${EIP170_LIMIT} (EIP-170)`);
   console.log("\n-- initialize() arguments --");
   console.log(`  collateralToken      : ${plan.initArgs[0]}`);
-  console.log(`  admin                : ${plan.initArgs[1]} (--admin, default deployer)`);
+  console.log(`  admin                : ${plan.initArgs[1]} (--admin, default successor deployer)`);
   console.log(`  insuranceTreasury    : ${plan.initArgs[2]}`);
   console.log(`  tradingFeeBps        : ${plan.initArgs[3]}`);
   console.log(`  maintenanceMarginBps : ${plan.initArgs[4]}`);
@@ -151,8 +152,12 @@ async function main() {
     return;
   }
 
-  if (chainId === MAINNET_CHAIN_ID && signer.address.toLowerCase() !== EXPECTED_DEPLOYER.toLowerCase()) {
-    fail(`refusing to broadcast on mainnet: signer ${signer.address} is not ${EXPECTED_DEPLOYER}`);
+  const allowedSigners = [EXPECTED_DEPLOYER.toLowerCase(), SUCCESSOR_ADMIN.toLowerCase()];
+  if (chainId === MAINNET_CHAIN_ID && !allowedSigners.includes(signer.address.toLowerCase())) {
+    fail(
+      `refusing to broadcast on mainnet: signer ${signer.address} is neither the canonical deployer ` +
+        `(${EXPECTED_DEPLOYER}) nor the successor (${SUCCESSOR_ADMIN})`,
+    );
   }
 
   const factory = await ethers.getContractFactory("PerpetualSettlement", signer);

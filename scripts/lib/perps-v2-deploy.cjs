@@ -23,6 +23,13 @@ const EIP170_LIMIT = 24576;
 /** The only key permitted to sign a mainnet deploy (Pioneer-phase deployer). */
 const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
 
+/**
+ * The successor deployer (founder-held key, `PLATFORM_ADMIN_ADDRESS` in the
+ * Validator env). Pioneer rule: the deployer EOA is the sole admin, so the
+ * replacement is administered by this address by default.
+ */
+const SUCCESSOR_ADMIN = "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e";
+
 /** OmniCoin L1. Manifest writes are refused on every other chain id. */
 const MAINNET_CHAIN_ID = 88008n;
 
@@ -165,7 +172,7 @@ async function buildPlan(ethers, { provider, pauser, admin, artifact }) {
   // governance round trip. The guardian keeps pause-only, which is its
   // documented design.
   const adminAddress = admin === undefined || admin === null
-    ? checkAddress(ethers, "admin (deployer)", EXPECTED_DEPLOYER)
+    ? checkAddress(ethers, "admin (successor deployer)", SUCCESSOR_ADMIN)
     : checkAddress(ethers, "admin", admin);
   const liveProxy = checkAddress(ethers, "live PerpetualSettlement", c.PerpetualSettlement);
   const pauserAddress = checkAddress(ethers, "pauser", pauser);
@@ -330,6 +337,7 @@ async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidato
 
 module.exports = {
   EIP170_LIMIT,
+  SUCCESSOR_ADMIN,
   EXPECTED_DEPLOYER,
   MAINNET_CHAIN_ID,
   MANIFEST,
