@@ -16,7 +16,9 @@
  *     (they are storage, not deploy arguments, and deployments/mainnet.json
  *     does not record them);
  *   - OmniForwarder + PerpsCommitteeVerifier: Validator/src/config/omnicoin-integration.ts;
- *   - admin: deployments/mainnet.json → OmniTimelockController;
+ *   - admin: `--admin <address>`, default the canonical deployer (Pioneer phase:
+ *     the deployer EOA is the sole admin, so unpause and market configuration
+ *     need no governance round trip); `--admin <timelock>` still works;
  *   - pauser: `--pauser <address>` (required).
  *
  * SAFETY
@@ -48,6 +50,7 @@ const {
   EXPECTED_DEPLOYER,
   MAINNET_CHAIN_ID,
   buildPlan,
+  configure,
   deploy,
   printFollowUps,
   fail,
@@ -68,8 +71,14 @@ async function main() {
   const networkName = arg("--network") || hre.network.name;
   const broadcast = process.argv.includes("--broadcast");
   const pauserArg = arg("--pauser");
+  const adminArg = arg("--admin");
+  const oracleArg = arg("--oracle");
+  const liquidatorArg = arg("--liquidator");
+  const configureOnly = process.argv.includes("--configure");
+  const proxyArg = arg("--proxy");
 
-  if (!pauserArg) fail("--pauser <address> is required");
+  if (!pauserArg && !configureOnly) fail("--pauser <address> is required");
+  if (configureOnly && !proxyArg) fail("--configure needs --proxy <address>");
 
   const netConfig = hre.config.networks[networkName];
   if (!netConfig) fail(`unknown network ${networkName}`);
@@ -93,7 +102,20 @@ async function main() {
 
   const chainId = (await provider.getNetwork()).chainId;
   const artifact = await hre.artifacts.readArtifact("PerpetualSettlement");
-  const plan = await buildPlan(ethers, { provider, pauser: pauserArg, artifact });
+  const plan = await buildPlan(ethers, {
+    provider, pauser: pauserArg || (proxyArg && "0x0000000000000000000000000000000000000001"), admin: adminArg, artifact,
+  });
+
+  if (configureOnly) {
+    if (!broadcast) fail("--configure sends transactions; add --broadcast to confirm");
+    console.log(`=== configure ${proxyArg} (admin ${plan.admin}) ===`);
+    const sent = await configure({
+      ethers, proxyAddress: proxyArg, signer, plan,
+      oracle: oracleArg || null, liquidator: liquidatorArg || null,
+    });
+    console.log(`\n${sent.length} transaction(s) sent against ${proxyArg}`);
+    return;
+  }
 
   console.log("=== PerpetualSettlement v2 (fresh proxy + implementation) ===");
   console.log(`mode           : ${broadcast ? "BROADCAST" : "DRY RUN (no transaction sent)"}`);
@@ -103,7 +125,7 @@ async function main() {
   console.log(`implementation : ${plan.size} bytes of ${EIP170_LIMIT} (EIP-170)`);
   console.log("\n-- initialize() arguments --");
   console.log(`  collateralToken      : ${plan.initArgs[0]}`);
-  console.log(`  admin                : ${plan.initArgs[1]} (OmniTimelockController)`);
+  console.log(`  admin                : ${plan.initArgs[1]} (--admin, default deployer)`);
   console.log(`  insuranceTreasury    : ${plan.initArgs[2]}`);
   console.log(`  tradingFeeBps        : ${plan.initArgs[3]}`);
   console.log(`  maintenanceMarginBps : ${plan.initArgs[4]}`);
@@ -142,6 +164,8 @@ async function main() {
   console.log(`\nNEW PROXY:          ${proxyAddress}`);
   console.log(`NEW IMPLEMENTATION: ${implAddress}`);
   printFollowUps(plan);
+  console.log(`\nnext: node scripts/deploy-perps-v2.cjs --network ${networkName} --configure --broadcast \\`);
+  console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}`);
 }
 
 main().catch((error) => {

@@ -66,9 +66,14 @@ async function main() {
   const signer = (await ethers.getSigners())[0];
   const Factory = await ethers.getContractFactory("PerpetualSettlement", signer);
   const artifact = await hre.artifacts.readArtifact("PerpetualSettlement");
-  const plan = await buildPlan(ethers, { provider: ethers.provider, pauser: pauser.address, artifact });
+  const plan = await buildPlan(ethers, {
+    provider: ethers.provider,
+    pauser: pauser.address,
+    admin: (await ethers.getSigners())[0].address,
+    artifact,
+  });
   console.log(`implementation : ${plan.size} bytes of 24576 (EIP-170)`);
-  console.log(`admin           : ${plan.admin} (OmniTimelockController, from the fork)`);
+  console.log(`admin           : ${plan.admin} (deployer-style admin for the rehearsal)`);
 
   const { proxyAddress, implAddress } = await deploy(
     { ethers, provider: ethers.provider, signer, factory: Factory },

@@ -61,6 +61,11 @@ const NEW_ABI = [
   "function committeeVerifier() view returns (address)",
   "function getMarketCount() view returns (uint256)",
   "function paused() view returns (bool)",
+  "function reinitializeVT16(address,uint256,uint256)",
+  "function configureMarket(bytes32,string,address,uint256,uint256,uint256,uint256,uint256,uint256)",
+  "function grantRole(bytes32,address)",
+  "function ORACLE_ROLE() view returns (bytes32)",
+  "function LIQUIDATOR_ROLE() view returns (bytes32)",
 ];
 
 function fail(message) {
@@ -142,7 +147,7 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
 /**
  * Assemble everything a deploy needs. Pure reads; no transaction is built.
  */
-async function buildPlan(ethers, { provider, pauser, artifact }) {
+async function buildPlan(ethers, { provider, pauser, admin, artifact }) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
 
@@ -154,7 +159,14 @@ async function buildPlan(ethers, { provider, pauser, artifact }) {
   };
 
   const c = manifest.contracts;
-  const admin = checkAddress(ethers, "admin (OmniTimelockController)", c.OmniTimelockController);
+  // Pioneer phase (AGENTS.md): the deployer EOA is the sole admin, no timelock
+  // intermediary. `--admin` can still name the OmniTimelockController, but the
+  // default is the deployer so unpause and market configuration need no
+  // governance round trip. The guardian keeps pause-only, which is its
+  // documented design.
+  const adminAddress = admin === undefined || admin === null
+    ? checkAddress(ethers, "admin (deployer)", EXPECTED_DEPLOYER)
+    : checkAddress(ethers, "admin", admin);
   const liveProxy = checkAddress(ethers, "live PerpetualSettlement", c.PerpetualSettlement);
   const pauserAddress = checkAddress(ethers, "pauser", pauser);
   if (pauserAddress === ethers.ZeroAddress) fail("pauser must not be the zero address");
@@ -168,7 +180,7 @@ async function buildPlan(ethers, { provider, pauser, artifact }) {
 
   const initArgs = [
     live.collateralToken,
-    admin,
+    adminAddress,
     live.insuranceTreasury,
     live.tradingFeeBps,
     live.maintenanceMarginBps,
@@ -177,7 +189,10 @@ async function buildPlan(ethers, { provider, pauser, artifact }) {
     pauserAddress,
   ];
 
-  return { manifest, integration, live, liveProxy, admin, pauser: pauserAddress, initArgs, size, artifact };
+  return {
+    manifest, integration, live, liveProxy,
+    admin: adminAddress, pauser: pauserAddress, initArgs, size, artifact,
+  };
 }
 
 /**
@@ -217,7 +232,7 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
   console.log("-- post-deploy reads --");
   for (const [k, v] of Object.entries(reads)) console.log(`  ${k}: ${v}`);
 
-  if (!reads.defaultAdmin || !reads.adminRole) fail("the timelock does not hold DEFAULT_ADMIN_ROLE/ADMIN_ROLE");
+  if (!reads.defaultAdmin || !reads.adminRole) fail("the configured admin does not hold DEFAULT_ADMIN_ROLE/ADMIN_ROLE");
   if (!reads.pauserRole) fail("the pauser does not hold PAUSER_ROLE");
   if (reads.collateralToken.toLowerCase() !== plan.live.collateralToken.toLowerCase()) {
     fail("collateralToken read-back mismatch");
@@ -248,11 +263,9 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
   return { implAddress, proxyAddress, reads };
 }
 
-/** The calls the timelock must make next (the deployer cannot make them). */
+/** The calls the ADMIN must make next. With admin = deployer these are direct. */
 function printFollowUps(plan) {
-  console.log("\n-- the deployer cannot finish wiring: admin is the timelock --");
-  console.log("   the new proxy has DEFAULT_ADMIN_ROLE = ADMIN_ROLE = the timelock, so these");
-  console.log("   must be executed as timelock proposals against the NEW proxy:");
+  console.log(`\n-- wiring calls, made by the admin (${plan.admin}) --`);
   console.log(
     `   1. reinitializeVT16(${plan.live.committeeVerifier}, ${plan.live.liquidationChallengeWindow}, ${plan.live.liquidatorBondBps})`,
   );
@@ -265,8 +278,54 @@ function printFollowUps(plan) {
   console.log("   3. grantRole(ORACLE_ROLE, <oracle aggregator>)");
   console.log("   4. grantRole(LIQUIDATOR_ROLE, <liquidation keeper>)");
   console.log("   until 1 and 2 land, openPosition reverts InvalidCommitteeVerifier / PriceZero.");
+  console.log("   run the same script with --configure to send 1 and 2 (and any");
+  console.log("   --oracle/--liquidator grants) from the admin key.");
   console.log("   The old proxy keeps its ~1,000,000 XOM insurance balance: withdrawInsurance");
   console.log("   needs INSURANCE_MANAGER_ROLE, which no address holds on the old contract.");
+}
+
+/**
+ * Wire a freshly deployed proxy: committee verifier, markets, and optional
+ * role grants. With `admin` = the deployer these are ordinary signed calls, so
+ * the replacement is usable without a governance round trip.
+ * @param context - ethers, proxy address, signer, plan, oracle and liquidator.
+ * @returns The list of sent transaction hashes.
+ */
+async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidator }) {
+  if (!signer) fail("--configure needs a signing account");
+  const c = new ethers.Contract(proxyAddress, NEW_ABI, signer);
+  const sent = [];
+  const send = async (label, promise) => {
+    const tx = await promise;
+    const receipt = await tx.wait(1);
+    console.log(`  ${label}: tx ${receipt.hash}`);
+    sent.push(receipt.hash);
+  };
+
+  await send(
+    "reinitializeVT16",
+    c.reinitializeVT16(
+      plan.live.committeeVerifier,
+      plan.live.liquidationChallengeWindow,
+      plan.live.liquidatorBondBps,
+    ),
+  );
+  for (const m of plan.live.markets) {
+    await send(
+      `configureMarket(${m.name})`,
+      c.configureMarket(
+        m.id, m.name, m.token,
+        m.maintenanceMarginBps, m.initialMarginBps,
+        m.takerFeeBps, m.makerFeeBps,
+        m.maxLeverage, m.maxPositionSize,
+      ),
+    );
+  }
+  if (oracle) await send(`grantRole(ORACLE_ROLE, ${oracle})`, c.grantRole(await c.ORACLE_ROLE(), oracle));
+  if (liquidator) {
+    await send(`grantRole(LIQUIDATOR_ROLE, ${liquidator})`, c.grantRole(await c.LIQUIDATOR_ROLE(), liquidator));
+  }
+  return sent;
 }
 
 module.exports = {
@@ -277,6 +336,7 @@ module.exports = {
   INTEGRATION,
   PROXY_FQN,
   buildPlan,
+  configure,
   deploy,
   printFollowUps,
   checkAddress,
