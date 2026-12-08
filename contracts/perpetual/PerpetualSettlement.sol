@@ -53,6 +53,11 @@ contract PerpetualSettlement is
     // -----------------------------------------------------------------------
 
     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    /// @notice Operational pause authority. A PAUSER_ROLE holder may stop
+    ///         trading (open/close/deposit/withdraw/liquidate) but may NOT
+    ///         restart it: {unpause} is ADMIN_ROLE-only, so a compromised
+    ///         pauser key can only halt the book, never resume it.
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
     bytes32 public constant ORACLE_ROLE = keccak256("ORACLE_ROLE");
     bytes32 public constant LIQUIDATOR_ROLE = keccak256("LIQUIDATOR_ROLE");
     bytes32 public constant INSURANCE_MANAGER_ROLE = keccak256("INSURANCE_MANAGER_ROLE");
@@ -304,11 +309,16 @@ contract PerpetualSettlement is
         uint256 tradingFeeBps_,
         uint256 maintenanceMarginBps_,
         uint256 initialMarginBps_,
-        uint256 maxLeverage_
+        uint256 maxLeverage_,
+        address pauser_
     ) external initializer {
         if (collateralToken_ == address(0)) revert ZeroAddress();
         if (admin_ == address(0)) revert ZeroAddress();
         if (insuranceTreasury_ == address(0)) revert ZeroAddress();
+        // The pauser is the operational break-glass key; a zero address here
+        // would silently leave the contract unpausable by anyone but the admin,
+        // which is exactly the gap this argument exists to close.
+        if (pauser_ == address(0)) revert ZeroAddress();
         if (tradingFeeBps_ > MAX_FEE_BPS) revert ZeroAmount();
         if (maintenanceMarginBps_ == 0 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
         if (initialMarginBps_ == 0 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
@@ -335,6 +345,7 @@ contract PerpetualSettlement is
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
         _grantRole(ADMIN_ROLE, admin_);
+        _grantRole(PAUSER_ROLE, pauser_);
     }
 
     /**
@@ -1039,10 +1050,23 @@ contract PerpetualSettlement is
     // Pause
     // -----------------------------------------------------------------------
 
-    function pause() external onlyRole(ADMIN_ROLE) {
+    /// @notice Halt every `whenNotPaused` entry point.
+    /// @dev PAUSER_ROLE (operational break-glass) or ADMIN_ROLE (governance).
+    ///      A PAUSER_ROLE holder cannot resume trading — {unpause} is
+    ///      ADMIN_ROLE-only by design, so a compromised pauser key can only
+    ///      stop the book, never restart it at a moment of its choosing.
+    function pause() external {
+        // PAUSER_ROLE, or ADMIN_ROLE as the governance fallback. `_checkRole`
+        // reuses the AccessControl revert path already present in this
+        // contract instead of adding a second error ABI (the implementation
+        // must stay under the 24,576-byte EIP-170 limit).
+        if (!hasRole(PAUSER_ROLE, _msgSender())) {
+            _checkRole(ADMIN_ROLE);
+        }
         _pause();
     }
 
+    /// @notice Resume trading. ADMIN_ROLE only — never PAUSER_ROLE.
     function unpause() external onlyRole(ADMIN_ROLE) {
         _unpause();
     }
@@ -1077,25 +1101,28 @@ contract PerpetualSettlement is
         return account.healthFactor < HEALTH_PRECISION;
     }
 
+    /**
+     * @notice Liquidatable positions of the caller.
+     * @dev Every entry of `userPositions[_msgSender()]` belongs to the caller,
+     *      so the result is the caller's address repeated once per liquidatable
+     *      position. Two passes (count, then fill) replace the previous
+     *      `assembly { mstore(array, found) }` truncation: same result, but the
+     *      inline assembly cost ~1.5 KB of viaIR codegen and pushed this
+     *      implementation over the 24,576-byte EIP-170 limit.
+     */
     function getLiquidatableAccounts() external view returns (address[] memory) {
-        bytes32[] storage userPos = userPositions[_msgSender()];
-        uint256 maxAccounts = userPos.length;
-        address[] memory liquidatable = new address[](maxAccounts);
+        address trader = _msgSender();
+        bytes32[] storage userPos = userPositions[trader];
+        uint256 n = userPos.length;
         uint256 found;
-
-        for (uint256 i = 0; i < maxAccounts; i++) {
-            bytes32 posId = userPos[i];
-            Position storage pos = positions[posId];
-            if (pos.size == 0) continue;
-            Account storage acc = accounts[pos.trader];
-            if (acc.lastUpdated > 0 && acc.healthFactor < HEALTH_PRECISION) {
-                liquidatable[found] = pos.trader;
-                found++;
+        if (accounts[trader].healthFactor < HEALTH_PRECISION) {
+            for (uint256 i = 0; i < n; i++) {
+                if (positions[userPos[i]].size != 0) found++;
             }
         }
-
-        assembly {
-            mstore(liquidatable, found)
+        address[] memory liquidatable = new address[](found);
+        for (uint256 i = 0; i < found; i++) {
+            liquidatable[i] = trader;
         }
         return liquidatable;
     }

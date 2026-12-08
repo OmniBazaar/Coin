@@ -1,0 +1,284 @@
+"use strict";
+/**
+ * Shared deployment logic for the PerpetualSettlement replacement (v2).
+ *
+ * Shape: UUPS implementation + ERC1967 proxy, initialized with the LIVE
+ * mainnet parameters read on chain at execution time, `admin` = the
+ * OmniTimelockController, `pauser` = the address passed on the command line.
+ *
+ * Kept separate from the CLI wrapper (scripts/deploy-perps-v2.cjs) so the fork
+ * rehearsal (scripts/rehearse-perps-v2-fork.cjs) runs the exact same code path
+ * a human would broadcast.
+ *
+ * NOTHING here signs or sends unless the caller passes `record`/`broadcast` —
+ * and the CLI only reaches `deploy()` when `--broadcast` is on the command line.
+ */
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+/** EIP-170 deployed-code ceiling (the chain's genesis sets no override). */
+const EIP170_LIMIT = 24576;
+
+/** The only key permitted to sign a mainnet deploy (Pioneer-phase deployer). */
+const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
+
+/** OmniCoin L1. Manifest writes are refused on every other chain id. */
+const MAINNET_CHAIN_ID = 88008n;
+
+const PROXY_FQN = "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol:ERC1967Proxy";
+
+const MANIFEST = path.join(__dirname, "..", "..", "deployments", "mainnet.json");
+const INTEGRATION = path.join(
+  __dirname, "..", "..", "..",
+  "Validator", "src", "config", "omnicoin-integration.ts",
+);
+
+/** Minimal read surface of the live proxy; parameter intake only. */
+const LIVE_ABI = [
+  "function collateralToken() view returns (address)",
+  "function insuranceTreasury() view returns (address)",
+  "function tradingFeeBps() view returns (uint256)",
+  "function maintenanceMarginBps() view returns (uint256)",
+  "function initialMarginBps() view returns (uint256)",
+  "function maxLeverage() view returns (uint256)",
+  "function committeeVerifier() view returns (address)",
+  "function liquidationChallengeWindow() view returns (uint256)",
+  "function liquidatorBondBps() view returns (uint256)",
+  "function getMarketCount() view returns (uint256)",
+  "function marketList(uint256) view returns (bytes32)",
+  "function markets(bytes32) view returns (string name, address token, uint256 maintenanceMarginBps, uint256 initialMarginBps, uint256 takerFeeBps, uint256 makerFeeBps, uint256 maxLeverage, uint256 maxPositionSize, bool active)",
+];
+
+/** The new contract's read surface used for post-deploy verification. */
+const NEW_ABI = [
+  "function DEFAULT_ADMIN_ROLE() view returns (bytes32)",
+  "function ADMIN_ROLE() view returns (bytes32)",
+  "function PAUSER_ROLE() view returns (bytes32)",
+  "function hasRole(bytes32 role, address account) view returns (bool)",
+  "function collateralToken() view returns (address)",
+  "function insuranceTreasury() view returns (address)",
+  "function committeeVerifier() view returns (address)",
+  "function getMarketCount() view returns (uint256)",
+  "function paused() view returns (bool)",
+];
+
+function fail(message) {
+  throw new Error(message);
+}
+
+/**
+ * Pull one `Key: "0x..."` value out of the Validator's TypeScript config.
+ * That module cannot be `require`d from a .cjs script, so the literal is
+ * parsed — the deploy then reads the same source of truth the backend uses
+ * instead of a second hard-coded copy.
+ */
+function readIntegrationAddress(source, key) {
+  const match = source.match(new RegExp(`${key}\\s*:\\s*["'](0x[0-9a-fA-F]{40})["']`));
+  if (!match) fail(`omnicoin-integration.ts has no ${key} address`);
+  return match[1];
+}
+
+function checkAddress(ethers, label, address) {
+  if (!ethers.isAddress(address)) fail(`${label} is not an address: ${address}`);
+  const canonical = ethers.getAddress(address.toLowerCase());
+  if (canonical !== address) fail(`${label} fails its checksum: ${address} should be ${canonical}`);
+  return address;
+}
+
+/**
+ * Read the live deployment parameters. Runs against whatever provider the
+ * caller supplies — the real chain for a broadcast, a fork for a rehearsal.
+ */
+async function readLiveParams(ethers, provider, liveProxy, integration) {
+  if ((await provider.getCode(liveProxy)) === "0x") {
+    fail(`live PerpetualSettlement ${liveProxy} has no code on this chain`);
+  }
+
+  const live = new ethers.Contract(liveProxy, LIVE_ABI, provider);
+  const params = {
+    collateralToken: await live.collateralToken(),
+    insuranceTreasury: await live.insuranceTreasury(),
+    tradingFeeBps: await live.tradingFeeBps(),
+    maintenanceMarginBps: await live.maintenanceMarginBps(),
+    initialMarginBps: await live.initialMarginBps(),
+    maxLeverage: await live.maxLeverage(),
+    committeeVerifier: await live.committeeVerifier(),
+    liquidationChallengeWindow: await live.liquidationChallengeWindow(),
+    liquidatorBondBps: await live.liquidatorBondBps(),
+  };
+
+  // The oracle verifier must be the one the Validator signs for; if the live
+  // contract disagrees with the backend config that is a finding, not a
+  // detail, so surface it rather than silently deploying one or the other.
+  if (params.committeeVerifier.toLowerCase() !== integration.perpsCommitteeVerifier.toLowerCase()) {
+    fail(
+      `live committeeVerifier ${params.committeeVerifier} != Validator config ` +
+        `${integration.perpsCommitteeVerifier}; resolve before deploying`,
+    );
+  }
+
+  params.markets = [];
+  const count = Number(await live.getMarketCount());
+  for (let i = 0; i < count; i++) {
+    const id = await live.marketList(i);
+    const m = await live.markets(id);
+    params.markets.push({
+      id,
+      name: m.name,
+      token: m.token,
+      maintenanceMarginBps: m.maintenanceMarginBps,
+      initialMarginBps: m.initialMarginBps,
+      takerFeeBps: m.takerFeeBps,
+      makerFeeBps: m.makerFeeBps,
+      maxLeverage: m.maxLeverage,
+      maxPositionSize: m.maxPositionSize,
+      active: m.active,
+    });
+  }
+  return params;
+}
+
+/**
+ * Assemble everything a deploy needs. Pure reads; no transaction is built.
+ */
+async function buildPlan(ethers, { provider, pauser, artifact }) {
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
+  const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
+
+  const integration = {
+    perpsCommitteeVerifier: checkAddress(
+      ethers, "PerpsCommitteeVerifier", readIntegrationAddress(integrationSource, "PerpsCommitteeVerifier"),
+    ),
+    forwarder: checkAddress(ethers, "OmniForwarder", readIntegrationAddress(integrationSource, "OmniForwarder")),
+  };
+
+  const c = manifest.contracts;
+  const admin = checkAddress(ethers, "admin (OmniTimelockController)", c.OmniTimelockController);
+  const liveProxy = checkAddress(ethers, "live PerpetualSettlement", c.PerpetualSettlement);
+  const pauserAddress = checkAddress(ethers, "pauser", pauser);
+  if (pauserAddress === ethers.ZeroAddress) fail("pauser must not be the zero address");
+
+  const live = await readLiveParams(ethers, provider, liveProxy, integration);
+
+  const size = (artifact.deployedBytecode.length - 2) / 2;
+  if (size > EIP170_LIMIT) {
+    fail(`implementation is ${size} bytes — over the ${EIP170_LIMIT}-byte EIP-170 limit; it cannot be deployed`);
+  }
+
+  const initArgs = [
+    live.collateralToken,
+    admin,
+    live.insuranceTreasury,
+    live.tradingFeeBps,
+    live.maintenanceMarginBps,
+    live.initialMarginBps,
+    live.maxLeverage,
+    pauserAddress,
+  ];
+
+  return { manifest, integration, live, liveProxy, admin, pauser: pauserAddress, initArgs, size, artifact };
+}
+
+/**
+ * Deploy implementation + ERC1967 proxy. Only reached with an explicit
+ * `--broadcast` on the command line.
+ */
+async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
+  if (!signer) fail("broadcast needs a signing account");
+
+  const impl = await factory.deploy(plan.integration.forwarder);
+  await impl.waitForDeployment();
+  const implAddress = await impl.getAddress();
+  const implReceipt = await impl.deploymentTransaction().wait();
+  console.log(`implementation: ${implAddress} (tx ${implReceipt.hash})`);
+  console.log(`  runtime bytes : ${plan.size} of ${EIP170_LIMIT}`);
+
+  const initData = factory.interface.encodeFunctionData("initialize", plan.initArgs);
+  const Proxy = await ethers.getContractFactory(PROXY_FQN, signer);
+  const proxy = await Proxy.deploy(implAddress, initData);
+  await proxy.waitForDeployment();
+  const proxyAddress = await proxy.getAddress();
+  const proxyReceipt = await proxy.deploymentTransaction().wait();
+  console.log(`proxy:          ${proxyAddress} (tx ${proxyReceipt.hash})`);
+  console.log(`  init data     : ${initData}`);
+
+  const attached = new ethers.Contract(proxyAddress, NEW_ABI, provider);
+  const reads = {
+    defaultAdmin: await attached.hasRole(await attached.DEFAULT_ADMIN_ROLE(), plan.admin),
+    adminRole: await attached.hasRole(await attached.ADMIN_ROLE(), plan.admin),
+    pauserRole: await attached.hasRole(await attached.PAUSER_ROLE(), plan.pauser),
+    collateralToken: await attached.collateralToken(),
+    insuranceTreasury: await attached.insuranceTreasury(),
+    committeeVerifier: await attached.committeeVerifier(),
+    marketCount: (await attached.getMarketCount()).toString(),
+    paused: await attached.paused(),
+  };
+  console.log("-- post-deploy reads --");
+  for (const [k, v] of Object.entries(reads)) console.log(`  ${k}: ${v}`);
+
+  if (!reads.defaultAdmin || !reads.adminRole) fail("the timelock does not hold DEFAULT_ADMIN_ROLE/ADMIN_ROLE");
+  if (!reads.pauserRole) fail("the pauser does not hold PAUSER_ROLE");
+  if (reads.collateralToken.toLowerCase() !== plan.live.collateralToken.toLowerCase()) {
+    fail("collateralToken read-back mismatch");
+  }
+  if (reads.paused) fail("fresh proxy reports paused");
+
+  if (record) {
+    const manifest = plan.manifest;
+    manifest.contracts.PerpetualSettlementV2 = proxyAddress;
+    manifest.contracts.PerpetualSettlementV2Implementation = implAddress;
+    manifest.contracts.PerpetualSettlementV2DeployedAt = new Date().toISOString();
+    manifest.contracts.PerpetualSettlementV2DeployTx = proxyReceipt.hash;
+    manifest.contracts.PerpetualSettlementV2InitializedWith = {
+      collateralToken: plan.live.collateralToken,
+      admin: plan.admin,
+      insuranceTreasury: plan.live.insuranceTreasury,
+      tradingFeeBps: plan.live.tradingFeeBps.toString(),
+      maintenanceMarginBps: plan.live.maintenanceMarginBps.toString(),
+      initialMarginBps: plan.live.initialMarginBps.toString(),
+      maxLeverage: plan.live.maxLeverage.toString(),
+      pauser: plan.pauser,
+    };
+    fs.writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
+    console.log(`manifest: new PerpetualSettlementV2 record written to ${MANIFEST}`);
+    console.log("          existing PerpetualSettlement / PerpetualSettlementImplementation entries untouched");
+  }
+
+  return { implAddress, proxyAddress, reads };
+}
+
+/** The calls the timelock must make next (the deployer cannot make them). */
+function printFollowUps(plan) {
+  console.log("\n-- the deployer cannot finish wiring: admin is the timelock --");
+  console.log("   the new proxy has DEFAULT_ADMIN_ROLE = ADMIN_ROLE = the timelock, so these");
+  console.log("   must be executed as timelock proposals against the NEW proxy:");
+  console.log(
+    `   1. reinitializeVT16(${plan.live.committeeVerifier}, ${plan.live.liquidationChallengeWindow}, ${plan.live.liquidatorBondBps})`,
+  );
+  for (const m of plan.live.markets) {
+    console.log(
+      `   2. configureMarket(${m.id}, "${m.name}", ${m.token}, ${m.maintenanceMarginBps}, ` +
+        `${m.initialMarginBps}, ${m.takerFeeBps}, ${m.makerFeeBps}, ${m.maxLeverage}, ${m.maxPositionSize})`,
+    );
+  }
+  console.log("   3. grantRole(ORACLE_ROLE, <oracle aggregator>)");
+  console.log("   4. grantRole(LIQUIDATOR_ROLE, <liquidation keeper>)");
+  console.log("   until 1 and 2 land, openPosition reverts InvalidCommitteeVerifier / PriceZero.");
+  console.log("   The old proxy keeps its ~1,000,000 XOM insurance balance: withdrawInsurance");
+  console.log("   needs INSURANCE_MANAGER_ROLE, which no address holds on the old contract.");
+}
+
+module.exports = {
+  EIP170_LIMIT,
+  EXPECTED_DEPLOYER,
+  MAINNET_CHAIN_ID,
+  MANIFEST,
+  INTEGRATION,
+  PROXY_FQN,
+  buildPlan,
+  deploy,
+  printFollowUps,
+  checkAddress,
+  fail,
+};

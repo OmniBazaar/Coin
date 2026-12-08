@@ -58,7 +58,7 @@ function invariant(condition, message) {
 
 async function deployPerpsFixture() {
     await pinTime();
-    const [admin, liquidator, challenger, treasury, trader, other] =
+    const [admin, liquidator, challenger, treasury, trader, other, pauser] =
         await ethers.getSigners();
 
     const Collateral = await ethers.getContractFactory('MockERC20');
@@ -81,6 +81,7 @@ async function deployPerpsFixture() {
             MAINT_BPS,
             INIT_BPS,
             MAX_LEVERAGE,
+            pauser.address,
         ],
         { kind: 'uups', constructorArgs: [ethers.ZeroAddress], initializer: 'initialize' },
     );
@@ -103,7 +104,7 @@ async function deployPerpsFixture() {
         MAX_POSITION_SIZE,
     );
 
-    return { ps, collateral, verifier, admin, liquidator, challenger, treasury, trader, other };
+    return { ps, collateral, verifier, admin, liquidator, challenger, treasury, trader, other, pauser };
 }
 
 async function perpsDomain(ps) {

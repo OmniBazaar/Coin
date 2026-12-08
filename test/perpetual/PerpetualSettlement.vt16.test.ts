@@ -38,7 +38,7 @@ const MAX_LEVERAGE = 100n;
 const MAX_POSITION_SIZE = ethers.parseEther('1000000');
 
 async function deployFixture() {
-    const [admin, liquidator, challenger, treasury] = await ethers.getSigners();
+    const [admin, liquidator, challenger, treasury, pauser] = await ethers.getSigners();
 
     const Collateral = await ethers.getContractFactory('MockERC20');
     const collateral = await Collateral.deploy('Collateral', 'COL');
@@ -60,6 +60,7 @@ async function deployFixture() {
             MAINT_BPS,
             INIT_BPS,
             MAX_LEVERAGE,
+            pauser.address,
         ],
         { kind: 'uups', constructorArgs: [FORWARDER], initializer: 'initialize' },
     )) as any;
@@ -80,7 +81,7 @@ async function deployFixture() {
         MAX_POSITION_SIZE,
     );
 
-    return { ps, collateral, verifier, admin, liquidator, challenger, treasury };
+    return { ps, collateral, verifier, admin, liquidator, challenger, treasury, pauser };
 }
 
 async function domain(ps: any) {
@@ -457,7 +458,7 @@ describe('PerpetualSettlement VT-16 (real committee verifier, end-to-end)', func
         const Factory = await ethers.getContractFactory('PerpetualSettlement');
         const ps = (await upgrades.deployProxy(
             Factory,
-            [await collateral.getAddress(), admin.address, admin.address, 10n, MAINT_BPS, INIT_BPS, MAX_LEVERAGE],
+            [await collateral.getAddress(), admin.address, admin.address, 10n, MAINT_BPS, INIT_BPS, MAX_LEVERAGE, admin.address],
             { kind: 'uups', constructorArgs: [FORWARDER], initializer: 'initialize' },
         )) as any;
         await ps.waitForDeployment();
