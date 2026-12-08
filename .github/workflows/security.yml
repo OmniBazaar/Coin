@@ -148,6 +148,7 @@ jobs:
           echo "lockfile=$found" >> "$GITHUB_OUTPUT"
 
       - name: Install osv-scanner (checksummed release binary)
+        if: steps.lock.outputs.lockfile != ''
         run: |
           set -euo pipefail
           base="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
@@ -158,6 +159,7 @@ jobs:
           ./osv-scanner_linux_amd64 --version
 
       - name: Scan dependencies (JSON report)
+        if: steps.lock.outputs.lockfile != ''
         run: |
           set -euo pipefail
           # osv-scanner exits 1 when it finds anything; the gate below owns the decision.
@@ -166,6 +168,7 @@ jobs:
           test -s osv-results.json
 
       - name: Severity gate (threshold from OSV_FAIL_MIN_CVSS)
+        if: steps.lock.outputs.lockfile != ''
         run: |
           set -euo pipefail
           node - <<'JS'
