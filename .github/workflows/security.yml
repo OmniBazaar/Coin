@@ -1,0 +1,296 @@
+# Security CI for the Coin repository.
+#
+# Purpose: a pull request cannot merge with a known-vulnerable dependency or a
+# leaked secret, and every published release carries a CycloneDX SBOM.
+#
+# Jobs
+#   secrets   gitleaks over the full git history (redacted output, SARIF to code scanning)
+#   deps      lockfile-presence gate, then osv-scanner with a CVSS severity gate,
+#             then GitHub dependency review on pull requests
+#   sbom      CycloneDX from the lockfile, uploaded as an artifact and attached to
+#             the GitHub Release on `release: published`
+#   scoreboard  OpenSSF Scorecard — only runs where the repository is public
+#
+# THRESHOLD / RATCHET
+#   Today the gate blocks CVSS >= 9.0 (critical). OSV_SCANNER_VERSION's CLI has no
+#   --fail-on flag, so the threshold is enforced by the gate step reading the JSON
+#   and comparing each advisory group's max_severity.
+#   Ratchet to high (CVSS >= 7.0) by setting OSV_FAIL_MIN_CVSS: "7.0" below, once:
+#     (a) every module tracks its lockfile, so the deps job can actually see deps, and
+#     (b) the critical findings recorded under security/reports/supply-chain/audit-*.json
+#         for this module are cleared (root baseline: 5 critical / 99 high).
+#   The severity gate is the merge blocker; dependency review is belt-and-braces and
+#   is allowed to fail softly because it needs the repository dependency graph.
+#
+# NO LOCKFILE IS TRACKED BY THIS REPOSITORY TODAY, so the deps job fails at the
+# lockfile gate on purpose: a scanner that silently reports "no dependencies" would
+# leave the supply-chain work permanently and invisibly undone. The gate's error
+# message says exactly what to do about it.
+#
+# SARIF uploads (gitleaks, osv-scanner, Scorecard) need code scanning enabled
+# (Settings > Code security). On a private repo without GitHub Advanced Security the
+# upload steps are `continue-on-error` so they degrade to console output instead of
+# failing the job. Scoring still happens; only the GitHub UI integration is lost.
+
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# Least privilege by default; each job elevates only what it needs.
+permissions: read-all
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a release-time verification; DO cancel superseded PR runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Pinned tool versions. gitleaks and osv-scanner are fetched as release archives and
+  # verified against the project's published SHA256 checksums before execution.
+  GITLEAKS_VERSION: "8.28.0"
+  OSV_SCANNER_VERSION: "2.7.1"
+  # CVSS lower bound that fails the deps job. 9.0 = critical today; 7.0 = high (ratchet target).
+  OSV_FAIL_MIN_CVSS: "9.0"
+
+jobs:
+  secrets:
+    name: secrets (gitleaks)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write # SARIF upload only
+    steps:
+      - name: Checkout (full history — gitleaks scans every commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks (checksummed release archive)
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "$base/$archive"
+          curl -sSfLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${archive}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          ./gitleaks version
+
+      - name: Scan for secrets (redacted)
+        run: |
+          set -euo pipefail
+          # SARIF is also the human-readable artifact: gitleaks' --report-format is a
+          # single value, so one run produces one report.
+          args=(detect --source . --redact --exit-code 1
+                --report-format sarif --report-path gitleaks.sarif)
+          # Coin tracks a .gitleaks.toml; other modules may add one later.
+          if [ -f .gitleaks.toml ]; then
+            args+=(--config .gitleaks.toml)
+          fi
+          ./gitleaks "${args[@]}"
+
+      - name: Upload gitleaks SARIF
+        if: always()
+        continue-on-error: true # needs code scanning enabled
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Upload gitleaks report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gitleaks-sarif
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+
+  deps:
+    name: deps (osv-scanner + dependency review)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write # dependency-review comment summary
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Lockfile gate (fails when this repo tracks no dependency lockfile)
+        id: lock
+        run: |
+          set -euo pipefail
+          found=""
+          for f in package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml; do
+            if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then found="$f"; break; fi
+          done
+          if [ -z "$found" ]; then
+            echo "::error title=No tracked dependency lockfile::This repository tracks no package-lock.json, npm-shrinkwrap.json, yarn.lock or pnpm-lock.yaml, so osv-scanner (job 'deps' in .github/workflows/security.yml) cannot see a single dependency and would pass while checking nothing. Fix: run 'npm install --package-lock-only' in this repository and commit package-lock.json, and delete the package-lock.json line from .gitignore. This gate is deliberate: it turns a silently-unscanned supply chain into a visible red check."
+            exit 1
+          fi
+          echo "Lockfile in use: $found"
+          echo "lockfile=$found" >> "$GITHUB_OUTPUT"
+
+      - name: Install osv-scanner (checksummed release binary)
+        run: |
+          set -euo pipefail
+          base="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
+          curl -sSfLO "$base/osv-scanner_linux_amd64"
+          curl -sSfLO "$base/osv-scanner_SHA256SUMS"
+          grep " osv-scanner_linux_amd64\$" osv-scanner_SHA256SUMS | sha256sum -c -
+          chmod +x osv-scanner_linux_amd64
+          ./osv-scanner_linux_amd64 --version
+
+      - name: Scan dependencies (JSON report)
+        run: |
+          set -euo pipefail
+          # osv-scanner exits 1 when it finds anything; the gate below owns the decision.
+          ./osv-scanner_linux_amd64 scan source --recursive "$PWD" \
+            --format=json --output-file=osv-results.json || true
+          test -s osv-results.json
+
+      - name: Severity gate (threshold from OSV_FAIL_MIN_CVSS)
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require('fs');
+          const doc = JSON.parse(fs.readFileSync('osv-results.json', 'utf8'));
+          const buckets = { critical: [], high: [], medium: [], low: [], unknown: [] };
+          for (const res of doc.results || []) {
+            for (const pkg of res.packages || []) {
+              const name = `${pkg.package.name}@${pkg.package.version}`;
+              const groups = (pkg.groups && pkg.groups.length) ? pkg.groups : [{ ids: [] }];
+              for (const g of groups) {
+                const score = Number.parseFloat(g.max_severity);
+                const row = `${name}  ${(g.ids || []).join(' ')}`.trim();
+                if (score >= 9) buckets.critical.push(row);
+                else if (score >= 7) buckets.high.push(row);
+                else if (score >= 4) buckets.medium.push(row);
+                else if (score > 0) buckets.low.push(row);
+                else buckets.unknown.push(row);
+              }
+            }
+          }
+          const total = Object.values(buckets).reduce((a, b) => a + b.length, 0);
+          console.log(`osv-scanner: ${total} advisory group(s)`);
+          for (const [k, v] of Object.entries(buckets)) console.log(`  ${k}: ${v.length}`);
+          const threshold = Number.parseFloat(process.env.OSV_FAIL_MIN_CVSS || '9.0');
+          const blocking = [];
+          if (buckets.critical.length) blocking.push(...buckets.critical);
+          if (threshold <= 7 && buckets.high.length) blocking.push(...buckets.high);
+          if (blocking.length) {
+            console.error(`::error title=Vulnerable dependencies::${blocking.length} advisory group(s) at or above CVSS ${threshold}. Move the threshold in .github/workflows/security.yml only after these are fixed.`);
+            for (const row of blocking.slice(0, 50)) console.error(`  ${row}`);
+            process.exit(1);
+          }
+          console.log(`No advisory group at or above CVSS ${threshold}.`);
+          JS
+
+      - name: Dependency review (pull requests only)
+        if: github.event_name == 'pull_request'
+        # Soft-fails on repos without the dependency graph / GHAS. Once every module
+        # tracks a lockfile and the graph is on, drop continue-on-error to make this hard.
+        continue-on-error: true
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        with:
+          fail-on-severity: critical
+          comment-summary-in-pr: on-failure
+
+      - name: Upload osv-scanner report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: osv-results
+          path: osv-results.json
+          if-no-files-found: ignore
+
+  sbom:
+    name: sbom (CycloneDX)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # attach the SBOM to the GitHub Release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Detect lockfile (notice, not failure)
+        id: lock
+        run: |
+          set -euo pipefail
+          for f in package-lock.json npm-shrinkwrap.json; do
+            if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+              echo "lockfile=$f" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice title=SBOM skipped (no lockfile)::This repository tracks no package-lock.json or npm-shrinkwrap.json, so no CycloneDX SBOM can be built without an install. The job does not fail: the deps job's lockfile gate already fails and carries the fix instructions."
+          echo "lockfile=" >> "$GITHUB_OUTPUT"
+
+      - name: Build CycloneDX SBOM from the lockfile
+        if: steps.lock.outputs.lockfile != ''
+        run: |
+          set -euo pipefail
+          # Reads the lockfile only — no install, no registry resolution of the tree.
+          npm sbom --sbom-format=cyclonedx --sbom-type=application \
+            --package-lock-only --omit=dev > sbom.cdx.json
+          node -e "const d=require('./sbom.cdx.json');console.log(d.bomFormat, d.specVersion, (d.components||[]).length+' components')"
+
+      - name: Upload SBOM artifact
+        if: steps.lock.outputs.lockfile != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+
+      - name: Attach SBOM to the GitHub Release
+        if: steps.lock.outputs.lockfile != '' && github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ github.event.release.tag_name }}" sbom.cdx.json --clobber
+
+  scoreboard:
+    name: scoreboard (OpenSSF Scorecard)
+    # Scorecard only scores public repositories; this self-skips on private ones.
+    # Visibility checked from the event payload, so it turns itself on if the repo is
+    # ever made public.
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    permissions:
+      security-events: write # SARIF upload (needs code scanning enabled)
+      id-token: write        # Scorecard signs its results
+      contents: read
+      actions: read          # Scorecard inspects workflow files
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run Scorecard
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: true
+
+      - name: Upload Scorecard SARIF
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: scorecard.sarif
