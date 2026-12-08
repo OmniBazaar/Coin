@@ -19,7 +19,11 @@
  *   - admin: `--admin <address>`, default the canonical deployer (Pioneer phase:
  *     the deployer EOA is the sole admin, so unpause and market configuration
  *     need no governance round trip); `--admin <timelock>` still works;
- *   - pauser: `--pauser <address>` (required).
+ *   - pauser: `--pauser <address>` (required) — the EmergencyGuardian
+ *     (0x60752E5762C4eC606730bad3806a1139825BC2e6), instant pause only;
+ *   - unpauser: `--unpauser <address>` (required) — the 3-of-5 Safe. Deploy
+ *     grants UNPAUSER_ROLE right after the proxy is created; that account may
+ *     only requestUnpause(), then unpause() after the 1-hour default delay.
  *
  * SAFETY
  *   - dry run by default: prints the plan and every value, sends nothing;
@@ -33,12 +37,13 @@
  * USAGE (plain node, because Hardhat 2's `run` task rejects script flags):
  *
  *   # dry run — reads only, needs no key
- *   node scripts/deploy-perps-v2.cjs --network mainnet --pauser 0x<address>
+ *   node scripts/deploy-perps-v2.cjs --network mainnet \
+ *     --pauser 0x<guardian> --unpauser 0x<safe>
  *
  *   # broadcast
  *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/deployer.pk) \
  *     node scripts/deploy-perps-v2.cjs --network mainnet \
- *       --pauser 0x<address> --broadcast
+ *       --pauser 0x<guardian> --unpauser 0x<safe> --broadcast
  *
  * The fork rehearsal uses `npx hardhat run scripts/rehearse-perps-v2-fork.cjs`.
  */
@@ -72,6 +77,7 @@ async function main() {
   const networkName = arg("--network") || hre.network.name;
   const broadcast = process.argv.includes("--broadcast");
   const pauserArg = arg("--pauser");
+  const unpauserArg = arg("--unpauser");
   const adminArg = arg("--admin");
   const oracleArg = arg("--oracle");
   const liquidatorArg = arg("--liquidator");
@@ -79,6 +85,7 @@ async function main() {
   const proxyArg = arg("--proxy");
 
   if (!pauserArg && !configureOnly) fail("--pauser <address> is required");
+  if (!unpauserArg && !configureOnly) fail("--unpauser <address> is required (the 3-of-5 unpause Safe)");
   if (configureOnly && !proxyArg) fail("--configure needs --proxy <address>");
 
   const netConfig = hre.config.networks[networkName];
@@ -104,7 +111,11 @@ async function main() {
   const chainId = (await provider.getNetwork()).chainId;
   const artifact = await hre.artifacts.readArtifact("PerpetualSettlement");
   const plan = await buildPlan(ethers, {
-    provider, pauser: pauserArg || (proxyArg && "0x0000000000000000000000000000000000000001"), admin: adminArg, artifact,
+    provider,
+    pauser: pauserArg || (proxyArg && "0x0000000000000000000000000000000000000001"),
+    unpauser: unpauserArg || (proxyArg && "0x0000000000000000000000000000000000000002"),
+    admin: adminArg,
+    artifact,
   });
 
   if (configureOnly) {
@@ -112,7 +123,7 @@ async function main() {
     console.log(`=== configure ${proxyArg} (admin ${plan.admin}) ===`);
     const sent = await configure({
       ethers, proxyAddress: proxyArg, signer, plan,
-      oracle: oracleArg || null, liquidator: liquidatorArg || null,
+      oracle: oracleArg || null, liquidator: liquidatorArg || null, unpauser: unpauserArg || null,
     });
     console.log(`\n${sent.length} transaction(s) sent against ${proxyArg}`);
     return;
@@ -133,6 +144,8 @@ async function main() {
   console.log(`  initialMarginBps     : ${plan.initArgs[5]}`);
   console.log(`  maxLeverage          : ${plan.initArgs[6]}`);
   console.log(`  pauser               : ${plan.initArgs[7]}`);
+  console.log("\n-- granted right after proxy creation --");
+  console.log(`  unpauser (UNPAUSER_ROLE, delayed: requestUnpause + 1h): ${plan.unpauser}`);
   console.log("\n-- copied from the live contract (post-init wiring) --");
   console.log(`  committeeVerifier    : ${plan.live.committeeVerifier}`);
   console.log(`  challengeWindow      : ${plan.live.liquidationChallengeWindow}`);
@@ -145,7 +158,7 @@ async function main() {
     console.log("\n-- plan (nothing was deployed) --");
     console.log("  1. deploy PerpetualSettlement(trustedForwarder = OmniForwarder)");
     console.log("  2. deploy ERC1967Proxy(implementation, initialize(...)) — arguments above");
-    console.log("  3. verify admin/pauser roles, collateral token and paused == false");
+    console.log("  3. verify admin/pauser/unpauser roles, collateral token and paused == false");
     console.log("  4. write a NEW PerpetualSettlementV2 record into deployments/mainnet.json");
     printFollowUps(plan);
     console.log("\nrerun with --broadcast to send these transactions");
@@ -170,7 +183,7 @@ async function main() {
   console.log(`NEW IMPLEMENTATION: ${implAddress}`);
   printFollowUps(plan);
   console.log(`\nnext: node scripts/deploy-perps-v2.cjs --network ${networkName} --configure --broadcast \\`);
-  console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}`);
+  console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}${unpauserArg ? ` --unpauser ${unpauserArg}` : ""}`);
 }
 
 main().catch((error) => {

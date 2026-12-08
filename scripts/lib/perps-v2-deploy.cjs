@@ -3,8 +3,11 @@
  * Shared deployment logic for the PerpetualSettlement replacement (v2).
  *
  * Shape: UUPS implementation + ERC1967 proxy, initialized with the LIVE
- * mainnet parameters read on chain at execution time, `admin` = the
- * OmniTimelockController, `pauser` = the address passed on the command line.
+ * mainnet parameters read on chain at execution time, `admin` = the successor
+ * deployer (Pioneer phase), `pauser` = the EmergencyGuardian (pause-only),
+ * `unpauser` = the 3-of-5 Safe (delayed unpause). Both are passed on the
+ * command line; UNPAUSER_ROLE is granted right after the proxy is created
+ * because `initialize` is fixed at 8 arguments.
  *
  * Kept separate from the CLI wrapper (scripts/deploy-perps-v2.cjs) so the fork
  * rehearsal (scripts/rehearse-perps-v2-fork.cjs) runs the exact same code path
@@ -62,12 +65,19 @@ const NEW_ABI = [
   "function DEFAULT_ADMIN_ROLE() view returns (bytes32)",
   "function ADMIN_ROLE() view returns (bytes32)",
   "function PAUSER_ROLE() view returns (bytes32)",
+  "function UNPAUSER_ROLE() view returns (bytes32)",
   "function hasRole(bytes32 role, address account) view returns (bool)",
   "function collateralToken() view returns (address)",
   "function insuranceTreasury() view returns (address)",
   "function committeeVerifier() view returns (address)",
   "function getMarketCount() view returns (uint256)",
   "function paused() view returns (bool)",
+  "function unpauseDelay() view returns (uint256)",
+  "function unpauseEligibleAt() view returns (uint256)",
+  "function requestUnpause()",
+  "function cancelUnpause()",
+  "function setUnpauseDelay(uint256)",
+  "function unpause()",
   "function reinitializeVT16(address,uint256,uint256)",
   "function configureMarket(bytes32,string,address,uint256,uint256,uint256,uint256,uint256,uint256)",
   "function grantRole(bytes32,address)",
@@ -154,7 +164,7 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
 /**
  * Assemble everything a deploy needs. Pure reads; no transaction is built.
  */
-async function buildPlan(ethers, { provider, pauser, admin, artifact }) {
+async function buildPlan(ethers, { provider, pauser, unpauser, admin, artifact }) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
 
@@ -177,6 +187,11 @@ async function buildPlan(ethers, { provider, pauser, admin, artifact }) {
   const liveProxy = checkAddress(ethers, "live PerpetualSettlement", c.PerpetualSettlement);
   const pauserAddress = checkAddress(ethers, "pauser", pauser);
   if (pauserAddress === ethers.ZeroAddress) fail("pauser must not be the zero address");
+  // UNPAUSER_ROLE cannot ride in initialize() (that ABI is fixed at 8
+  // arguments), so deploy() grants it from the admin key immediately after the
+  // proxy is created. The unpauser is the 3-of-5 Safe.
+  const unpauserAddress = checkAddress(ethers, "unpauser", unpauser);
+  if (unpauserAddress === ethers.ZeroAddress) fail("unpauser must not be the zero address");
 
   const live = await readLiveParams(ethers, provider, liveProxy, integration);
 
@@ -198,7 +213,8 @@ async function buildPlan(ethers, { provider, pauser, admin, artifact }) {
 
   return {
     manifest, integration, live, liveProxy,
-    admin: adminAddress, pauser: pauserAddress, initArgs, size, artifact,
+    admin: adminAddress, pauser: pauserAddress, unpauser: unpauserAddress,
+    initArgs, size, artifact,
   };
 }
 
@@ -226,14 +242,28 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
   console.log(`  init data     : ${initData}`);
 
   const attached = new ethers.Contract(proxyAddress, NEW_ABI, provider);
+
+  // UNPAUSER_ROLE is not an initialize() argument (the 8-arg initializer is
+  // fixed by the deployed proxies), so grant it now from the admin key. The
+  // unpauser is a 3-of-5 Safe: it can only requestUnpause(), then unpause()
+  // after `unpauseDelay` (1 hour by default).
+  const writable = new ethers.Contract(proxyAddress, NEW_ABI, signer);
+  const unpauserTx = await writable.grantRole(await writable.UNPAUSER_ROLE(), plan.unpauser);
+  const unpauserReceipt = await unpauserTx.wait(1);
+  console.log(`unpauser:       ${plan.unpauser} granted UNPAUSER_ROLE (tx ${unpauserReceipt.hash})`);
+  console.log(`unpause delay:  ${await attached.unpauseDelay()} seconds`);
+
   const reads = {
     defaultAdmin: await attached.hasRole(await attached.DEFAULT_ADMIN_ROLE(), plan.admin),
     adminRole: await attached.hasRole(await attached.ADMIN_ROLE(), plan.admin),
     pauserRole: await attached.hasRole(await attached.PAUSER_ROLE(), plan.pauser),
+    unpauserRole: await attached.hasRole(await attached.UNPAUSER_ROLE(), plan.unpauser),
     collateralToken: await attached.collateralToken(),
     insuranceTreasury: await attached.insuranceTreasury(),
     committeeVerifier: await attached.committeeVerifier(),
     marketCount: (await attached.getMarketCount()).toString(),
+    unpauseDelay: (await attached.unpauseDelay()).toString(),
+    unpauseEligibleAt: (await attached.unpauseEligibleAt()).toString(),
     paused: await attached.paused(),
   };
   console.log("-- post-deploy reads --");
@@ -241,6 +271,7 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
 
   if (!reads.defaultAdmin || !reads.adminRole) fail("the configured admin does not hold DEFAULT_ADMIN_ROLE/ADMIN_ROLE");
   if (!reads.pauserRole) fail("the pauser does not hold PAUSER_ROLE");
+  if (!reads.unpauserRole) fail("the unpauser does not hold UNPAUSER_ROLE");
   if (reads.collateralToken.toLowerCase() !== plan.live.collateralToken.toLowerCase()) {
     fail("collateralToken read-back mismatch");
   }
@@ -261,6 +292,7 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
       initialMarginBps: plan.live.initialMarginBps.toString(),
       maxLeverage: plan.live.maxLeverage.toString(),
       pauser: plan.pauser,
+      unpauser: plan.unpauser,
     };
     fs.writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
     console.log(`manifest: new PerpetualSettlementV2 record written to ${MANIFEST}`);
@@ -284,6 +316,9 @@ function printFollowUps(plan) {
   }
   console.log("   3. grantRole(ORACLE_ROLE, <oracle aggregator>)");
   console.log("   4. grantRole(LIQUIDATOR_ROLE, <liquidation keeper>)");
+  console.log(`   UNPAUSER_ROLE is already granted to ${plan.unpauser} by this script;`);
+  console.log("   that account can only requestUnpause(), then unpause() after the");
+  console.log("   1-hour default delay (ADMIN can cancel or unpause instantly).");
   console.log("   until 1 and 2 land, openPosition reverts InvalidCommitteeVerifier / PriceZero.");
   console.log("   run the same script with --configure to send 1 and 2 (and any");
   console.log("   --oracle/--liquidator grants) from the admin key.");
@@ -298,7 +333,7 @@ function printFollowUps(plan) {
  * @param context - ethers, proxy address, signer, plan, oracle and liquidator.
  * @returns The list of sent transaction hashes.
  */
-async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidator }) {
+async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidator, unpauser }) {
   if (!signer) fail("--configure needs a signing account");
   const c = new ethers.Contract(proxyAddress, NEW_ABI, signer);
   const sent = [];
@@ -331,6 +366,12 @@ async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidato
   if (oracle) await send(`grantRole(ORACLE_ROLE, ${oracle})`, c.grantRole(await c.ORACLE_ROLE(), oracle));
   if (liquidator) {
     await send(`grantRole(LIQUIDATOR_ROLE, ${liquidator})`, c.grantRole(await c.LIQUIDATOR_ROLE(), liquidator));
+  }
+  if (unpauser) {
+    await send(
+      `grantRole(UNPAUSER_ROLE, ${unpauser})`,
+      c.grantRole(await c.UNPAUSER_ROLE(), unpauser),
+    );
   }
   return sent;
 }

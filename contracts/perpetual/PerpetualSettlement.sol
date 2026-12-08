@@ -45,6 +45,12 @@ contract PerpetualSettlement is
     ///      `RandomCommitteeVerifierV2` instead of trusting a bare number.
     uint256 private constant MAX_LIQUIDATION_CHALLENGE_WINDOW = 24 hours;
     uint256 private constant MAX_LIQUIDATOR_BOND_BPS = 2000; // 20%
+    /// @dev Bounds on {unpauseDelay}: a deliberate re-open can never be
+    ///      instant and can never be longer than a week.
+    uint256 private constant MIN_UNPAUSE_DELAY = 5 minutes;
+    uint256 private constant MAX_UNPAUSE_DELAY = 7 days;
+    /// @dev Default {unpauseDelay} at initialization (decision: 1 hour).
+    uint256 private constant DEFAULT_UNPAUSE_DELAY = 1 hours;
     /// @dev Post-Pioneer, OmniTimelockController will hold DEFAULT_ADMIN_ROLE
     ///      and enforce upgrade delays centrally. No per-contract timelock needed.
 
@@ -55,9 +61,17 @@ contract PerpetualSettlement is
     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
     /// @notice Operational pause authority. A PAUSER_ROLE holder may stop
     ///         trading (open/close/deposit/withdraw/liquidate) but may NOT
-    ///         restart it: {unpause} is ADMIN_ROLE-only, so a compromised
-    ///         pauser key can only halt the book, never resume it.
+    ///         restart it: {unpause} requires UNPAUSER_ROLE after a delay, or
+    ///         ADMIN_ROLE, so a compromised pauser key can only halt the book,
+    ///         never resume it.
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    /// @notice Delayed resume authority. An UNPAUSER_ROLE holder may only
+    ///         {requestUnpause}, then {unpause} after {unpauseDelay} has
+    ///         elapsed — so a compromised or colluding unpauser key cannot
+    ///         silently re-open a paused book. ADMIN_ROLE can cancel a
+    ///         pending request inside the window and can still unpause
+    ///         immediately (governance escape hatch).
+    bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
     bytes32 public constant ORACLE_ROLE = keccak256("ORACLE_ROLE");
     bytes32 public constant LIQUIDATOR_ROLE = keccak256("LIQUIDATOR_ROLE");
     bytes32 public constant INSURANCE_MANAGER_ROLE = keccak256("INSURANCE_MANAGER_ROLE");
@@ -214,10 +228,16 @@ contract PerpetualSettlement is
     ///      being liquidated.
     mapping(address => uint256) private _liquidationLockCount;
 
+    /// @notice Delay between {requestUnpause} and an UNPAUSER_ROLE {unpause}.
+    uint256 public unpauseDelay;
+    /// @notice Timestamp at which a pending {requestUnpause} becomes
+    ///         executable. Zero when no request is pending.
+    uint256 public unpauseEligibleAt;
+
     // (PendingUpgrade struct + pendingUpgrade state removed — OmniTimelockController
     //  handles upgrade delays centrally post-Pioneer.)
 
-    uint256[39] private __gap;
+    uint256[37] private __gap;
 
     // -----------------------------------------------------------------------
     // Events
@@ -242,6 +262,10 @@ contract PerpetualSettlement is
     event LiquidationFinalized(bytes32 indexed positionId, address indexed liquidator);
     /// @notice A provisional liquidation was reversed by a successful challenge (VT-16).
     event LiquidationChallenged(bytes32 indexed positionId, address indexed challenger, uint256 slashedBond);
+    /// @notice An UNPAUSER_ROLE holder started the delayed-unpause clock.
+    event UnpauseRequested(address indexed account, uint256 eligibleAt);
+    /// @notice The ADMIN_ROLE cancelled a pending unpause request.
+    event UnpauseCancelled(address indexed account);
     // (UpgradeQueued/UpgradeCancelled events removed — OmniTimelockController
     //  handles upgrade scheduling centrally post-Pioneer.)
 
@@ -284,6 +308,12 @@ contract PerpetualSettlement is
     error RoundMismatch(uint256 honestRound, uint256 markRound);
     error AccountLiquidationLocked(address trader);
     error InvalidCommitteeVerifier();
+    /// @dev {unpause}: an UNPAUSER_ROLE holder never called {requestUnpause}.
+    error UnpauseNotRequested();
+    /// @dev {unpause}: the request exists but `eligibleAt` is still in the future.
+    error UnpauseNotEligible(uint256 eligibleAt);
+    /// @dev {setUnpauseDelay}: outside [MIN_UNPAUSE_DELAY, MAX_UNPAUSE_DELAY].
+    error UnpauseDelayOutOfBounds(uint256 delay);
     // (UpgradeNotScheduled/UpgradeDelayNotElapsed errors removed — OmniTimelockController
     //  handles upgrade scheduling centrally post-Pioneer.)
 
@@ -342,6 +372,7 @@ contract PerpetualSettlement is
         minPositionSize = 1e16;
         maxPriceAge = MAX_PRICE_AGE;
         maxPriceDeviationBps = MAX_PRICE_DEVIATION_BPS;
+        unpauseDelay = DEFAULT_UNPAUSE_DELAY;
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
         _grantRole(ADMIN_ROLE, admin_);
@@ -1052,9 +1083,9 @@ contract PerpetualSettlement is
 
     /// @notice Halt every `whenNotPaused` entry point.
     /// @dev PAUSER_ROLE (operational break-glass) or ADMIN_ROLE (governance).
-    ///      A PAUSER_ROLE holder cannot resume trading — {unpause} is
-    ///      ADMIN_ROLE-only by design, so a compromised pauser key can only
-    ///      stop the book, never restart it at a moment of its choosing.
+    ///      A PAUSER_ROLE holder cannot resume trading — {unpause} needs
+    ///      UNPAUSER_ROLE *after a delay*, so a compromised pauser key can
+    ///      only stop the book, never restart it.
     function pause() external {
         // PAUSER_ROLE, or ADMIN_ROLE as the governance fallback. `_checkRole`
         // reuses the AccessControl revert path already present in this
@@ -1063,11 +1094,51 @@ contract PerpetualSettlement is
         if (!hasRole(PAUSER_ROLE, _msgSender())) {
             _checkRole(ADMIN_ROLE);
         }
+        // Every pause restarts the unpause window: a request recorded while
+        // the book was open must not turn into an instant unpause later.
+        delete unpauseEligibleAt;
         _pause();
     }
 
-    /// @notice Resume trading. ADMIN_ROLE only — never PAUSER_ROLE.
-    function unpause() external onlyRole(ADMIN_ROLE) {
+    /// @notice Start the delayed-unpause clock. UNPAUSER_ROLE only.
+    /// @dev Records `unpauseEligibleAt = now + unpauseDelay`. {unpause} by an
+    ///      UNPAUSER_ROLE holder reverts until that instant, leaving ADMIN_ROLE
+    ///      the whole window to {cancelUnpause}.
+    function requestUnpause() external onlyRole(UNPAUSER_ROLE) {
+        unpauseEligibleAt = block.timestamp + unpauseDelay;
+        emit UnpauseRequested(_msgSender(), unpauseEligibleAt);
+    }
+
+    /// @notice Cancel a pending unpause request. ADMIN_ROLE only.
+    function cancelUnpause() external onlyRole(ADMIN_ROLE) {
+        delete unpauseEligibleAt;
+        emit UnpauseCancelled(_msgSender());
+    }
+
+    /// @notice Adjust the unpause delay. ADMIN_ROLE only, bounded.
+    /// @param delay New delay in seconds, within [5 minutes, 7 days].
+    function setUnpauseDelay(uint256 delay) external onlyRole(ADMIN_ROLE) {
+        if (delay < MIN_UNPAUSE_DELAY || delay > MAX_UNPAUSE_DELAY) {
+            revert UnpauseDelayOutOfBounds(delay);
+        }
+        unpauseDelay = delay;
+    }
+
+    /// @notice Resume trading.
+    /// @dev Two paths: ADMIN_ROLE resumes immediately (governance escape
+    ///      hatch), UNPAUSER_ROLE resumes only after its {requestUnpause} has
+    ///      aged past {unpauseDelay}. PAUSER_ROLE can never resume.
+    function unpause() external {
+        if (hasRole(ADMIN_ROLE, _msgSender())) {
+            delete unpauseEligibleAt;
+            _unpause();
+            return;
+        }
+        _checkRole(UNPAUSER_ROLE);
+        uint256 eligibleAt = unpauseEligibleAt;
+        if (eligibleAt == 0) revert UnpauseNotRequested();
+        if (block.timestamp < eligibleAt) revert UnpauseNotEligible(eligibleAt);
+        delete unpauseEligibleAt;
         _unpause();
     }
 

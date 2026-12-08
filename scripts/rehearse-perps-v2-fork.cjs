@@ -4,9 +4,14 @@
  *
  * Deploys the new implementation + ERC1967 proxy into an in-process fork of
  * OmniCoin L1, then proves on that fork that:
- *   - the throwaway pauser can pause,
- *   - the pauser cannot unpause,
- *   - `openPosition` reverts with `EnforcedPause` only because of the pause.
+ *   - the throwaway pauser (EmergencyGuardian stand-in) can pause,
+ *   - the throwaway unpauser (3-of-5 Safe stand-in) cannot unpause without a
+ *     request (`UnpauseNotRequested`), and not before the delay
+ *     (`UnpauseNotEligible`),
+ *   - after the delay elapses the unpauser's `unpause()` succeeds,
+ *   - `openPosition` is gated by the pause only (`EnforcedPause`), then takes
+ *     exactly the same path again once the book is re-opened,
+ *   - the pauser can never unpause.
  *
  * Nothing is signed for broadcast and nothing reaches the real chain: the
  * `hardhat_reset` fork is entirely local, and the script re-checks every
@@ -55,13 +60,19 @@ async function main() {
   console.log(`local chain id : ${chainId} (NOT 88008 — this is a local fork)`);
   console.log(`local block    : ${await ethers.provider.getBlockNumber()}`);
 
-  // Throwaway pauser key: generated here, never funded on the real chain.
+  // Throwaway keys: generated here, never funded on the real chain.
+  const fund = async (wallet) => {
+    await network.provider.send("hardhat_setBalance", [
+      wallet.address,
+      "0x" + ethers.parseEther("100").toString(16),
+    ]);
+  };
   const pauser = ethers.Wallet.createRandom().connect(ethers.provider);
-  await network.provider.send("hardhat_setBalance", [
-    pauser.address,
-    "0x" + ethers.parseEther("100").toString(16),
-  ]);
-  console.log(`throwaway pauser: ${pauser.address} (random, fork-only)`);
+  const unpauser = ethers.Wallet.createRandom().connect(ethers.provider);
+  await fund(pauser);
+  await fund(unpauser);
+  console.log(`throwaway pauser  : ${pauser.address} (random, fork-only)`);
+  console.log(`throwaway unpauser: ${unpauser.address} (random, fork-only)`);
 
   const signer = (await ethers.getSigners())[0];
   const Factory = await ethers.getContractFactory("PerpetualSettlement", signer);
@@ -69,6 +80,7 @@ async function main() {
   const plan = await buildPlan(ethers, {
     provider: ethers.provider,
     pauser: pauser.address,
+    unpauser: unpauser.address,
     admin: (await ethers.getSigners())[0].address,
     artifact,
   });
@@ -82,6 +94,7 @@ async function main() {
   );
 
   const newPs = new ethers.Contract(proxyAddress, artifact.abi, pauser);
+  const asUnpauser = newPs.connect(unpauser);
   const markets = plan.live.markets;
   const market = markets.length > 0 ? markets[0].id : ethers.ZeroHash;
   const dummyOpen = () =>
@@ -100,14 +113,54 @@ async function main() {
   const after = await revertName(newPs, dummyOpen);
   console.log(`  openPosition after pause  : reverts ${after}`);
 
-  const unpauseFromPauser = await revertName(newPs, () => newPs.unpause());
-  console.log(`  pauser.unpause()          : reverts ${unpauseFromPauser}`);
+  // ---- delayed unpause, step by step ------------------------------------
+  const delay = await newPs.unpauseDelay();
+  console.log(`  unpause delay             : ${delay} seconds`);
+
+  const noRequest = await revertName(asUnpauser, () => asUnpauser.unpause());
+  console.log(`  [1] unpause, no request   : reverts ${noRequest}`);
+
+  const requestTx = await asUnpauser.requestUnpause();
+  await requestTx.wait();
+  const eligibleAt = await newPs.unpauseEligibleAt();
+  const nowTs = (await ethers.provider.getBlock("latest")).timestamp;
+  console.log(`  [2] requestUnpause()      : tx ${requestTx.hash}`);
+  console.log(`      unpauseEligibleAt     : ${eligibleAt} (+${eligibleAt - BigInt(nowTs)} from now)`);
+
+  const early = await revertName(asUnpauser, () => asUnpauser.unpause());
+  console.log(`  [3] unpause before delay  : reverts ${early}`);
+
+  await network.provider.send("evm_increaseTime", [Number(delay) + 1]);
+  await network.provider.send("evm_mine", []);
+  console.log(`      time advanced         : +${Number(delay) + 1}s (now ${(await ethers.provider.getBlock("latest")).timestamp})`);
+
+  const unpauseTx = await asUnpauser.unpause();
+  await unpauseTx.wait();
+  console.log(`  [4] unpause after delay   : tx ${unpauseTx.hash}`);
+  console.log(`      paused                : ${await newPs.paused()}`);
+  console.log(`      unpauseEligibleAt     : ${await newPs.unpauseEligibleAt()} (request consumed)`);
+
+  const pauserUnpause = await revertName(newPs, () => newPs.unpause());
+  console.log(`  pauser.unpause()          : reverts ${pauserUnpause}`);
+
+  const reopened = await revertName(newPs, dummyOpen);
+  console.log(`  openPosition after unpause: reverts ${reopened} (same as before the pause — gate cleared)`);
 
   if (after !== "EnforcedPause") throw new Error(`expected EnforcedPause after pause, got ${after}`);
-  if (!["AccessControlUnauthorizedAccount", "ExpectedPause"].includes(unpauseFromPauser)) {
-    throw new Error(`pauser must not be able to unpause, got ${unpauseFromPauser}`);
+  if (noRequest !== "UnpauseNotRequested") {
+    throw new Error(`unpause without a request must revert UnpauseNotRequested, got ${noRequest}`);
   }
-  if (!(await newPs.paused())) throw new Error("contract is not paused");
+  if (early !== "UnpauseNotEligible") {
+    throw new Error(`unpause before the delay must revert UnpauseNotEligible, got ${early}`);
+  }
+  if (await newPs.paused()) throw new Error("contract is still paused after the delay elapsed");
+  if (reopened === "EnforcedPause") throw new Error("openPosition is still pause-gated after unpause");
+  if (reopened !== before) {
+    throw new Error(`openPosition outcome changed across the pause: ${before} -> ${reopened}`);
+  }
+  if (!["AccessControlUnauthorizedAccount", "UnpauseNotRequested", "ExpectedPause"].includes(pauserUnpause)) {
+    throw new Error(`pauser must not be able to unpause, got ${pauserUnpause}`);
+  }
 
   // ---- fork-only proof --------------------------------------------------
   const real = new ethers.JsonRpcProvider(FORK_RPC, 88008, { staticNetwork: true });
@@ -129,7 +182,8 @@ async function main() {
   console.log(`  real chain block: ${await real.getBlockNumber()}`);
   console.log(`  canonical deployer ${EXPECTED_DEPLOYER} was never used (throwaway local accounts only)`);
 
-  console.log("\nREHEARSAL OK: pauser paused, openPosition reverted EnforcedPause, pauser could not unpause.");
+  console.log("\nREHEARSAL OK: guardian paused; unpause blocked without a request and before the delay;");
+  console.log("              unpause succeeded after the delay; openPosition unpause-gated again.");
   printFollowUps(plan);
 }
 

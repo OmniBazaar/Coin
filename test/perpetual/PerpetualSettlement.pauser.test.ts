@@ -6,8 +6,9 @@
  *   - `initialize(..., pauser_)` grants PAUSER_ROLE to `pauser_` alongside
  *     ADMIN_ROLE to `admin_`.
  *   - `pause()` accepts PAUSER_ROLE **or** ADMIN_ROLE.
- *   - `unpause()` is ADMIN_ROLE only — a compromised pauser can stop the book
- *     but cannot restart it.
+ *   - `unpause()` needs UNPAUSER_ROLE after a delay (or ADMIN_ROLE
+ *     immediately) — a compromised pauser can stop the book but cannot
+ *     restart it. See PerpetualSettlement.unpauser.test.ts for the delay.
  *
  * Every `whenNotPaused` entry point is covered by the same gate; `openPosition`
  * is exercised here as the representative money path.
@@ -114,7 +115,7 @@ describe('PerpetualSettlement — operational pause role', function () {
 
         await expect(ps.connect(pauser).unpause())
             .to.be.revertedWithCustomError(ps, 'AccessControlUnauthorizedAccount')
-            .withArgs(pauser.address, await ps.ADMIN_ROLE());
+            .withArgs(pauser.address, await ps.UNPAUSER_ROLE());
         expect(
             await ps.paused(),
             'a failed unpause must leave the contract paused',
@@ -138,7 +139,7 @@ describe('PerpetualSettlement — operational pause role', function () {
 
         await expect(ps.connect(stranger).unpause())
             .to.be.revertedWithCustomError(ps, 'AccessControlUnauthorizedAccount')
-            .withArgs(stranger.address, await ps.ADMIN_ROLE());
+            .withArgs(stranger.address, await ps.UNPAUSER_ROLE());
         expect(await ps.paused()).to.equal(true);
     });
 
