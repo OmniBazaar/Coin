@@ -250,6 +250,7 @@ contract PerpetualSettlement is
     error MarketAlreadyExists(bytes32 market);
     error MarketDoesNotExist(bytes32 market);
     error InsufficientMargin(uint256 required, uint256 available);
+    error ZeroInitialMargin();
     error PositionNotFound(bytes32 positionId);
     error PositionNotLiquidatable(bytes32 positionId, uint256 healthFactor);
     error LeverageExceedsMax(uint256 leverage, uint256 max);
@@ -623,6 +624,15 @@ contract PerpetualSettlement is
     // Position Management
     // -----------------------------------------------------------------------
 
+    /**
+     * @notice Open a position at the oracle mark price.
+     * @dev `entryPrice` remains part of the ABI and of the EIP-712
+     *      `OpenPosition` struct so existing clients keep producing valid
+     *      signatures, but it is **non-authoritative**: the executed entry
+     *      price is always `markPrices[market].price` (see {_openPosition}).
+     *      A trader can no longer choose the price that sizes their notional
+     *      and initial margin.
+     */
     function openPosition(
         bytes32 market,
         uint8 side,
@@ -658,6 +668,15 @@ contract PerpetualSettlement is
         _openPosition(trader, market, side, size, entryPrice, leverage);
     }
 
+    /**
+     * @notice Close a position at the oracle mark price.
+     * @dev `exitPrice` remains part of the ABI and of the EIP-712
+     *      `ClosePosition` struct so existing clients keep producing valid
+     *      signatures, but it is **non-authoritative**: the executed exit
+     *      price is always `markPrices[position.market].price` (see
+     *      {_closePosition}). A trader can no longer credit their account
+     *      with a self-signed P&L.
+     */
     function closePosition(
         bytes32 positionId,
         uint256 exitPrice,
@@ -1090,7 +1109,7 @@ contract PerpetualSettlement is
         bytes32 market,
         uint8 side,
         uint256 size,
-        uint256 entryPrice,
+        uint256 _entryPrice,
         uint256 leverage
     ) internal {
         if (_liquidationLockCount[trader] > 0) revert AccountLiquidationLocked(trader);
@@ -1099,11 +1118,15 @@ contract PerpetualSettlement is
         if (!marketCfg.active) revert MarketNotActive(market);
         // VT-16: a position can only open once a valid committee-signed median
         // exists for the market — no single seeder, no first-price anchor gap.
-        if (markPrices[market].price == 0) revert PriceZero(market);
+        // The mark is the ONLY authoritative price for the open: `_entryPrice`
+        // is still signed by the trader (ABI compatibility) but is ignored.
+        MarkPrice storage mp = markPrices[market];
+        uint256 entryPrice = mp.price;
+        if (entryPrice == 0) revert PriceZero(market);
+        if (block.timestamp > mp.timestamp + maxPriceAge) revert PriceStale(market, mp.timestamp);
         if (side != 0 && side != 1) revert InvalidSide(side);
         if (size == 0) revert ZeroAmount();
         if (size < minPositionSize) revert PositionSizeTooSmall(size, minPositionSize);
-        if (entryPrice == 0) revert ZeroAmount();
         if (leverage == 0 || leverage > marketCfg.maxLeverage) revert LeverageExceedsMax(leverage, marketCfg.maxLeverage);
         if (size > marketCfg.maxPositionSize) revert PositionSizeExceedsMax(size, marketCfg.maxPositionSize);
 
@@ -1118,6 +1141,11 @@ contract PerpetualSettlement is
         uint256 floorMargin = (notionalValue * marketCfg.initialMarginBps) / BPS_DENOMINATOR;
         uint256 initialMargin = leverageMargin > floorMargin ? leverageMargin : floorMargin;
         uint256 maintenanceMargin = (notionalValue * marketCfg.maintenanceMarginBps) / BPS_DENOMINATOR;
+
+        // A position whose notional rounds down to zero would require zero
+        // margin, so an unfunded account could open it and later realise P&L
+        // on it. Refuse it explicitly, independent of the price source.
+        if (initialMargin == 0) revert ZeroInitialMargin();
 
         if (account.totalCollateral < initialMargin) {
             revert InsufficientMargin(initialMargin, account.totalCollateral);
@@ -1152,12 +1180,19 @@ contract PerpetualSettlement is
         emit PositionOpened(positionId, trader, market, side, size, entryPrice, leverage);
     }
 
-    function _closePosition(address trader, bytes32 positionId, uint256 exitPrice) internal {
+    function _closePosition(address trader, bytes32 positionId, uint256 _exitPrice) internal {
         if (_liquidationLockCount[trader] > 0) revert AccountLiquidationLocked(trader);
         Position storage position = positions[positionId];
         if (position.size == 0) revert PositionNotFound(positionId);
         if (position.trader != trader) revert PositionNotFound(positionId);
-        if (exitPrice == 0) revert ZeroAmount();
+
+        // The mark is the only authoritative exit price. `_exitPrice` is still
+        // signed by the trader (ABI compatibility) but is ignored, so a trader
+        // cannot credit their account with a self-signed P&L.
+        MarkPrice storage mp = markPrices[position.market];
+        uint256 exitPrice = mp.price;
+        if (exitPrice == 0) revert PriceZero(position.market);
+        if (block.timestamp > mp.timestamp + maxPriceAge) revert PriceStale(position.market, mp.timestamp);
 
         int256 realizedPnl = _calculatePnL(position.side, position.size, position.entryPrice, exitPrice);
 
