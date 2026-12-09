@@ -566,10 +566,18 @@ async function cotiFeeRecipient() {
   for (const s of plan) {
     const w = new ethers.Contract(s.t.address, ABI, wallet);
     // Clear any stale queued update first, so a half-finished earlier run cannot
-    // block the request with TimelockAlreadyRequested.
-    await w.cancelPendingFeeRecipientUpdate()
-      .then((tx) => tx.wait())
-      .catch(() => { /* nothing queued */ });
+    // block the request with TimelockAlreadyRequested. The cancel is SIMULATED
+    // before it is sent: sending a cancel that reverts still burns gas.
+    const cancelData = w.interface.encodeFunctionData("cancelPendingFeeRecipientUpdate");
+    const hasPending = await wallet
+      .call({ to: s.t.address, data: cancelData })
+      .then(() => true)
+      .catch(() => false);
+    if (hasPending) {
+      const cancelled = await w.cancelPendingFeeRecipientUpdate();
+      await cancelled.wait();
+      console.log(`  ${s.t.name.padEnd(26)} stale queued update cancelled ${cancelled.hash}`);
+    }
     const req = await w.requestFeeRecipientUpdate(target);
     const reqRc = await req.wait();
     console.log(`  ${s.t.name.padEnd(26)} request  block ${reqRc.blockNumber} status ${reqRc.status} ${req.hash}`);
