@@ -194,11 +194,6 @@ contract PerpetualSettlement is
 
     IERC20 public collateralToken;
     uint256 public tradingFeeBps;
-    /// @dev Total seconds the book has been paused. Used to keep a trader's
-    ///      challenge window open across a pause (VT-16 fairness).
-    uint256 public pausedTimeAccumulated;
-    /// @dev When the current pause started; 0 when the book is open.
-    uint256 public pauseStartedAt;
     uint256 public liquidationFeeBps;
     uint256 public liquidatorRewardBps;
     uint256 public maintenanceMarginBps;
@@ -251,7 +246,14 @@ contract PerpetualSettlement is
     // (PendingUpgrade struct + pendingUpgrade state removed — OmniTimelockController
     //  handles upgrade delays centrally post-Pioneer.)
 
-    uint256[37] private __gap;
+    /// @dev Total seconds the book has been paused. Used to keep a trader's
+    ///      challenge window open across a pause (VT-16 fairness).
+    uint256 public pausedTimeAccumulated;
+    /// @dev When the current pause started; 0 when the book is open.
+    uint256 public pauseStartedAt;
+
+    // Two slots consumed by the pause accounting above.
+    uint256[35] private __gap;
 
     // -----------------------------------------------------------------------
     // Events
