@@ -7,8 +7,11 @@
 #   secrets   gitleaks over the full git history (redacted output, SARIF to code scanning)
 #   deps      lockfile-presence gate, then osv-scanner with a CVSS severity gate,
 #             then GitHub dependency review on pull requests
-#   sbom      CycloneDX from the lockfile, uploaded as an artifact and attached to
-#             the GitHub Release on `release: published`
+#   sbom      NOT built here. An npm workspace member cannot carry a lockfile, so
+#             the steps below are unreachable; the bill of materials is generated
+#             at release time by scripts/release/publish-build.mjs and attached to
+#             the GitHub Release with the artifacts. The job is kept so the
+#             absence is visible rather than silent.
 #   scoreboard  OpenSSF Scorecard — only runs where the repository is public
 #
 # THRESHOLD / RATCHET
@@ -224,7 +227,12 @@ jobs:
           if-no-files-found: ignore
 
   sbom:
-    name: sbom (CycloneDX)
+    # Renamed 2026-12-09: an npm workspace member cannot carry a lockfile, so
+    # every real step in this job is unreachable and it reported a green success
+    # for three skipped steps. The bill of materials is generated at release time
+    # by scripts/release/publish-build.mjs, which runs where the workspace
+    # lockfile exists, and attached to the GitHub Release with the artifacts.
+    name: sbom (attached at release)
     runs-on: ubuntu-24.04
     permissions:
       contents: write # attach the SBOM to the GitHub Release
