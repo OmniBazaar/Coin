@@ -57,6 +57,10 @@ contract PerpetualSettlement is
     ///      positions until the loop exceeds the block gas limit. 32 keeps the
     ///      worst case far below it.
     uint256 private constant MAX_POSITIONS_PER_ACCOUNT = 32;
+    /// @dev Extra collateral that must remain after a withdrawal, over the
+    ///      maintenance requirement, so a one-tick move cannot put the account
+    ///      into liquidation with less equity than the fee it must pay.
+    uint256 private constant WITHDRAWAL_HEALTH_BUFFER_BPS = 200; // 2%
     /// @dev Post-Pioneer, OmniTimelockController will hold DEFAULT_ADMIN_ROLE
     ///      and enforce upgrade delays centrally. No per-contract timelock needed.
 
@@ -186,6 +190,11 @@ contract PerpetualSettlement is
         /// @dev {pausedTimeAccumulated} when this liquidation was raised, so the
         ///      challenge deadline can exclude time the book spent paused.
         uint256 pausedAccumAtRaise;
+        /// @dev {liquidationChallengeWindow} when this liquidation was raised.
+        ///      Snapshotted like every other raise-time value: reading the live
+        ///      parameter would let an admin shrink the window and expire an
+        ///      in-flight challenge.
+        uint256 windowAtRaise;
     }
 
     // -----------------------------------------------------------------------
@@ -676,8 +685,13 @@ contract PerpetualSettlement is
         if (account.totalCollateral < amount) revert InsufficientCollateral(amount, account.totalCollateral);
 
         uint256 remainingCollateral = account.totalCollateral - amount;
-        if (account.positionCount > 0 && remainingCollateral < minRequired) {
-            revert InsufficientCollateral(minRequired, remainingCollateral);
+        // A 2% buffer over the minimum keeps the account above the point where
+        // the liquidation fee + reward (100 bps of notional) would exceed the
+        // trader's equity and fall on the insurance fund. Equality with the
+        // bare maintenance requirement (healthFactor == 1.0000) is not enough.
+        uint256 required = (minRequired * (BPS_DENOMINATOR + WITHDRAWAL_HEALTH_BUFFER_BPS)) / BPS_DENOMINATOR;
+        if (account.maintenanceMarginRequired > 0 && remainingCollateral < required) {
+            revert InsufficientCollateral(required, remainingCollateral);
         }
 
         account.totalCollateral = remainingCollateral;
@@ -907,6 +921,7 @@ contract PerpetualSettlement is
         liq.finalized = false;
         liq.reversed = false;
         liq.pausedAccumAtRaise = _pausedSecondsNow();
+        liq.windowAtRaise = liquidationChallengeWindow;
 
         _liquidationLockCount[position.trader]++;
 
@@ -1009,6 +1024,21 @@ contract PerpetualSettlement is
         }
 
         emit LiquidationChallenged(positionId, _msgSender(), bond);
+    }
+
+    /**
+     * @notice Deadline for challenging (and for finalizing) a provisional
+     *         liquidation.
+     * @dev Uses the window snapshotted at raise plus the paused time since.
+     *      Off-chain keepers MUST read this instead of recomputing it, or they
+     *      send a reverting finalize every tick while the window is extended.
+     * @param positionId The position under provisional liquidation.
+     * @return The timestamp at which challenge closes and finalize opens.
+     */
+    function challengeDeadline(bytes32 positionId) external view returns (uint256) {
+        ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        if (liq.raisedAt == 0) return 0;
+        return _challengeDeadline(liq);
     }
 
     /**
@@ -1190,7 +1220,7 @@ contract PerpetualSettlement is
     /// @dev Deadline for raising or challenging a provisional liquidation,
     ///      excluding time the book spent paused after it was raised.
     function _challengeDeadline(ProvisionalLiquidation storage liq) internal view returns (uint256) {
-        return liq.raisedAt + liquidationChallengeWindow + (_pausedSecondsNow() - liq.pausedAccumAtRaise);
+        return liq.raisedAt + liq.windowAtRaise + (_pausedSecondsNow() - liq.pausedAccumAtRaise);
     }
 
     // -----------------------------------------------------------------------

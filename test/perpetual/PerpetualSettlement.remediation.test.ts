@@ -140,6 +140,14 @@ describe('PerpetualSettlement remediation (F-33)', function () {
             ps.connect(trader).withdrawMargin(ethers.parseEther('19.9')),
         ).to.be.revertedWithCustomError(ps, 'InsufficientCollateral');
 
+        // L-2: leaving EXACTLY the maintenance requirement is still refused; the
+        // withdrawal must leave a 2% buffer so the liquidation fee can never
+        // exceed the trader's equity.
+        // minRequired ~= 1.025, so 20 - 18.975 leaves exactly minRequired.
+        await expect(
+            ps.connect(trader).withdrawMargin(ethers.parseEther('18.975')),
+        ).to.be.revertedWithCustomError(ps, 'InsufficientCollateral');
+
         // A withdrawal that leaves the account genuinely healthy still works.
         await ps.connect(trader).withdrawMargin(ethers.parseEther('1'));
         const account = await ps.getAccount(trader.address);
@@ -248,5 +256,57 @@ describe('PerpetualSettlement remediation (F-33)', function () {
                 0n,
             ),
         ).to.be.revertedWithCustomError(ps, 'ZeroAmount');
+    });
+
+    it('M-1: the challenge window is the one snapshotted at raise', async function () {
+        const { ps, collateral, admin, liquidator } = await deployFixture();
+        const trader = ethers.Wallet.createRandom().connect(ethers.provider);
+
+        await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('1'), 1, '0x00');
+        await mintApproveDeposit(collateral, ps, trader, ethers.parseEther('0.01'));
+        await openLong(ps, trader, ethers.parseEther('0.5'), 100n, 1n);
+        const positionId = (await ps.getUserPositions(trader.address))[0];
+        await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.98'), 2, '0x00');
+
+        const bond = (ethers.parseEther('0.49') * 1000n) / 10_000n;
+        await collateral.mint(liquidator.address, bond);
+        await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
+        await ps.connect(liquidator).liquidatePosition(positionId);
+
+        const deadlineBefore = await ps.challengeDeadline(positionId);
+        expect(deadlineBefore).to.be.greaterThan(0n);
+
+        // An admin shrinking the window must not move this liquidation's deadline.
+        await ps.connect(admin).setLiquidationChallengeParams(1n, 1000n);
+        expect(await ps.challengeDeadline(positionId)).to.equal(deadlineBefore);
+    });
+
+    it('the keeper deadline view advances only while paused', async function () {
+        const { ps, collateral, admin, liquidator, pauser } = await deployFixture();
+        const trader = ethers.Wallet.createRandom().connect(ethers.provider);
+
+        await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('1'), 1, '0x00');
+        await mintApproveDeposit(collateral, ps, trader, ethers.parseEther('0.01'));
+        await openLong(ps, trader, ethers.parseEther('0.5'), 100n, 1n);
+        const positionId = (await ps.getUserPositions(trader.address))[0];
+        await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.98'), 2, '0x00');
+
+        const bond = (ethers.parseEther('0.49') * 1000n) / 10_000n;
+        await collateral.mint(liquidator.address, bond);
+        await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
+        await ps.connect(liquidator).liquidatePosition(positionId);
+
+        const base = await ps.challengeDeadline(positionId);
+        await timeTravel(100);
+        expect(await ps.challengeDeadline(positionId)).to.equal(base);
+
+        await ps.connect(pauser).pause();
+        await timeTravel(300);
+        expect(await ps.challengeDeadline(positionId)).to.be.closeTo(base + 300n, 5n);
+        await ps.connect(admin).unpause();
+        expect(await ps.challengeDeadline(positionId)).to.be.closeTo(base + 300n, 5n);
+
+        // Unrelated position ids answer 0, never a garbage deadline.
+        expect(await ps.challengeDeadline(ethers.ZeroHash)).to.equal(0n);
     });
 });
