@@ -165,6 +165,28 @@ module.exports = {
           }
         }
       },
+      // PerpetualSettlement is the largest money-path contract and its
+      // remediation added the stale-PnL re-check, the per-account position cap
+      // and pause-aware challenge deadlines. At runs: 200 it lands at 24,030
+      // bytes — legal, but 546 bytes from EIP-170. Same trade-off as EscrowV2
+      // and UnifiedFeeVault: runs: 1 and no metadata hash for headroom.
+      "contracts/perpetual/PerpetualSettlement.sol": {
+        version: "0.8.24",
+        settings: {
+          optimizer: {
+            enabled: true,
+            runs: 1,
+            details: {
+              yul: true
+            }
+          },
+          viaIR: true,
+          evmVersion: "paris",
+          metadata: {
+            bytecodeHash: "none"
+          }
+        }
+      },
       // The two linked libraries. Same settings as EscrowV2 so the artifact
       // used for linking and the standalone artifact review are one build.
       "contracts/libraries/EscrowFeeRouter.sol": {

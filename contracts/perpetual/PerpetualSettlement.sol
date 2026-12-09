@@ -51,6 +51,12 @@ contract PerpetualSettlement is
     uint256 private constant MAX_UNPAUSE_DELAY = 7 days;
     /// @dev Default {unpauseDelay} at initialization (decision: 1 hour).
     uint256 private constant DEFAULT_UNPAUSE_DELAY = 1 hours;
+    /// @dev A hard ceiling on open positions per account. Every accounting and
+    ///      liquidation path iterates the account's positions, so an unbounded
+    ///      count lets a trader make themselves unliquidatable by opening dust
+    ///      positions until the loop exceeds the block gas limit. 32 keeps the
+    ///      worst case far below it.
+    uint256 private constant MAX_POSITIONS_PER_ACCOUNT = 32;
     /// @dev Post-Pioneer, OmniTimelockController will hold DEFAULT_ADMIN_ROLE
     ///      and enforce upgrade delays centrally. No per-contract timelock needed.
 
@@ -177,6 +183,9 @@ contract PerpetualSettlement is
         int256 realizedPnl;
         bool finalized;
         bool reversed;
+        /// @dev {pausedTimeAccumulated} when this liquidation was raised, so the
+        ///      challenge deadline can exclude time the book spent paused.
+        uint256 pausedAccumAtRaise;
     }
 
     // -----------------------------------------------------------------------
@@ -185,6 +194,11 @@ contract PerpetualSettlement is
 
     IERC20 public collateralToken;
     uint256 public tradingFeeBps;
+    /// @dev Total seconds the book has been paused. Used to keep a trader's
+    ///      challenge window open across a pause (VT-16 fairness).
+    uint256 public pausedTimeAccumulated;
+    /// @dev When the current pause started; 0 when the book is open.
+    uint256 public pauseStartedAt;
     uint256 public liquidationFeeBps;
     uint256 public liquidatorRewardBps;
     uint256 public maintenanceMarginBps;
@@ -298,6 +312,7 @@ contract PerpetualSettlement is
     error PriceDeviationExceedsMax(uint256 newPrice, uint256 lastPrice, uint256 maxDeviation);
     error PositionSizeTooSmall(uint256 size, uint256 minSize);
     error InsuranceTreasuryNotSet();
+    error TooManyPositions(address trader, uint256 max);
     error OracleProofInvalid(bytes32 market);
     error StaleOracleRound(uint256 provided, uint256 current);
     error LiquidationPending(bytes32 positionId);
@@ -481,6 +496,8 @@ contract PerpetualSettlement is
         if (maintenanceMarginBps_ == 0 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
         if (initialMarginBps_ == 0 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
         if (maxLeverage_ == 0 || maxLeverage_ > MAX_LEVERAGE) revert ZeroAmount();
+        if (takerFeeBps_ > MAX_FEE_BPS || makerFeeBps_ > MAX_FEE_BPS) revert ZeroAmount();
+        if (maxPositionSize_ == 0) revert ZeroAmount();
 
         markets[marketId] = MarketConfig({
             name: name,
@@ -645,6 +662,13 @@ contract PerpetualSettlement is
         Account storage account = accounts[_msgSender()];
         if (account.lastUpdated == 0) revert AccountNotFound(_msgSender());
         if (_liquidationLockCount[_msgSender()] > 0) revert AccountLiquidationLocked(_msgSender());
+
+        // 🛑 Refresh BEFORE the solvency check. `unrealizedPnL` and
+        // `maintenanceMarginRequired` are only updated by this function, and
+        // `submitMarkPrice` does not touch accounts, so reading them first
+        // let a trader whose position had moved against them withdraw as if
+        // flat and push the deficit onto the insurance fund (audit HIGH-1).
+        _recalculateAccount(_msgSender());
 
         uint256 minRequired = _calculateMinimumCollateral(_msgSender());
         if (account.totalCollateral < amount) revert InsufficientCollateral(amount, account.totalCollateral);
@@ -880,6 +904,7 @@ contract PerpetualSettlement is
         liq.realizedPnl = realizedPnl;
         liq.finalized = false;
         liq.reversed = false;
+        liq.pausedAccumAtRaise = _pausedSecondsNow();
 
         _liquidationLockCount[position.trader]++;
 
@@ -903,7 +928,7 @@ contract PerpetualSettlement is
         if (liq.raisedAt == 0 || liq.finalized || liq.reversed) {
             revert LiquidationNotFound(positionId);
         }
-        if (block.timestamp < liq.raisedAt + liquidationChallengeWindow) {
+        if (block.timestamp < _challengeDeadline(liq)) {
             revert LiquidationNotFinalizable(positionId, liq.raisedAt);
         }
 
@@ -953,7 +978,7 @@ contract PerpetualSettlement is
         if (liq.raisedAt == 0 || liq.finalized || liq.reversed) {
             revert LiquidationNotFound(positionId);
         }
-        if (block.timestamp >= liq.raisedAt + liquidationChallengeWindow) {
+        if (block.timestamp >= _challengeDeadline(liq)) {
             revert ChallengeWindowElapsed(positionId);
         }
         if (honestRound != liq.markRound) revert RoundMismatch(honestRound, liq.markRound);
@@ -1068,7 +1093,7 @@ contract PerpetualSettlement is
         emit InsuranceContributed(amount, insuranceFund.balance);
     }
 
-    function withdrawInsurance(uint256 amount) external nonReentrant onlyRole(INSURANCE_MANAGER_ROLE) {
+    function withdrawInsurance(uint256 amount) external nonReentrant whenNotPaused onlyRole(INSURANCE_MANAGER_ROLE) {
         if (amount == 0) revert ZeroAmount();
         if (insuranceTreasury == address(0)) revert InsuranceTreasuryNotSet();
         if (amount > insuranceFund.balance) revert NotEnoughInsuranceFund(amount, insuranceFund.balance);
@@ -1097,6 +1122,9 @@ contract PerpetualSettlement is
         // Every pause restarts the unpause window: a request recorded while
         // the book was open must not turn into an instant unpause later.
         delete unpauseEligibleAt;
+        // Record when the pause began so challenge windows can be extended by
+        // exactly the time trading was halted.
+        if (pauseStartedAt == 0) pauseStartedAt = block.timestamp;
         _pause();
     }
 
@@ -1131,6 +1159,7 @@ contract PerpetualSettlement is
     function unpause() external {
         if (hasRole(ADMIN_ROLE, _msgSender())) {
             delete unpauseEligibleAt;
+            _recordUnpaused();
             _unpause();
             return;
         }
@@ -1139,7 +1168,27 @@ contract PerpetualSettlement is
         if (eligibleAt == 0) revert UnpauseNotRequested();
         if (block.timestamp < eligibleAt) revert UnpauseNotEligible(eligibleAt);
         delete unpauseEligibleAt;
+        _recordUnpaused();
         _unpause();
+    }
+
+    /// @dev Fold the elapsed pause into the accumulator exactly once.
+    function _recordUnpaused() internal {
+        if (pauseStartedAt != 0) {
+            pausedTimeAccumulated += block.timestamp - pauseStartedAt;
+            pauseStartedAt = 0;
+        }
+    }
+
+    /// @dev Total paused seconds up to `now`, including a pause still running.
+    function _pausedSecondsNow() internal view returns (uint256) {
+        return pausedTimeAccumulated + (pauseStartedAt != 0 ? block.timestamp - pauseStartedAt : 0);
+    }
+
+    /// @dev Deadline for raising or challenging a provisional liquidation,
+    ///      excluding time the book spent paused after it was raised.
+    function _challengeDeadline(ProvisionalLiquidation storage liq) internal view returns (uint256) {
+        return liq.raisedAt + liquidationChallengeWindow + (_pausedSecondsNow() - liq.pausedAccumAtRaise);
     }
 
     // -----------------------------------------------------------------------
@@ -1232,6 +1281,11 @@ contract PerpetualSettlement is
         if (account.lastUpdated == 0) {
             account.lastUpdated = block.timestamp;
             emit AccountCreated(trader);
+        }
+        // Every accounting/liquidation path walks this array; an unbounded
+        // count makes an underwater account unliquidatable (audit HIGH-2).
+        if (account.positionCount >= MAX_POSITIONS_PER_ACCOUNT) {
+            revert TooManyPositions(trader, MAX_POSITIONS_PER_ACCOUNT);
         }
 
         uint256 notionalValue = (size * entryPrice) / 1e18;
