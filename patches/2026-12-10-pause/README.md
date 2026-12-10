@@ -49,12 +49,28 @@ code and converge to identical trees.
   elapses") will fail by design and must be removed with the change.
 - No code in Validator, WebApp, Wallet or Mobile reads either constant.
 
-## One operational hazard introduced on OmniValidatorRewards
+## The validator-rewards pause hazard, and its fix
 
-A pause held longer than 24 hours makes `unpause` revert `PendingBacklogTooLarge`;
-recovery then needs the timelock's `skipToEpoch`, a ~7-day governance action. The
-guardian runbook must say so: on that contract, pause is for hours, not days, and the
-unpause must be driven the same day.
+A pause held longer than 24 hours makes `unpause` revert `PendingBacklogTooLarge`:
+the guard exists so an accidental unpause cannot make the whole backlog instantly
+payable (`processEpoch` is permissionless), and the 2026-07-04 founder decision is
+that missed epochs are never back-paid. Bypassing that guard would therefore pay the
+backlog — the opposite of the policy.
+
+`OmniValidatorRewards.unpause.patch` (apply **after** the pause patch) adds exactly
+one function:
+
+    unpauseAfterBacklog()  external, PAUSER_ROLE, whenPaused   // 0x623372cd
+
+Within the bound it is identical to `unpause()`. Above it, it calls the same
+fast-forward that `skipToEpoch` uses — now extracted into `_fastForwardEpoch()` so
+the two routes cannot drift and an indexer sees one identical `EpochSkipped` — then
+unpauses. No reward is computed, owed or paid for any missed epoch, and a pause can
+always be lifted by the key that set it.
+
+Runtime with both patches: **24,552 B of 24,576** (24 bytes spare). That is the
+tightest contract in the repo now: any future change to OmniValidatorRewards needs a
+trim first, and the trim should be planned with the change, not after it.
 
 ## Not covered here
 

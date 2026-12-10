@@ -1,0 +1,106 @@
+diff --git a/contracts/OmniValidatorRewards.sol b/contracts/OmniValidatorRewards.sol
+index 06aa5a0..1f01c9b 100644
+--- a/contracts/OmniValidatorRewards.sol
++++ b/contracts/OmniValidatorRewards.sol
+@@ -2143,6 +2143,10 @@ contract OmniValidatorRewards is
+      *      is itself blocked post-ossification (see its own guard), so
+      *      requiring it first would permanently lock `unpause` instead
+      *      of protecting anything.
++     *
++     *      This refusal is deliberate and stays: the guardian-liftable
++     *      route past it is {unpauseAfterBacklog}, which forgives the
++     *      backlog instead of paying it.
+      */
+     function unpause()
+         external
+@@ -2163,6 +2167,56 @@ contract OmniValidatorRewards is
+         _unpause();
+     }
+ 
++    /**
++     * @notice Unpause after a halt longer than 24 hours, forgiving the
++     *         backlog instead of making it payable
++     * @dev PAUSER_ROLE only. {unpause} reverts {PendingBacklogTooLarge}
++     *      once more than {MAX_UNSKIPPED_PENDING_EPOCHS} epochs have
++     *      accumulated, because {processEpoch} is permissionless: lifting
++     *      the pause with that backlog intact would make the whole pause
++     *      payable in the next transaction. The only way past that
++     *      refusal is {skipToEpoch}, which stays on DEFAULT_ADMIN_ROLE —
++     *      on a timelock-owned proxy, a multi-day governance action. A
++     *      guardian could therefore pause this contract but not lift its
++     *      own pause after one day. This function is that recovery, in
++     *      one guardian transaction and in the direction the 2026-07-04
++     *      policy requires.
++     *
++     *      Within the bound it is {unpause}: `_unpause()`, nothing else.
++     *      Above the bound it fast-forwards `lastProcessedEpoch` to the
++     *      current epoch with exactly the bookkeeping {skipToEpoch}
++     *      performs, including its {EpochSkipped} event, so the two
++     *      routes are indistinguishable to an indexer, then `_unpause()`.
++     *      NO reward is computed, owed or paid for any epoch in the
++     *      skipped range: the epochs missed during a pause are still
++     *      never back-paid — this function only ever moves the cursor
++     *      past them.
++     *
++     *      `whenPaused` keeps it from racing a concurrent {processEpoch},
++     *      and it only ever skips forward to the current epoch, so it
++     *      cannot rewind or replay history. Blocked once {ossify} has
++     *      been called, like {skipToEpoch} and for the same reason:
++     *      post-ossification {skipToEpoch} is dead, so a guard that
++     *      required it would lock {unpause} forever rather than protect
++     *      anything.
++     */
++    function unpauseAfterBacklog()
++        external
++        onlyRole(PAUSER_ROLE)
++        whenPaused
++    {
++        if (_ossified) revert ContractIsOssified();
++        uint256 currentEpoch = getCurrentEpoch();
++        // solhint-disable-next-line gas-strict-inequalities
++        uint256 pending = currentEpoch <= lastProcessedEpoch
++            ? 0
++            : currentEpoch - lastProcessedEpoch;
++        if (pending > MAX_UNSKIPPED_PENDING_EPOCHS) {
++            _fastForwardEpoch(currentEpoch);
++        }
++        _unpause();
++    }
++
+     /**
+      * @notice V5: Fast-forward `lastProcessedEpoch`, computing and
+      *         paying NO reward for any epoch in the skipped range
+@@ -2205,12 +2259,30 @@ contract OmniValidatorRewards is
+             revert FutureEpoch();
+         }
+ 
++        _fastForwardEpoch(targetEpoch);
++    }
++
++    /**
++     * @notice Move `lastProcessedEpoch` forward and log the skip
++     * @dev The one copy of the skip bookkeeping, shared by {skipToEpoch}
++     *      and {unpauseAfterBacklog}. Sharing it rather than repeating it
++     *      is what guarantees the two routes leave identical state and an
++     *      identical {EpochSkipped} record — an indexer cannot tell which
++     *      one ran, and neither can drift from the 2026-07-04
++     *      no-back-pay policy later. Callers enforce every precondition
++     *      (`whenPaused`, not ossified, strictly forward, not future).
++     *      Touches no reward-related state: no reward is computed, owed
++     *      or paid for any epoch between the old and new value.
++     *      `_msgSender()`, not raw `msg.sender`: this event is the
++     *      on-chain audit trail for who performed the skip; a relayed
++     *      call would otherwise log the trusted forwarder's address.
++     * @param targetEpoch New `lastProcessedEpoch`, already validated by
++     *        the caller
++     */
++    function _fastForwardEpoch(uint256 targetEpoch) internal {
+         uint256 fromEpoch = lastProcessedEpoch;
+         lastProcessedEpoch = targetEpoch;
+ 
+-        // V5 fix: _msgSender(), not raw msg.sender — this event is the
+-        // on-chain audit trail for who performed the skip; a relayed
+-        // call would otherwise log the trusted forwarder's address.
+         emit EpochSkipped(fromEpoch, targetEpoch, _msgSender());
+     }
+ 
