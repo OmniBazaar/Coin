@@ -40,15 +40,18 @@
  *   node scripts/deploy-perps-v2.cjs --network mainnet \
  *     --pauser 0x<guardian> --unpauser 0x<safe> [--initial-price 0x<median>]
  *
- *   # broadcast
- *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/deployer.pk) \
- *     node scripts/deploy-perps-v2.cjs --network mainnet \
- *       --pauser 0x<guardian> --unpauser 0x<safe> --broadcast
+ *   # broadcast (the script discovers the successor key by derived address;
+ *   # --key-folder defaults to C:\Users\rickc\ob-keys on Windows)
+ *   node scripts/deploy-perps-v2.cjs --network mainnet \
+ *     --pauser 0x<guardian> --unpauser 0x<safe> --broadcast
  *
  * The fork rehearsal uses `npx hardhat run scripts/rehearse-perps-v2-fork.cjs`.
  */
 "use strict";
 
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const hre = require("hardhat");
 const {
   EIP170_LIMIT,
@@ -65,6 +68,60 @@ const {
 function arg(flag) {
   const index = process.argv.indexOf(flag);
   return index === -1 ? null : process.argv[index + 1];
+}
+
+const DEFAULT_KEY_FOLDER =
+  process.env.OB_KEY_FOLDER ||
+  (process.platform === "win32"
+    ? "C:\\Users\\rickc\\ob-keys"
+    : path.join(os.homedir(), "ob-keys"));
+
+/**
+ * Find the file whose key derives `expected`. Prints file names and derived
+ * addresses only (addresses are not secret), never the key. Same pattern as
+ * the Safe deploy and the pool-6 claim script.
+ * @returns The 64-hex key (without 0x).
+ */
+function discoverKey(ethers, folder, expected) {
+  if (!fs.existsSync(folder)) fail(`key folder does not exist: ${folder}`);
+  const found = [];
+  for (const name of fs.readdirSync(folder)) {
+    let st;
+    try {
+      st = fs.statSync(path.join(folder, name));
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.size > 4096) continue;
+    const ext = path.extname(name).toLowerCase();
+    if (ext !== ".pk" && ext !== ".key" && ext !== ".txt" && ext !== "") continue;
+    let raw;
+    try {
+      raw = fs.readFileSync(path.join(folder, name), "utf8").trim();
+    } catch {
+      continue;
+    }
+    const hex = raw.replace(/^0x/i, "");
+    if (!/^[0-9a-fA-F]{64}$/.test(hex)) continue;
+    try {
+      found.push({ file: name, address: ethers.computeAddress("0x" + hex), hex });
+    } catch {
+      /* not a key */
+    }
+  }
+  const match = found.find((x) => x.address.toLowerCase() === expected.toLowerCase());
+  if (!match) {
+    console.log(`No file in ${folder} derives ${expected}.`);
+    console.log("Candidate key files (file name -> derived address):");
+    if (found.length === 0) {
+      console.log("  (none found: no 64-hex key in *.pk, *.key, *.txt or extensionless files)");
+    } else {
+      for (const x of found) console.log(`  ${x.file}  ->  ${x.address}`);
+    }
+    fail("refusing to sign; nothing was sent");
+  }
+  console.log(`key file          ${match.file} (derives the intended signer)`);
+  return match.hex;
 }
 
 /**
@@ -85,6 +142,18 @@ async function main() {
   const configureOnly = process.argv.includes("--configure");
   const proxyArg = arg("--proxy");
 
+  // Diagnostic: prove the key folder contains a file that derives the signer,
+  // without touching the chain or requiring the deploy arguments.
+  if (process.argv.includes("--check-key")) {
+    const hex = discoverKey(
+      ethers,
+      arg("--key-folder") || DEFAULT_KEY_FOLDER,
+      arg("--signer") || SUCCESSOR_ADMIN,
+    );
+    console.log(`check-key OK: a file derives ${ethers.computeAddress("0x" + hex)}`);
+    return;
+  }
+
   if (!pauserArg && !configureOnly) fail("--pauser <address> is required");
   if (!unpauserArg && !configureOnly) fail("--unpauser <address> is required (the 3-of-5 unpause Safe)");
   if (configureOnly && !proxyArg) fail("--configure needs --proxy <address>");
@@ -100,16 +169,24 @@ async function main() {
   } else {
     if (!netConfig.url) fail(`network ${networkName} has no url in hardhat.config.js`);
     provider = new ethers.JsonRpcProvider(netConfig.url, netConfig.chainId, { staticNetwork: true });
-    const accounts = netConfig.accounts ?? [];
-    if (broadcast) {
-      if (!accounts || accounts.length === 0) {
-        fail(`--broadcast needs a signing key for ${networkName} in hardhat.config.js accounts`);
-      }
-      signer = new ethers.Wallet(accounts[0], provider);
-    }
   }
 
   const chainId = (await provider.getNetwork()).chainId;
+
+  const keyFolder = arg("--key-folder") || DEFAULT_KEY_FOLDER;
+  const expectedSigner = arg("--signer") || SUCCESSOR_ADMIN;
+
+  if (!signer && broadcast) {
+    // Mainnet/localhost JSON-RPC: the key is discovered by address, never
+    // taken from an environment variable or a pasted value.
+    const hex = discoverKey(ethers, keyFolder, expectedSigner);
+    signer = new ethers.Wallet("0x" + hex, provider);
+    if (signer.address.toLowerCase() !== expectedSigner.toLowerCase()) {
+      fail("discovered key does not derive the intended signer; refusing to sign");
+    }
+  } else if (signer && chainId === MAINNET_CHAIN_ID && signer.address.toLowerCase() !== expectedSigner.toLowerCase()) {
+    fail(`the configured signer ${signer.address} is not the intended ${expectedSigner}; refusing to sign`);
+  }
   const artifact = await hre.artifacts.readArtifact("PerpetualSettlement");
   const plan = await buildPlan(ethers, {
     provider,
@@ -170,11 +247,12 @@ async function main() {
     return;
   }
 
-  const allowedSigners = [EXPECTED_DEPLOYER.toLowerCase(), SUCCESSOR_ADMIN.toLowerCase()];
-  if (chainId === MAINNET_CHAIN_ID && !allowedSigners.includes(signer.address.toLowerCase())) {
+  // The old deployer is compromised; this deploy must be signed by the
+  // successor only.
+  if (chainId === MAINNET_CHAIN_ID && signer.address.toLowerCase() !== SUCCESSOR_ADMIN.toLowerCase()) {
     fail(
-      `refusing to broadcast on mainnet: signer ${signer.address} is neither the canonical deployer ` +
-        `(${EXPECTED_DEPLOYER}) nor the successor (${SUCCESSOR_ADMIN})`,
+      `refusing to broadcast on mainnet: signer ${signer.address} is not the successor ` +
+        `${SUCCESSOR_ADMIN}. The old deployer ${EXPECTED_DEPLOYER} is compromised.`,
     );
   }
 
