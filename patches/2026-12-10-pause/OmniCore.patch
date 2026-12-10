@@ -1,0 +1,105 @@
+diff --git a/contracts/OmniCore.sol b/contracts/OmniCore.sol
+index e7b8869..a68e790 100644
+--- a/contracts/OmniCore.sol
++++ b/contracts/OmniCore.sol
+@@ -94,6 +94,25 @@ contract OmniCore is
+     /// @notice Admin role for governance operations
+     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+ 
++    /// @notice Role for the emergency pause guardian
++    /// @dev Split out of ADMIN_ROLE. ADMIN_ROLE is the broad governance key:
++    ///      it authorises upgrades through {_authorizeUpgrade}, validator
++    ///      registry edits ({setValidator}), ossification and DEX shutdown, so
++    ///      it must never also be the switch that halts the chain-facing
++    ///      contract. A PAUSER_ROLE holder can call only {pause} and {unpause}:
++    ///      it cannot upgrade, cannot touch stakes, rewards, slashing or the
++    ///      validator registry, and cannot move a token. Grant it to a
++    ///      controller that needs several approvals (a guardian contract or a
++    ///      multi-signature account). Declared `constant`, so it consumes no
++    ///      storage slot and shifts no existing variable.
++    ///
++    ///      DEFAULT_ADMIN_ROLE administers PAUSER_ROLE (AccessControl default).
++    ///      {acceptAdminTransfer} revokes ADMIN_ROLE from the outgoing admin but
++    ///      does not move PAUSER_ROLE, so re-point the guardian explicitly when
++    ///      the admin key rotates: `revokeRole(PAUSER_ROLE, old)` and
++    ///      `grantRole(PAUSER_ROLE, new)`.
++    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
++
+     /// @notice Role permitted to slash validator stake (VT-09)
+     /// @dev Held by the AttestationFraudHandler (and the deployer during
+     ///      Pioneer). Grants the fraud handler a narrow, purpose-built
+@@ -584,6 +603,10 @@ contract OmniCore is
+         // Set up roles
+         _grantRole(DEFAULT_ADMIN_ROLE, admin);
+         _grantRole(ADMIN_ROLE, admin);
++        // Seed the pause guardian on the deploy admin so a fresh deployment can
++        // be halted from block one. The operator then grants PAUSER_ROLE to a
++        // multi-approval guardian controller and renounces it here.
++        _grantRole(PAUSER_ROLE, admin);
+ 
+         // Initialize state
+         OMNI_COIN = IERC20(_omniCoin);
+@@ -634,6 +657,34 @@ contract OmniCore is
+         bootstrapContract = _bootstrap;
+     }
+ 
++    /**
++     * @notice V5 initializer — seats the pause guardian
++     * @dev Run it in the same transaction as the upgrade:
++     *      `upgradeToAndCall(impl, abi.encodeCall(OmniCore.reinitializeV5,
++     *      (pauser)))`. Without it the upgraded proxy has no PAUSER_ROLE holder
++     *      and nobody could halt OmniCore's pause-gated paths until the role was
++     *      granted separately.
++     *
++     *      It grants ONLY {PAUSER_ROLE}: no stake, reward, slashing, validator,
++     *      oracle, fee or upgrade authority is touched, so a mis-signed upgrade
++     *      cannot escalate with it. Uses `reinitializer(5)` because `initialize`
++     *      ran at version 1, {initializeV2} at 2, {reinitializeV3} at 3 and
++     *      {reinitializeV4} at 4.
++     *
++     *      Gated on DEFAULT_ADMIN_ROLE, not ADMIN_ROLE as the earlier
++     *      reinitializers are: DEFAULT_ADMIN_ROLE is the role that already
++     *      administers PAUSER_ROLE, so this adds no capability to any existing
++     *      role. ADMIN_ROLE alone cannot grant PAUSER_ROLE through
++     *      `grantRole` either, and this initializer keeps it that way.
++     * @param pauser Address that becomes the pause guardian. MUST be non-zero.
++     */
++    function reinitializeV5(
++        address pauser
++    ) external onlyRole(DEFAULT_ADMIN_ROLE) reinitializer(5) {
++        if (pauser == address(0)) revert InvalidAddress();
++        _grantRole(PAUSER_ROLE, pauser);
++    }
++
+     /**
+      * @notice Permanently remove upgrade capability (one-way, irreversible)
+      * @dev Can only be called by admin (through timelock). Once ossified,
+@@ -927,18 +978,23 @@ contract OmniCore is
+ 
+     /**
+      * @notice Pause all staking, DEX, and legacy claim operations
+-     * @dev Only admin can pause. M-04 remediation: enables emergency stops
+-     *      without requiring a full UUPS upgrade.
++     * @dev Only PAUSER_ROLE can pause. That role is separate from ADMIN_ROLE,
++     *      which authorises upgrades, validator registry edits and ossification,
++     *      so the guardian that halts the contract is never the key that can
++     *      also replace its code or rewire its registry. M-04 remediation:
++     *      enables emergency stops without requiring a full UUPS upgrade.
+      */
+-    function pause() external onlyRole(ADMIN_ROLE) {
++    function pause() external onlyRole(PAUSER_ROLE) {
+         _pause();
+     }
+ 
+     /**
+      * @notice Unpause all operations
+-     * @dev Only admin can unpause
++     * @dev Only PAUSER_ROLE can unpause. Pause and unpause share one role on
++     *      purpose: a halt that the same key cannot lift is a trap, not a
++     *      control.
+      */
+-    function unpause() external onlyRole(ADMIN_ROLE) {
++    function unpause() external onlyRole(PAUSER_ROLE) {
+         _unpause();
+     }
+ 

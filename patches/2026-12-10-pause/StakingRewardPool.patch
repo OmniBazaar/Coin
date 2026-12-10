@@ -1,0 +1,89 @@
+diff --git a/contracts/StakingRewardPool.sol b/contracts/StakingRewardPool.sol
+index 66c729e..c6be3d2 100644
+--- a/contracts/StakingRewardPool.sol
++++ b/contracts/StakingRewardPool.sol
+@@ -155,6 +155,18 @@ contract StakingRewardPool is
+     /// @notice Admin role for governance operations
+     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+ 
++    /// @notice Role for the emergency pause guardian
++    /// @dev Split out of DEFAULT_ADMIN_ROLE. DEFAULT_ADMIN_ROLE is the only key
++    ///      that can replace this contract's code ({_authorizeUpgrade}), run
++    ///      {emergencyWithdraw} and change the pool's contract references, so
++    ///      it must never also be the switch that halts claims and deposits. A
++    ///      PAUSER_ROLE holder can call only {pause} and {unpause}: it cannot
++    ///      move a token, change an APR, redirect the pool or upgrade. Grant it
++    ///      to a controller that needs several approvals (a guardian contract or
++    ///      a multi-signature account). Declared `constant`, so it consumes no
++    ///      storage slot and shifts no existing variable.
++    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
++
+     /// @notice Total basis points for percentage calculations
+     /// @dev 100% = 10000 basis points
+     uint256 public constant BASIS_POINTS = 10000;
+@@ -434,6 +446,10 @@ contract StakingRewardPool is
+ 
+         _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+         _grantRole(ADMIN_ROLE, msg.sender);
++        // Seed the pause guardian on the deploy admin so a fresh deployment can
++        // be halted from block one. The operator then grants PAUSER_ROLE to a
++        // multi-approval guardian controller and renounces it here.
++        _grantRole(PAUSER_ROLE, msg.sender);
+ 
+         omniCore = IOmniCoreStaking(omniCoreAddr);
+         xomToken = IERC20(xomTokenAddr);
+@@ -453,6 +469,27 @@ contract StakingRewardPool is
+         durationBonusAPR[3] = 300;  // +3%
+     }
+ 
++    /**
++     * @notice One-time post-upgrade wiring of the pause guardian (version 2)
++     * @dev Run it in the same transaction as the upgrade:
++     *      `upgradeToAndCall(impl, abi.encodeCall(StakingRewardPool.initializeV2,
++     *      (pauser)))`. Without it the upgraded proxy has no PAUSER_ROLE holder
++     *      and nobody could halt claims or deposits until DEFAULT_ADMIN_ROLE
++     *      granted the role.
++     *
++     *      It grants ONLY {PAUSER_ROLE}: no APR, contract reference, pending
++     *      proposal, reward balance or other authority is touched, so a
++     *      mis-signed upgrade cannot escalate with it. Uses `reinitializer(2)`
++     *      because `initialize` ran at version 1.
++     * @param pauser Address that becomes the pause guardian. MUST be non-zero.
++     */
++    function initializeV2(
++        address pauser
++    ) external onlyRole(DEFAULT_ADMIN_ROLE) reinitializer(2) {
++        if (pauser == address(0)) revert ZeroAddress();
++        _grantRole(PAUSER_ROLE, pauser);
++    }
++
+     // ════════════════════════════════════════════════════════════════════
+     //                         EXTERNAL FUNCTIONS
+     // ════════════════════════════════════════════════════════════════════
+@@ -792,17 +829,24 @@ contract StakingRewardPool is
+     }
+ 
+     /// @notice Pause all pool operations (M-03)
++    /// @dev Only PAUSER_ROLE can pause. That role is separate from
++    ///      DEFAULT_ADMIN_ROLE, the only key that can replace this contract's
++    ///      code and pull non-XOM tokens out through {emergencyWithdraw}, so the
++    ///      guardian that halts the pool is never the key that can also empty
++    ///      it or upgrade it.
+     function pause()
+         external
+-        onlyRole(DEFAULT_ADMIN_ROLE)
++        onlyRole(PAUSER_ROLE)
+     {
+         _pause();
+     }
+ 
+     /// @notice Unpause pool operations (M-03)
++    /// @dev Only PAUSER_ROLE can unpause. Pause and unpause share one role on
++    ///      purpose: a halt the same key cannot lift is a trap, not a control.
+     function unpause()
+         external
+-        onlyRole(DEFAULT_ADMIN_ROLE)
++        onlyRole(PAUSER_ROLE)
+     {
+         _unpause();
+     }
