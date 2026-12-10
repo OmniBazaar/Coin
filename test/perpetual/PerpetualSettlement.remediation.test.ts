@@ -22,6 +22,9 @@ const MAINT_BPS = 50n;
 const INIT_BPS = 100n;
 const MAX_LEVERAGE = 100n;
 const MAX_POSITION_SIZE = ethers.parseEther('1000000');
+const MAX_OPEN_INTEREST = ethers.parseEther('10000000');
+const MAX_ACCOUNT_NOTIONAL = ethers.parseEther('1000000');
+const INSURANCE_SEED = ethers.parseEther('1000');
 
 async function deployFixture() {
     const [admin, liquidator, challenger, treasury, pauser] = await ethers.getSigners();
@@ -35,37 +38,47 @@ async function deployFixture() {
     await verifier.waitForDeployment();
     await verifier.setVerify(true, [admin.address]);
 
-    const Factory = await ethers.getContractFactory('PerpetualSettlement');
+    const Accounting = await ethers.getContractFactory('PerpetualAccounting');
+    const accounting = await Accounting.deploy();
+    await accounting.waitForDeployment();
+    const Factory = await ethers.getContractFactory('PerpetualSettlement', {
+        libraries: { PerpetualAccounting: await accounting.getAddress() },
+    });
     const ps = (await upgrades.deployProxy(
         Factory,
         [
             await collateral.getAddress(),
             admin.address,
             treasury.address,
-            10n,
             MAINT_BPS,
             INIT_BPS,
             MAX_LEVERAGE,
             pauser.address,
+            await verifier.getAddress(),
+            HOUR,
+            1000n,
         ],
-        { kind: 'uups', constructorArgs: [FORWARDER], initializer: 'initialize' },
+        { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [FORWARDER], initializer: 'initialize' },
     )) as any;
     await ps.waitForDeployment();
 
     await ps.connect(admin).grantRole(await ps.ORACLE_ROLE(), admin.address);
     await ps.connect(admin).grantRole(await ps.LIQUIDATOR_ROLE(), liquidator.address);
-    await ps.connect(admin).reinitializeVT16(await verifier.getAddress(), HOUR, 1000n);
     await ps.connect(admin).configureMarket(
         MARKET,
-        'XOM-USD',
-        await collateral.getAddress(),
         MAINT_BPS,
         INIT_BPS,
-        10n,
-        5n,
+        0n,
         MAX_LEVERAGE,
         MAX_POSITION_SIZE,
+        MAX_OPEN_INTEREST,
+        MAX_ACCOUNT_NOTIONAL,
     );
+    await collateral.mint(admin.address, INSURANCE_SEED);
+    await collateral.connect(admin).approve(await ps.getAddress(), INSURANCE_SEED);
+    await ps.connect(admin).depositInsurance(INSURANCE_SEED);
+
+    await ps.connect(admin).setInitialMarkPrice(MARKET, ethers.parseEther('1'));
 
     return { ps, collateral, verifier, admin, liquidator, challenger, treasury, pauser };
 }
@@ -232,28 +245,26 @@ describe('PerpetualSettlement remediation (F-33)', function () {
         await expect(
             ps.connect(admin).configureMarket(
                 other,
-                'OTHER-USD',
-                await collateral.getAddress(),
                 MAINT_BPS,
                 INIT_BPS,
                 1_001n,
-                5n,
                 MAX_LEVERAGE,
                 MAX_POSITION_SIZE,
+                MAX_OPEN_INTEREST,
+                MAX_ACCOUNT_NOTIONAL,
             ),
         ).to.be.revertedWithCustomError(ps, 'ZeroAmount');
 
         await expect(
             ps.connect(admin).configureMarket(
                 other,
-                'OTHER-USD',
-                await collateral.getAddress(),
                 MAINT_BPS,
                 INIT_BPS,
                 10n,
-                5n,
                 MAX_LEVERAGE,
                 0n,
+                MAX_OPEN_INTEREST,
+                MAX_ACCOUNT_NOTIONAL,
             ),
         ).to.be.revertedWithCustomError(ps, 'ZeroAmount');
     });

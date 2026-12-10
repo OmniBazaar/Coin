@@ -12,7 +12,45 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ContextUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/ContextUpgradeable.sol";
 import {ERC2771ContextUpgradeable} from "@openzeppelin/contracts-upgradeable/metatx/ERC2771ContextUpgradeable.sol";
 import {IBridgeVerifier} from "../bridge/IBridgeVerifier.sol";
+import {PerpetualTypes} from "./PerpetualTypes.sol";
+import {PerpetualAccounting} from "./PerpetualAccounting.sol";
 
+/**
+ * @title PerpetualSettlement
+ * @notice Oracle-mark-priced perpetual futures with provisional liquidation,
+ *         a committee-verified mark, and an insurance fund that is the
+ *         explicit counterparty to every realised P&L.
+ *
+ * ECONOMIC MODEL (read this before changing any money path)
+ * ---------------------------------------------------------
+ * This contract is a **capped house book**, not a peer-to-peer matching
+ * engine. There is no order book, no funding rate and no independent index
+ * price on this chain, so the insurance fund is the counterparty to every
+ * realised profit and loss:
+ *
+ *   - A winning close is paid out of {insuranceFund.balance}.
+ *   - A losing close is paid into {insuranceFund.balance}.
+ *   - A liquidation fee is paid into {insuranceFund.balance}.
+ *   - A liquidator reward is paid from the trader's remaining collateral.
+ *
+ * The fund's balance is therefore the hard cap on what winners can be paid.
+ * When a profit exceeds it, the credit is capped and {ProfitCapped} is
+ * emitted; the unpaid remainder is an unsecured claim and is never booked.
+ * The deploy runbook must seed the fund before trading is enabled: a zero
+ * fund means every winner is capped to zero, which is safe but useless.
+ *
+ * Because every realised movement is a transfer between a trader's
+ * collateral and the fund, the accounting identity
+ *
+ *   totalTraderCollateral + insuranceFund.balance + totalBondEscrowed
+ *       <= collateralToken.balanceOf(address(this))
+ *
+ * holds after **every** transaction, not only when the book is flat. That is
+ * the solvency invariant {_assertSolvent} enforces. It is the literal
+ * invariant; there is no "unrealised PnL" exception, because unrealised PnL
+ * is not booked (only a close, a liquidation, a deposit, a withdrawal, a fee
+ * or an insurance movement changes the ledger).
+ */
 contract PerpetualSettlement is
     AccessControlUpgradeable,
     UUPSUpgradeable,
@@ -30,39 +68,43 @@ contract PerpetualSettlement is
     uint256 private constant BPS_DENOMINATOR = 10_000;
     uint256 private constant MAX_FEE_BPS = 1000;
     uint256 private constant MAX_LEVERAGE = 100;
-    uint256 private constant MINIMUM_ACCOUNT_MARGIN = 1e18;
     uint256 private constant LIQUIDATION_FEE_BPS = 50;
     uint256 private constant LIQUIDATOR_REWARD_BPS = 50;
-    uint256 private constant MAX_PARTIAL_LIQUIDATION_RATIO = 8000;
-    uint256 private constant MIN_PARTIAL_LIQUIDATION_RATIO = 2000;
-    uint256 private constant TARGET_HEALTH_AFTER_PARTIAL = 15_000;
     uint256 private constant HEALTH_PRECISION = 10_000;
     uint256 private constant MAX_PRICE_AGE = 1 hours;
     uint256 private constant MAX_PRICE_DEVIATION_BPS = 500;
-    /// @dev VT-16: medianized mark price. The ORACLE_ROLE holder is the
-    ///      aggregator that forwards a quorum-signed median; the contract
-    ///      verifies M-of-N committee signatures via the L1
-    ///      `RandomCommitteeVerifierV2` instead of trusting a bare number.
+    // Bounds for {setOracleParams}. The lower age bound (5 minutes) keeps a
+    // one-tick outage from being called "stale"; the upper bound (24 hours)
+    // is the widest an incident may widen the freshness window.
+    uint256 private constant MIN_PRICE_AGE_BOUND = 5 minutes;
+    uint256 private constant MAX_PRICE_AGE_BOUND = 24 hours;
+    uint256 private constant MIN_DEVIATION_BPS_BOUND = 100; // 1%
+    uint256 private constant MAX_DEVIATION_BPS_BOUND = 2000; // 20%
+    /// @dev A single submission may advance the round by at most this much.
+    ///      Stops a buggy/compromised aggregator from setting round =
+    ///      type(uint256).max and permanently freezing every open and close.
+    uint256 private constant MAX_ORACLE_ROUND_STEP = 1_000_000;
+    /// @dev The challenge threshold is a security constant, independent of the
+    ///      settable submit bound. A 5% same-round equivocation is provable
+    ///      misconduct; tying it to a widened submit bound would make it
+    ///      unreachable.
+    uint256 private constant CHALLENGE_DEVIATION_BPS = 500;
     uint256 private constant MAX_LIQUIDATION_CHALLENGE_WINDOW = 24 hours;
     uint256 private constant MAX_LIQUIDATOR_BOND_BPS = 2000; // 20%
-    /// @dev Bounds on {unpauseDelay}: a deliberate re-open can never be
-    ///      instant and can never be longer than a week.
+    /// @dev How long after the challenge window a provisional liquidation may
+    ///      still be applied. After this, anyone may cancel it and the
+    ///      position becomes liquidatable again at the fresh mark.
+    uint256 private constant FINALIZE_GRACE = 1 hours;
+    /// @dev Bounds on {unpauseDelay}.
     uint256 private constant MIN_UNPAUSE_DELAY = 5 minutes;
     uint256 private constant MAX_UNPAUSE_DELAY = 7 days;
-    /// @dev Default {unpauseDelay} at initialization (decision: 1 hour).
     uint256 private constant DEFAULT_UNPAUSE_DELAY = 1 hours;
-    /// @dev A hard ceiling on open positions per account. Every accounting and
-    ///      liquidation path iterates the account's positions, so an unbounded
-    ///      count lets a trader make themselves unliquidatable by opening dust
-    ///      positions until the loop exceeds the block gas limit. 32 keeps the
-    ///      worst case far below it.
+    /// @dev Hard cap on open positions per account: every accounting and
+    ///      liquidation path iterates the account's positions.
     uint256 private constant MAX_POSITIONS_PER_ACCOUNT = 32;
     /// @dev Extra collateral that must remain after a withdrawal, over the
-    ///      maintenance requirement, so a one-tick move cannot put the account
-    ///      into liquidation with less equity than the fee it must pay.
+    ///      maintenance requirement.
     uint256 private constant WITHDRAWAL_HEALTH_BUFFER_BPS = 200; // 2%
-    /// @dev Post-Pioneer, OmniTimelockController will hold DEFAULT_ADMIN_ROLE
-    ///      and enforce upgrade delays centrally. No per-contract timelock needed.
 
     // -----------------------------------------------------------------------
     // Roles
@@ -70,25 +112,16 @@ contract PerpetualSettlement is
 
     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
     /// @notice Operational pause authority. A PAUSER_ROLE holder may stop
-    ///         trading (open/close/deposit/withdraw/liquidate) but may NOT
-    ///         restart it: {unpause} requires UNPAUSER_ROLE after a delay, or
-    ///         ADMIN_ROLE, so a compromised pauser key can only halt the book,
-    ///         never resume it.
+    ///         trading but may NOT restart it.
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
     /// @notice Delayed resume authority. An UNPAUSER_ROLE holder may only
-    ///         {requestUnpause}, then {unpause} after {unpauseDelay} has
-    ///         elapsed — so a compromised or colluding unpauser key cannot
-    ///         silently re-open a paused book. ADMIN_ROLE can cancel a
-    ///         pending request inside the window and can still unpause
-    ///         immediately (governance escape hatch).
+    ///         {requestUnpause}, then {unpause} after {unpauseDelay}.
     bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
     bytes32 public constant ORACLE_ROLE = keccak256("ORACLE_ROLE");
     bytes32 public constant LIQUIDATOR_ROLE = keccak256("LIQUIDATOR_ROLE");
     bytes32 public constant INSURANCE_MANAGER_ROLE = keccak256("INSURANCE_MANAGER_ROLE");
 
-    /// @notice Domain tag bound into every mark-price digest. The off-chain
-    ///         aggregator reconstructs this hash to collect committee
-    ///         signatures over `(market, price, round)`.
+    /// @notice Domain tag bound into every mark-price digest.
     bytes32 public constant ORACLE_PRICE_DOMAIN = keccak256(
         "OmniBazaar.Perps.OraclePrice.v1"
     );
@@ -97,10 +130,15 @@ contract PerpetualSettlement is
     // EIP-712 Types
     // -----------------------------------------------------------------------
 
+    /// @dev `entryPrice` is the trader's **acceptable price** for an open:
+    ///      a long may be filled at or below it, a short at or above it.
     bytes32 public constant OPEN_POSITION_TYPEHASH = keccak256(
         "OpenPosition(address trader,bytes32 market,uint8 side,uint256 size,uint256 entryPrice,uint256 leverage,uint256 deadline,uint256 nonce)"
     );
 
+    /// @dev `exitPrice` is the trader's **acceptable price** for a close:
+    ///      a long close may be filled at or above it, a short close at or
+    ///      below it.
     bytes32 public constant CLOSE_POSITION_TYPEHASH = keccak256(
         "ClosePosition(address trader,bytes32 positionId,uint256 exitPrice,uint256 deadline,uint256 nonce)"
     );
@@ -113,88 +151,20 @@ contract PerpetualSettlement is
     // Structs
     // -----------------------------------------------------------------------
 
+    /// @dev Single-collateral design: every transfer uses {collateralToken},
+    ///      so a per-market token field would be dead state. The display name
+    ///      is off-chain metadata; the market id is the symbol as bytes32.
     struct MarketConfig {
-        string name;
-        address token;
         uint256 maintenanceMarginBps;
         uint256 initialMarginBps;
         uint256 takerFeeBps;
-        uint256 makerFeeBps;
         uint256 maxLeverage;
         uint256 maxPositionSize;
+        /// @dev Cap on the market's total open notional.
+        uint256 maxOpenInterest;
+        /// @dev Cap on one account's total open notional across markets.
+        uint256 maxAccountNotional;
         bool active;
-    }
-
-    struct Account {
-        uint256 totalCollateral;
-        uint256 usedMargin;
-        uint256 availableMargin;
-        int256 unrealizedPnL;
-        uint256 accountValue;
-        uint256 maintenanceMarginRequired;
-        uint256 healthFactor;
-        uint256 totalNotional;
-        uint256 positionCount;
-        uint256 lastUpdated;
-    }
-
-    struct Position {
-        bytes32 market;
-        address trader;
-        uint8 side;
-        uint256 size;
-        uint256 entryPrice;
-        uint256 leverage;
-        uint256 notionalValue;
-        uint256 initialMargin;
-        uint256 maintenanceMargin;
-        int256 unrealizedPnL;
-        uint256 openedAt;
-        uint256 lastUpdated;
-    }
-
-    struct MarkPrice {
-        uint256 price;
-        uint256 timestamp;
-        uint256 oracleRound;
-    }
-
-    struct InsuranceFundState {
-        uint256 balance;
-        uint256 totalContributions;
-        uint256 totalPayouts;
-        uint256 shortfallsCovered;
-    }
-
-    /// @dev VT-16: a liquidation is "provisional" for
-    ///      `liquidationChallengeWindow` before it is applied. The snapshot
-    ///      captures every value needed to (a) apply the liquidation later
-    ///      and (b) challenge it — the mark price AND the oracle round it
-    ///      came from, so a challenge can prove the committee equivocated on
-    ///      that round.
-    struct ProvisionalLiquidation {
-        bytes32 positionId;
-        address liquidator;
-        bytes32 market;
-        uint256 markPrice;
-        uint256 markRound;
-        uint256 bond;
-        uint256 raisedAt;
-        uint256 liquidatedSize;
-        uint256 remainingSize;
-        uint256 reward;
-        uint256 insuranceFee;
-        int256 realizedPnl;
-        bool finalized;
-        bool reversed;
-        /// @dev {pausedTimeAccumulated} when this liquidation was raised, so the
-        ///      challenge deadline can exclude time the book spent paused.
-        uint256 pausedAccumAtRaise;
-        /// @dev {liquidationChallengeWindow} when this liquidation was raised.
-        ///      Snapshotted like every other raise-time value: reading the live
-        ///      parameter would let an admin shrink the window and expire an
-        ///      in-flight challenge.
-        uint256 windowAtRaise;
     }
 
     // -----------------------------------------------------------------------
@@ -202,27 +172,24 @@ contract PerpetualSettlement is
     // -----------------------------------------------------------------------
 
     IERC20 public collateralToken;
-    uint256 public tradingFeeBps;
     uint256 public liquidationFeeBps;
     uint256 public liquidatorRewardBps;
     uint256 public maintenanceMarginBps;
     uint256 public initialMarginBps;
     uint256 public maxLeverage;
-    uint256 public minAccountMargin;
-    bool public ossified;
 
     mapping(bytes32 => MarketConfig) public markets;
-    mapping(bytes32 => bool) public marketExists;
+    mapping(bytes32 => bool) private marketExists;
     bytes32[] public marketList;
 
-    mapping(address => Account) public accounts;
-    mapping(bytes32 => Position) public positions;
-    mapping(address => bytes32[]) public userPositions;
-    mapping(address => uint256) public userNonces;
+    mapping(address => PerpetualTypes.Account) private accounts;
+    mapping(bytes32 => PerpetualTypes.Position) private positions;
+    mapping(address => bytes32[]) private userPositions;
+    mapping(address => uint256) private userNonces;
 
-    mapping(bytes32 => MarkPrice) public markPrices;
+    mapping(bytes32 => PerpetualTypes.MarkPrice) private markPrices;
 
-    InsuranceFundState public insuranceFund;
+    PerpetualTypes.InsuranceFundState private insuranceFund;
 
     address public insuranceTreasury;
     uint256 public minPositionSize;
@@ -230,39 +197,38 @@ contract PerpetualSettlement is
     uint256 public maxPriceDeviationBps;
     mapping(bytes32 => uint256) private _lastPrice;
 
-    /// @dev VT-16: committee verifier (L1 `RandomCommitteeVerifierV2`) whose
-    ///      M-of-N `verify` gates every mark-price update and liquidation
-    ///      challenge.
+    /// @dev First accepted mark anchor, set by governance before the market
+    ///      opens. Closes the "first price has no deviation bound" gap.
+    mapping(bytes32 => uint256) public initialMarkPrice;
+
     address public committeeVerifier;
-    /// @dev VT-16: how long a liquidation stays provisional (challengeable).
     uint256 public liquidationChallengeWindow;
-    /// @dev VT-16: liquidator bond, in bps of the liquidation value (10%).
     uint256 public liquidatorBondBps;
-    /// @dev VT-16: provisional liquidation records, keyed by positionId.
-    mapping(bytes32 => ProvisionalLiquidation) public provisionalLiquidations;
-    /// @dev VT-16: per-trader count of positions under provisional
-    ///      liquidation — used to block trader-initiated moves (withdraw /
-    ///      close / open / add-margin) while any of their positions is
-    ///      being liquidated.
+    mapping(bytes32 => PerpetualTypes.ProvisionalLiquidation) private provisionalLiquidations;
     mapping(address => uint256) private _liquidationLockCount;
 
-    /// @notice Delay between {requestUnpause} and an UNPAUSER_ROLE {unpause}.
     uint256 public unpauseDelay;
-    /// @notice Timestamp at which a pending {requestUnpause} becomes
-    ///         executable. Zero when no request is pending.
     uint256 public unpauseEligibleAt;
 
-    // (PendingUpgrade struct + pendingUpgrade state removed — OmniTimelockController
-    //  handles upgrade delays centrally post-Pioneer.)
-
-    /// @dev Total seconds the book has been paused. Used to keep a trader's
-    ///      challenge window open across a pause (VT-16 fairness).
     uint256 public pausedTimeAccumulated;
-    /// @dev When the current pause started; 0 when the book is open.
     uint256 public pauseStartedAt;
 
-    // Two slots consumed by the pause accounting above.
-    uint256[35] private __gap;
+    // Liability ledger. Every mutation is matched by a token movement, so
+    // {_assertSolvent} can enforce the identity after every money path.
+    uint256 public totalTraderCollateral;
+    uint256 public totalBondEscrowed;
+    uint256 public totalOpenInterest;
+    mapping(bytes32 => uint256) private openInterest;
+
+    /// @dev Fraction of open interest the insurance fund must cover (bps).
+    ///      Fixed at 10%: the fund is the counterparty, so it must be able to
+    ///      absorb a one-tick move against the whole book.
+    uint256 public constant coverageRatioBps = 1000;
+
+    // Two slots consumed by the pause accounting above; the rest is reserved
+    // for future upgrades (this is a fresh deployment, so the exact gap size
+    // only affects future storage growth).
+    uint256[26] private __gap;
 
     // -----------------------------------------------------------------------
     // Events
@@ -279,20 +245,25 @@ contract PerpetualSettlement is
     event InsurancePayout(uint256 amount, uint256 newBalance);
     event InsuranceShortfall(bytes32 indexed positionId, uint256 shortfallAmount);
     event InsuranceWithdrawn(address indexed manager, uint256 amount, uint256 newBalance);
-    event MarketConfigured(bytes32 indexed market, string name, address token);
-    event Ossified();
-    /// @notice A provisional liquidation was opened (VT-16).
+    event MarketConfigured(bytes32 indexed market, uint256 maxLeverage, uint256 maxPositionSize);
     event LiquidationProvisional(bytes32 indexed positionId, address indexed liquidator, uint256 bond, uint256 raisedAt);
-    /// @notice A provisional liquidation was applied after the window (VT-16).
     event LiquidationFinalized(bytes32 indexed positionId, address indexed liquidator);
-    /// @notice A provisional liquidation was reversed by a successful challenge (VT-16).
     event LiquidationChallenged(bytes32 indexed positionId, address indexed challenger, uint256 slashedBond);
-    /// @notice An UNPAUSER_ROLE holder started the delayed-unpause clock.
+    /// @notice A provisional liquidation was cancelled because the account
+    ///         recovered above maintenance at the current mark.
+    event LiquidationCancelledOnRecovery(bytes32 indexed positionId, address indexed liquidator, uint256 bond);
+    /// @notice A provisional liquidation expired un-finalized; anyone cancelled
+    ///         it and the position may be liquidated again at the fresh mark.
+    event LiquidationCancelledExpired(bytes32 indexed positionId, address indexed caller, address indexed liquidator, uint256 bond);
+    /// @notice A liquidation was raised while the mark was older than
+    ///         {maxPriceAge}; settlement used the last accepted mark.
+    event StaleSettlement(bytes32 indexed positionId, uint256 price, uint256 timestamp);
+    /// @notice A realised profit exceeded the insurance fund and was capped.
+    event ProfitCapped(bytes32 indexed positionId, uint256 requested, uint256 credited);
+    /// @notice A per-market trading fee was charged into the insurance fund.
+    event TradingFeeCharged(address indexed trader, bytes32 indexed positionId, uint256 fee, bool isOpen);
     event UnpauseRequested(address indexed account, uint256 eligibleAt);
-    /// @notice The ADMIN_ROLE cancelled a pending unpause request.
     event UnpauseCancelled(address indexed account);
-    // (UpgradeQueued/UpgradeCancelled events removed — OmniTimelockController
-    //  handles upgrade scheduling centrally post-Pioneer.)
 
     // -----------------------------------------------------------------------
     // Errors
@@ -307,6 +278,7 @@ contract PerpetualSettlement is
     error ZeroInitialMargin();
     error PositionNotFound(bytes32 positionId);
     error PositionNotLiquidatable(bytes32 positionId, uint256 healthFactor);
+    error AccountUnhealthy(address trader, uint256 healthFactor);
     error LeverageExceedsMax(uint256 leverage, uint256 max);
     error PositionSizeExceedsMax(uint256 size, uint256 max);
     error AccountNotFound(address trader);
@@ -314,7 +286,6 @@ contract PerpetualSettlement is
     error DeadlineExpired(uint256 deadline);
     error InvalidSignature();
     error NonceAlreadyUsed(uint256 nonce);
-    error ContractIsOssified();
     error NotEnoughInsuranceFund(uint256 required, uint256 available);
     error PriceStale(bytes32 market, uint256 timestamp);
     error PriceZero(bytes32 market);
@@ -334,14 +305,19 @@ contract PerpetualSettlement is
     error RoundMismatch(uint256 honestRound, uint256 markRound);
     error AccountLiquidationLocked(address trader);
     error InvalidCommitteeVerifier();
-    /// @dev {unpause}: an UNPAUSER_ROLE holder never called {requestUnpause}.
     error UnpauseNotRequested();
-    /// @dev {unpause}: the request exists but `eligibleAt` is still in the future.
     error UnpauseNotEligible(uint256 eligibleAt);
-    /// @dev {setUnpauseDelay}: outside [MIN_UNPAUSE_DELAY, MAX_UNPAUSE_DELAY].
     error UnpauseDelayOutOfBounds(uint256 delay);
-    // (UpgradeNotScheduled/UpgradeDelayNotElapsed errors removed — OmniTimelockController
-    //  handles upgrade scheduling centrally post-Pioneer.)
+    error InitialPriceNotSet(bytes32 market);
+    error InitialPriceAlreadySet(bytes32 market);
+    error OracleParamsOutOfBounds();
+    error InvalidRiskLimit();
+    error OpenInterestCapExceeded(bytes32 market, uint256 wouldBe, uint256 cap);
+    error AccountNotionalCapExceeded(address trader, uint256 wouldBe, uint256 cap);
+    error InsufficientInsuranceCoverage(uint256 required, uint256 available);
+    error AcceptablePriceNotMet(uint256 mark, uint256 acceptable);
+    error InvalidAcceptablePrice();
+    error SolvencyViolation(uint256 liabilities, uint256 assets);
 
     // -----------------------------------------------------------------------
     // Constructor
@@ -362,23 +338,26 @@ contract PerpetualSettlement is
         address collateralToken_,
         address admin_,
         address insuranceTreasury_,
-        uint256 tradingFeeBps_,
         uint256 maintenanceMarginBps_,
         uint256 initialMarginBps_,
         uint256 maxLeverage_,
-        address pauser_
+        address pauser_,
+        address committeeVerifier_,
+        uint256 challengeWindow_,
+        uint256 bondBps_
     ) external initializer {
         if (collateralToken_ == address(0)) revert ZeroAddress();
         if (admin_ == address(0)) revert ZeroAddress();
         if (insuranceTreasury_ == address(0)) revert ZeroAddress();
-        // The pauser is the operational break-glass key; a zero address here
-        // would silently leave the contract unpausable by anyone but the admin,
-        // which is exactly the gap this argument exists to close.
         if (pauser_ == address(0)) revert ZeroAddress();
-        if (tradingFeeBps_ > MAX_FEE_BPS) revert ZeroAmount();
-        if (maintenanceMarginBps_ == 0 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
-        if (initialMarginBps_ == 0 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
+        if (maintenanceMarginBps_ < 50 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
+        if (initialMarginBps_ < 100 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
         if (maxLeverage_ == 0 || maxLeverage_ > MAX_LEVERAGE) revert ZeroAmount();
+        if (committeeVerifier_ == address(0)) revert InvalidCommitteeVerifier();
+        if (challengeWindow_ == 0 || challengeWindow_ > MAX_LIQUIDATION_CHALLENGE_WINDOW) {
+            revert ZeroAmount();
+        }
+        if (bondBps_ == 0 || bondBps_ > MAX_LIQUIDATOR_BOND_BPS) revert ZeroAmount();
 
         __AccessControl_init();
         __UUPSUpgradeable_init();
@@ -387,73 +366,34 @@ contract PerpetualSettlement is
         __EIP712_init("PerpetualSettlement", "1");
 
         collateralToken = IERC20(collateralToken_);
-        tradingFeeBps = tradingFeeBps_;
         liquidationFeeBps = LIQUIDATION_FEE_BPS;
         liquidatorRewardBps = LIQUIDATOR_REWARD_BPS;
         maintenanceMarginBps = maintenanceMarginBps_;
         initialMarginBps = initialMarginBps_;
         maxLeverage = maxLeverage_;
-        minAccountMargin = MINIMUM_ACCOUNT_MARGIN;
         insuranceTreasury = insuranceTreasury_;
         minPositionSize = 1e16;
         maxPriceAge = MAX_PRICE_AGE;
         maxPriceDeviationBps = MAX_PRICE_DEVIATION_BPS;
         unpauseDelay = DEFAULT_UNPAUSE_DELAY;
+        committeeVerifier = committeeVerifier_;
+        liquidationChallengeWindow = challengeWindow_;
+        liquidatorBondBps = bondBps_;
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
         _grantRole(ADMIN_ROLE, admin_);
         _grantRole(PAUSER_ROLE, pauser_);
     }
 
-    /**
-     * @notice VT-16 reinitializer: wire the medianized-oracle committee
-     *         verifier and the liquidation-challenge parameters.
-     * @dev Called once via `upgradeToAndCall(newImpl, reinitData)` when the
-     *      VT-16 implementation is applied to the already-deployed proxy.
-     *      New state is appended (never inserted), so the pre-existing
-     *      storage layout is preserved.
-     * @param committeeVerifier_ The L1 `RandomCommitteeVerifierV2` (M-of-N).
-     * @param challengeWindow_ How long a liquidation stays provisional.
-     * @param bondBps_ Liquidator bond, in bps of liquidation value.
-     */
-    function reinitializeVT16(
-        address committeeVerifier_,
-        uint256 challengeWindow_,
-        uint256 bondBps_
-    ) external onlyRole(DEFAULT_ADMIN_ROLE) reinitializer(2) {
-        if (committeeVerifier_ == address(0)) revert InvalidCommitteeVerifier();
-        if (challengeWindow_ == 0 || challengeWindow_ > MAX_LIQUIDATION_CHALLENGE_WINDOW) {
-            revert ZeroAmount();
-        }
-        if (bondBps_ == 0 || bondBps_ > MAX_LIQUIDATOR_BOND_BPS) revert ZeroAmount();
-        committeeVerifier = committeeVerifier_;
-        liquidationChallengeWindow = challengeWindow_;
-        liquidatorBondBps = bondBps_;
-    }
-
     // -----------------------------------------------------------------------
     // UUPS
     // -----------------------------------------------------------------------
 
-    /**
-     * @notice Authorize a UUPS implementation upgrade.
-     * @dev During Pioneer Phase, DEFAULT_ADMIN_ROLE (deployer) can upgrade
-     *      immediately. Post-Pioneer, OmniTimelockController will hold
-     *      DEFAULT_ADMIN_ROLE and enforce delays centrally — no per-contract
-     *      scheduling machinery is needed.
-     */
     function _authorizeUpgrade(address /* newImplementation */)
         internal
         override
         onlyRole(DEFAULT_ADMIN_ROLE)
-    {
-        if (ossified) revert ContractIsOssified();
-    }
-
-    function ossify() external onlyRole(DEFAULT_ADMIN_ROLE) {
-        ossified = true;
-        emit Ossified();
-    }
+    {}
 
     // -----------------------------------------------------------------------
     // ERC-2771
@@ -491,40 +431,44 @@ contract PerpetualSettlement is
     // Market Management (Admin)
     // -----------------------------------------------------------------------
 
+    /**
+     * @notice Configure a market. Immutable after this call: the margin
+     *         ratios and the maximum leverage. The mutable knobs (taker fee,
+     *         position/OI/account caps) are adjusted through {updateMarket};
+     *         anything else needs a new deployment.
+     */
     function configureMarket(
         bytes32 marketId,
-        string calldata name,
-        address token,
         uint256 maintenanceMarginBps_,
         uint256 initialMarginBps_,
         uint256 takerFeeBps_,
-        uint256 makerFeeBps_,
         uint256 maxLeverage_,
-        uint256 maxPositionSize_
+        uint256 maxPositionSize_,
+        uint256 maxOpenInterest_,
+        uint256 maxAccountNotional_
     ) external onlyRole(ADMIN_ROLE) {
         if (marketExists[marketId]) revert MarketAlreadyExists(marketId);
-        if (token == address(0)) revert ZeroAddress();
-        if (maintenanceMarginBps_ == 0 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
-        if (initialMarginBps_ == 0 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
+        if (maintenanceMarginBps_ < 50 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
+        if (initialMarginBps_ < 100 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
         if (maxLeverage_ == 0 || maxLeverage_ > MAX_LEVERAGE) revert ZeroAmount();
-        if (takerFeeBps_ > MAX_FEE_BPS || makerFeeBps_ > MAX_FEE_BPS) revert ZeroAmount();
+        if (takerFeeBps_ > MAX_FEE_BPS) revert ZeroAmount();
         if (maxPositionSize_ == 0) revert ZeroAmount();
+        if (maxOpenInterest_ < maxPositionSize_ || maxAccountNotional_ == 0) revert InvalidRiskLimit();
 
         markets[marketId] = MarketConfig({
-            name: name,
-            token: token,
             maintenanceMarginBps: maintenanceMarginBps_,
             initialMarginBps: initialMarginBps_,
             takerFeeBps: takerFeeBps_,
-            makerFeeBps: makerFeeBps_,
             maxLeverage: maxLeverage_,
             maxPositionSize: maxPositionSize_,
+            maxOpenInterest: maxOpenInterest_,
+            maxAccountNotional: maxAccountNotional_,
             active: true
         });
         marketExists[marketId] = true;
         marketList.push(marketId);
 
-        emit MarketConfigured(marketId, name, token);
+        emit MarketConfigured(marketId, maxLeverage_, maxPositionSize_);
     }
 
     function deactivateMarket(bytes32 marketId) external onlyRole(ADMIN_ROLE) {
@@ -537,9 +481,24 @@ contract PerpetualSettlement is
         markets[marketId].active = true;
     }
 
-    function setTradingFee(uint256 feeBps) external onlyRole(ADMIN_ROLE) {
-        if (feeBps > MAX_FEE_BPS) revert ZeroAmount();
-        tradingFeeBps = feeBps;
+    /// @notice Change a market's taker fee and risk caps (bounded).
+    function updateMarket(
+        bytes32 marketId,
+        uint256 takerFeeBps_,
+        uint256 maxPositionSize_,
+        uint256 maxOpenInterest_,
+        uint256 maxAccountNotional_
+    ) external onlyRole(ADMIN_ROLE) {
+        if (!marketExists[marketId]) revert MarketDoesNotExist(marketId);
+        if (takerFeeBps_ > MAX_FEE_BPS) revert ZeroAmount();
+        if (maxPositionSize_ == 0 || maxOpenInterest_ < maxPositionSize_ || maxAccountNotional_ == 0) {
+            revert InvalidRiskLimit();
+        }
+        MarketConfig storage m = markets[marketId];
+        m.takerFeeBps = takerFeeBps_;
+        m.maxPositionSize = maxPositionSize_;
+        m.maxOpenInterest = maxOpenInterest_;
+        m.maxAccountNotional = maxAccountNotional_;
     }
 
     function setLiquidationParams(uint256 feeBps, uint256 rewardBps) external onlyRole(ADMIN_ROLE) {
@@ -548,10 +507,6 @@ contract PerpetualSettlement is
         liquidatorRewardBps = rewardBps;
     }
 
-    /**
-     * @notice Set the liquidation-challenge window + bond (VT-16).
-     * @dev Admin (Pioneer deployer-direct). Bounded by the VT-16 constants.
-     */
     function setLiquidationChallengeParams(
         uint256 challengeWindow_,
         uint256 bondBps_
@@ -564,32 +519,55 @@ contract PerpetualSettlement is
         liquidatorBondBps = bondBps_;
     }
 
+    /// @notice Set the mark freshness window and per-round deviation bound.
+    /// @dev Bounds: age in [5 minutes, 24 hours], deviation in [1%, 20%].
+    function setOracleParams(uint256 maxPriceAge_, uint256 maxPriceDeviationBps_)
+        external
+        onlyRole(ADMIN_ROLE)
+    {
+        if (
+            maxPriceAge_ < MIN_PRICE_AGE_BOUND ||
+            maxPriceAge_ > MAX_PRICE_AGE_BOUND ||
+            maxPriceDeviationBps_ < MIN_DEVIATION_BPS_BOUND ||
+            maxPriceDeviationBps_ > MAX_DEVIATION_BPS_BOUND
+        ) revert OracleParamsOutOfBounds();
+        maxPriceAge = maxPriceAge_;
+        maxPriceDeviationBps = maxPriceDeviationBps_;
+    }
+
+    /**
+     * @notice Anchor the first accepted mark for a market.
+     * @dev Must be set before the first {submitMarkPrice}; the first price is
+     *      bounded against this anchor, closing the "first price has no
+     *      deviation bound" gap. It cannot be changed once the first mark has
+     *      been accepted.
+     */
+    function setInitialMarkPrice(bytes32 marketId, uint256 price) external onlyRole(ADMIN_ROLE) {
+        if (!marketExists[marketId]) revert MarketDoesNotExist(marketId);
+        if (price == 0) revert PriceZero(marketId);
+        if (_lastPrice[marketId] != 0) revert InitialPriceAlreadySet(marketId);
+        initialMarkPrice[marketId] = price;
+    }
+
     // -----------------------------------------------------------------------
     // Oracle (ORACLE_ROLE)
     // -----------------------------------------------------------------------
 
     /**
-     * @notice Submit a quorum-signed median mark price (VT-16).
-     * @dev The ORACLE_ROLE holder is the *aggregator*: it computes the
-     *      median of the gateway validator observations off-chain, then
-     *      forwards it together with an M-of-N committee proof. The contract
-     *      verifies the proof via {committeeVerifier} instead of trusting a
-     *      bare number, so no single key can move the mark price.
+     * @notice Submit a quorum-signed median mark price.
+     * @dev FRESHNESS SEMANTICS: {MarkPrice.timestamp} is the block time at
+     *      which the aggregator's submission was accepted. It is **not** the
+     *      time the price was observed off chain. The contract cannot tell
+     *      whether the aggregator re-submitted a stale observation; the real
+     *      freshness guarantee lives in the aggregator and the committee. The
+     *      on-chain check is a liveness tripwire.
      *
-     *      The signed digest is `keccak256(abi.encode(ORACLE_PRICE_DOMAIN,
-     *      address(this), market, price, round))`. `round` MUST be strictly
-     *      greater than the last accepted round (replay protection); the
-     *      off-chain aggregator reads the current round via {getMarkPrice}
-     *      and pins the digest via the verifier's `requestCommitteeSeed`
-     *      before collecting signatures.
-     *
-     *      The first accepted price for a market must also be a valid median
-     *      — there is no single-seeder shortcut, closing the initial-price
-     *      anchor gap.
-     * @param market The market id.
-     * @param price The median (or consensus) price.
-     * @param round Monotonic oracle round (must exceed the current round).
-     * @param proof Committee proof over the digest above.
+     *      The 5% (or {maxPriceDeviationBps}) bound is relative to the last
+     *      accepted round. Consecutive moves compound, so a committee that
+     *      signs a slow walk can move the mark anywhere. That is the stated
+     *      trust assumption: the committee is the oracle. The per-round bound
+     *      stops a single jump; the challenge path (same round, competing
+     *      proof) is the only on-chain check on equivocation.
      */
     function submitMarkPrice(
         bytes32 market,
@@ -601,21 +579,23 @@ contract PerpetualSettlement is
         if (price == 0) revert PriceZero(market);
         if (committeeVerifier == address(0)) revert InvalidCommitteeVerifier();
 
-        MarkPrice storage mp = markPrices[market];
+        PerpetualTypes.MarkPrice storage mp = markPrices[market];
         if (round <= mp.oracleRound) revert StaleOracleRound(round, mp.oracleRound);
+        if (round > mp.oracleRound + MAX_ORACLE_ROUND_STEP) {
+            revert StaleOracleRound(round, mp.oracleRound);
+        }
 
         bytes32 digest = _oracleDigest(market, price, round);
         (bool valid, ) = IBridgeVerifier(committeeVerifier).verify(digest, proof);
         if (!valid) revert OracleProofInvalid(market);
 
         uint256 lastPrice = _lastPrice[market];
-        if (lastPrice > 0) {
-            uint256 deviation = price > lastPrice
-                ? ((price - lastPrice) * BPS_DENOMINATOR) / lastPrice
-                : ((lastPrice - price) * BPS_DENOMINATOR) / lastPrice;
-            if (deviation > maxPriceDeviationBps) {
-                revert PriceDeviationExceedsMax(price, lastPrice, maxPriceDeviationBps);
-            }
+        if (lastPrice == 0) {
+            uint256 anchor = initialMarkPrice[market];
+            if (anchor == 0) revert InitialPriceNotSet(market);
+            _checkDeviation(price, anchor);
+        } else {
+            _checkDeviation(price, lastPrice);
         }
 
         mp.price = price;
@@ -626,23 +606,27 @@ contract PerpetualSettlement is
         emit MarkPriceSubmitted(market, price, round);
     }
 
-    /**
-     * @notice Reconstruct the signed mark-price digest (VT-16).
-     * @dev The digest is `keccak256(abi.encode(ORACLE_PRICE_DOMAIN,
-     *      address(this), market, price, round))`.
-     */
+    function _checkDeviation(uint256 price, uint256 anchor) internal view {
+        uint256 deviation = price > anchor
+            ? ((price - anchor) * BPS_DENOMINATOR) / anchor
+            : ((anchor - price) * BPS_DENOMINATOR) / anchor;
+        if (deviation > maxPriceDeviationBps) {
+            revert PriceDeviationExceedsMax(price, anchor, maxPriceDeviationBps);
+        }
+    }
+
     function _oracleDigest(bytes32 market, uint256 price, uint256 round)
         internal
         view
         returns (bytes32)
     {
         return keccak256(
-            abi.encode(ORACLE_PRICE_DOMAIN, address(this), market, price, round)
+            abi.encode(ORACLE_PRICE_DOMAIN, block.chainid, address(this), market, price, round)
         );
     }
 
     function getMarkPrice(bytes32 market) external view returns (uint256 price, uint256 timestamp, uint256 round) {
-        MarkPrice storage mp = markPrices[market];
+        PerpetualTypes.MarkPrice storage mp = markPrices[market];
         return (mp.price, mp.timestamp, mp.oracleRound);
     }
 
@@ -655,14 +639,16 @@ contract PerpetualSettlement is
 
         collateralToken.safeTransferFrom(_msgSender(), address(this), amount);
 
-        Account storage account = accounts[_msgSender()];
+        PerpetualTypes.Account storage account = accounts[_msgSender()];
         if (account.lastUpdated == 0) {
             account.lastUpdated = block.timestamp;
             emit AccountCreated(_msgSender());
         }
 
         account.totalCollateral += amount;
+        totalTraderCollateral += amount;
         _recalculateAccount(_msgSender());
+        _assertSolvent();
 
         emit MarginDeposited(_msgSender(), amount, account.totalCollateral);
     }
@@ -670,34 +656,29 @@ contract PerpetualSettlement is
     function withdrawMargin(uint256 amount) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
 
-        Account storage account = accounts[_msgSender()];
+        PerpetualTypes.Account storage account = accounts[_msgSender()];
         if (account.lastUpdated == 0) revert AccountNotFound(_msgSender());
         if (_liquidationLockCount[_msgSender()] > 0) revert AccountLiquidationLocked(_msgSender());
 
-        // 🛑 Refresh BEFORE the solvency check. `unrealizedPnL` and
-        // `maintenanceMarginRequired` are only updated by this function, and
-        // `submitMarkPrice` does not touch accounts, so reading them first
-        // let a trader whose position had moved against them withdraw as if
-        // flat and push the deficit onto the insurance fund (audit HIGH-1).
+        // Refresh BEFORE the solvency check: stored PnL is stale after a mark
+        // move (audit HIGH-1).
         _recalculateAccount(_msgSender());
 
         uint256 minRequired = _calculateMinimumCollateral(_msgSender());
         if (account.totalCollateral < amount) revert InsufficientCollateral(amount, account.totalCollateral);
 
         uint256 remainingCollateral = account.totalCollateral - amount;
-        // A 2% buffer over the minimum keeps the account above the point where
-        // the liquidation fee + reward (100 bps of notional) would exceed the
-        // trader's equity and fall on the insurance fund. Equality with the
-        // bare maintenance requirement (healthFactor == 1.0000) is not enough.
         uint256 required = (minRequired * (BPS_DENOMINATOR + WITHDRAWAL_HEALTH_BUFFER_BPS)) / BPS_DENOMINATOR;
         if (account.maintenanceMarginRequired > 0 && remainingCollateral < required) {
             revert InsufficientCollateral(required, remainingCollateral);
         }
 
         account.totalCollateral = remainingCollateral;
+        totalTraderCollateral -= amount;
         _recalculateAccount(_msgSender());
 
         collateralToken.safeTransfer(_msgSender(), amount);
+        _assertSolvent();
 
         emit MarginWithdrawn(_msgSender(), amount, account.totalCollateral);
     }
@@ -708,12 +689,9 @@ contract PerpetualSettlement is
 
     /**
      * @notice Open a position at the oracle mark price.
-     * @dev `entryPrice` remains part of the ABI and of the EIP-712
-     *      `OpenPosition` struct so existing clients keep producing valid
-     *      signatures, but it is **non-authoritative**: the executed entry
-     *      price is always `markPrices[market].price` (see {_openPosition}).
-     *      A trader can no longer choose the price that sizes their notional
-     *      and initial margin.
+     * @dev `entryPrice` is the trader's acceptable price, not the executed
+     *      price. A long fills only at or below it; a short only at or above
+     *      it. The executed price is always `markPrices[market].price`.
      */
     function openPosition(
         bytes32 market,
@@ -743,22 +721,11 @@ contract PerpetualSettlement is
                 nonce
             )
         );
-        bytes32 digest = _hashTypedDataV4(structHash);
-        address signer = ECDSA.recover(digest, signature);
-        if (signer != trader) revert InvalidSignature();
+        _verifySignature(trader, structHash, signature);
 
         _openPosition(trader, market, side, size, entryPrice, leverage);
     }
 
-    /**
-     * @notice Close a position at the oracle mark price.
-     * @dev `exitPrice` remains part of the ABI and of the EIP-712
-     *      `ClosePosition` struct so existing clients keep producing valid
-     *      signatures, but it is **non-authoritative**: the executed exit
-     *      price is always `markPrices[position.market].price` (see
-     *      {_closePosition}). A trader can no longer credit their account
-     *      with a self-signed P&L.
-     */
     function closePosition(
         bytes32 positionId,
         uint256 exitPrice,
@@ -781,9 +748,7 @@ contract PerpetualSettlement is
                 nonce
             )
         );
-        bytes32 digest = _hashTypedDataV4(structHash);
-        address signer = ECDSA.recover(digest, signature);
-        if (signer != trader) revert InvalidSignature();
+        _verifySignature(trader, structHash, signature);
 
         _closePosition(trader, positionId, exitPrice);
     }
@@ -810,19 +775,19 @@ contract PerpetualSettlement is
                 nonce
             )
         );
-        bytes32 digest = _hashTypedDataV4(structHash);
-        address signer = ECDSA.recover(digest, signature);
-        if (signer != trader) revert InvalidSignature();
+        _verifySignature(trader, structHash, signature);
 
-        Position storage position = positions[positionId];
+        PerpetualTypes.Position storage position = positions[positionId];
         if (position.trader != trader) revert PositionNotFound(positionId);
         if (_liquidationLockCount[trader] > 0) revert AccountLiquidationLocked(trader);
 
         collateralToken.safeTransferFrom(trader, address(this), amount);
 
-        Account storage account = accounts[trader];
+        PerpetualTypes.Account storage account = accounts[trader];
         account.totalCollateral += amount;
+        totalTraderCollateral += amount;
         _recalculateAccount(trader);
+        _assertSolvent();
 
         emit MarginDeposited(trader, amount, account.totalCollateral);
     }
@@ -830,37 +795,24 @@ contract PerpetualSettlement is
     // -----------------------------------------------------------------------
     // Liquidation (LIQUIDATOR_ROLE)
     // -----------------------------------------------------------------------
-    //
-    // VT-16 security model: the M-of-N committee proof on {submitMarkPrice}
-    // means no single key can move the mark price. The remaining trust
-    // assumption is OFF-CHAIN policy: the gateway validators must sign the
-    // median of their OWN observations (not the aggregator's number) and must
-    // be willing to re-sign a round's true median when a challenger requests
-    // it — otherwise {challengeLiquidation} has no competing signature to
-    // verify against. The oracle signers' own OmniCore stake is slashable for
-    // signing an outlier (equivocation) via the L1 AttestationFraudHandler
-    // (VT-09). A liquidator's bond is slashed whenever the mark price is
-    // proven an outlier, even if the liquidator itself was not at fault — the
-    // bond is the liquidator's skin-in-the-game against using a bad price.
 
     /**
-     * @notice Open a PROVISIONAL liquidation (VT-16).
+     * @notice Open a PROVISIONAL liquidation.
      * @dev The liquidation is not applied yet — it stays challengeable for
-     *      {liquidationChallengeWindow}. The liquidator posts a bond of
-     *      `liquidatorBondBps` of the liquidation value, escrowed here and
-     *      returned on {finalizeLiquidation} or slashed on an upheld
-     *      {challengeLiquidation}. While provisional, the position (and the
-     *      trader's account) is locked against trader-initiated moves.
-     * @param positionId The position to liquidate.
+     *      {liquidationChallengeWindow}. The liquidator posts a bond.
+     *
+     *      A stale mark does NOT block liquidation: an outage must not let bad
+     *      debt accrue. Settlement uses the last accepted mark and emits
+     *      {StaleSettlement}. Opens and closes remain blocked while stale.
      */
     function liquidatePosition(bytes32 positionId) external nonReentrant whenNotPaused onlyRole(LIQUIDATOR_ROLE) {
         if (_liquidationActive(positionId)) revert LiquidationPending(positionId);
 
-        Position storage position = positions[positionId];
+        PerpetualTypes.Position storage position = positions[positionId];
         if (position.size == 0) revert PositionNotFound(positionId);
         if (position.trader == _msgSender()) revert CannotLiquidateOwnPosition();
 
-        Account storage account = accounts[position.trader];
+        PerpetualTypes.Account storage account = accounts[position.trader];
         if (account.lastUpdated == 0) revert AccountNotFound(position.trader);
 
         _recalculateAccount(position.trader);
@@ -869,10 +821,10 @@ contract PerpetualSettlement is
             revert PositionNotLiquidatable(positionId, account.healthFactor);
         }
 
-        MarkPrice storage mp = markPrices[position.market];
+        PerpetualTypes.MarkPrice storage mp = markPrices[position.market];
         if (mp.price == 0) revert PriceZero(position.market);
-        if (block.timestamp > mp.timestamp + maxPriceAge) revert PriceStale(position.market, mp.timestamp);
 
+        bool stale = block.timestamp > mp.timestamp + maxPriceAge;
         uint256 markPrice = mp.price;
         uint256 markRound = mp.oracleRound;
 
@@ -902,10 +854,9 @@ contract PerpetualSettlement is
         uint256 liquidatorReward = (positionValue * liquidatorRewardBps) / BPS_DENOMINATOR;
         uint256 insuranceFee = (positionValue * liquidationFeeBps) / BPS_DENOMINATOR;
         uint256 bond = (positionValue * liquidatorBondBps) / BPS_DENOMINATOR;
+        if (bond == 0) revert ZeroAmount();
 
-        // Effects before interactions: record the provisional liquidation and
-        // lock the account, then escrow the bond.
-        ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
         liq.positionId = positionId;
         liq.liquidator = _msgSender();
         liq.market = position.market;
@@ -920,6 +871,7 @@ contract PerpetualSettlement is
         liq.realizedPnl = realizedPnl;
         liq.finalized = false;
         liq.reversed = false;
+        liq.cancelled = false;
         liq.pausedAccumAtRaise = _pausedSecondsNow();
         liq.windowAtRaise = liquidationChallengeWindow;
 
@@ -927,29 +879,49 @@ contract PerpetualSettlement is
 
         if (bond > 0) {
             collateralToken.safeTransferFrom(_msgSender(), address(this), bond);
+            totalBondEscrowed += bond;
         }
 
+        _assertSolvent();
         emit LiquidationProvisional(positionId, _msgSender(), bond, block.timestamp);
+        if (stale) emit StaleSettlement(positionId, markPrice, mp.timestamp);
     }
 
     /**
-     * @notice Apply an unchallenged provisional liquidation (VT-16).
-     * @dev Permissionless. Callable only after {liquidationChallengeWindow}
-     *      has elapsed since {liquidatePosition}. Applies the snapshot
-     *      (position reduction/removal, collateral adjustment, insurance fee,
-     *      reward) and returns the liquidator's bond.
-     * @param positionId The position to finalize.
+     * @notice Apply, cancel on recovery, or cancel on expiry a provisional
+     *         liquidation. Permissionless.
+     * @dev Three outcomes:
+     *      1. The account is healthy at the current mark -> cancel, return the
+     *         bond to the liquidator, no fee. (MEDIUM-3.)
+     *      2. The finalize deadline + grace has passed -> anyone may cancel;
+     *         bond returned, position liquidatable again at the fresh mark.
+     *      3. Still unhealthy and inside the grace -> apply the snapshot.
+     *      The raise-time price is preserved for outcome 3; re-pricing at
+     *      finalize would make the challenge window meaningless.
      */
     function finalizeLiquidation(bytes32 positionId) external nonReentrant whenNotPaused {
-        ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
-        if (liq.raisedAt == 0 || liq.finalized || liq.reversed) {
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        if (liq.raisedAt == 0 || liq.finalized || liq.reversed || liq.cancelled) {
             revert LiquidationNotFound(positionId);
         }
         if (block.timestamp < _challengeDeadline(liq)) {
             revert LiquidationNotFinalizable(positionId, liq.raisedAt);
         }
+        if (positions[positionId].size == 0) revert PositionNotFound(positionId);
 
         address trader = positions[positionId].trader;
+        _recalculateAccount(trader);
+
+        if (accounts[trader].healthFactor >= HEALTH_PRECISION) {
+            _cancelLiquidation(liq, positionId, trader, true);
+            return;
+        }
+
+        if (block.timestamp > _challengeDeadline(liq) + FINALIZE_GRACE) {
+            _cancelLiquidation(liq, positionId, trader, false);
+            return;
+        }
+
         address liquidator = liq.liquidator;
         uint256 bond = liq.bond;
         uint256 liquidatedSize = liq.liquidatedSize;
@@ -958,41 +930,55 @@ contract PerpetualSettlement is
 
         liq.finalized = true;
         _liquidationLockCount[trader]--;
-
-        _applyLiquidation(positionId, liq);
-
         if (bond > 0) {
+            totalBondEscrowed -= bond;
             collateralToken.safeTransfer(liquidator, bond);
         }
+
+        _applyLiquidation(positionId, liq);
+        _assertSolvent();
 
         emit PositionLiquidated(positionId, trader, liquidator, liquidatedSize, remainingSize, realizedPnl);
         emit LiquidationFinalized(positionId, liquidator);
     }
 
+    /// @dev Shared cancel path: unlock, return the bond, mark cancelled.
+    function _cancelLiquidation(
+        PerpetualTypes.ProvisionalLiquidation storage liq,
+        bytes32 positionId,
+        address trader,
+        bool onRecovery
+    ) internal {
+        address liquidator = liq.liquidator;
+        uint256 bond = liq.bond;
+        liq.cancelled = true;
+        _liquidationLockCount[trader]--;
+        if (bond > 0) {
+            totalBondEscrowed -= bond;
+            collateralToken.safeTransfer(liquidator, bond);
+        }
+        _assertSolvent();
+        if (onRecovery) {
+            emit LiquidationCancelledOnRecovery(positionId, liquidator, bond);
+        } else {
+            emit LiquidationCancelledExpired(positionId, _msgSender(), liquidator, bond);
+        }
+    }
+
     /**
      * @notice Challenge a provisional liquidation with proof that the mark
-     *         price used was an outlier (VT-16).
-     * @dev Permissionless, within the challenge window. The challenger
-     *      submits a valid committee proof over a competing price for the
-     *      SAME oracle round the liquidation used. If that honest price
-     *      deviates from the liquidation's mark price by more than
-     *      {maxPriceDeviationBps}, the committee equivocated on that round —
-     *      the liquidation is reversed and the liquidator's bond is slashed
-     *      to the challenger. A challenge that fails the deviation test is
-     *      rejected (no slashing).
-     * @param positionId The provisional liquidation to challenge.
-     * @param honestPrice The honest median price for the same round.
-     * @param honestRound The oracle round (must equal the liquidation's mark round).
-     * @param proof Committee proof over `(market, honestPrice, honestRound)`.
+     *         price used was an outlier.
+     * @dev Permissionless and deliberately NOT pause-gated: a pauser must not
+     *      be able to block the challenge path.
      */
     function challengeLiquidation(
         bytes32 positionId,
         uint256 honestPrice,
         uint256 honestRound,
         bytes calldata proof
-    ) external nonReentrant whenNotPaused {
-        ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
-        if (liq.raisedAt == 0 || liq.finalized || liq.reversed) {
+    ) external nonReentrant {
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        if (liq.raisedAt == 0 || liq.finalized || liq.reversed || liq.cancelled) {
             revert LiquidationNotFound(positionId);
         }
         if (block.timestamp >= _challengeDeadline(liq)) {
@@ -1008,109 +994,102 @@ contract PerpetualSettlement is
         uint256 deviation = honestPrice > markPrice
             ? ((honestPrice - markPrice) * BPS_DENOMINATOR) / markPrice
             : ((markPrice - honestPrice) * BPS_DENOMINATOR) / markPrice;
-        // Strict `<` (not `<=`): a deviation of exactly `maxPriceDeviationBps`
-        // is still an outlier and must be challengeable, otherwise a mark
-        // pushed to exactly the breaker bound is unreversible.
-        if (deviation < maxPriceDeviationBps) revert ChallengeRejected(positionId);
+        if (deviation < CHALLENGE_DEVIATION_BPS) revert ChallengeRejected(positionId);
 
         address trader = positions[positionId].trader;
         uint256 bond = liq.bond;
-
         liq.reversed = true;
         _liquidationLockCount[trader]--;
-
         if (bond > 0) {
+            totalBondEscrowed -= bond;
             collateralToken.safeTransfer(_msgSender(), bond);
         }
+        _assertSolvent();
 
         emit LiquidationChallenged(positionId, _msgSender(), bond);
     }
 
-    /**
-     * @notice Deadline for challenging (and for finalizing) a provisional
-     *         liquidation.
-     * @dev Uses the window snapshotted at raise plus the paused time since.
-     *      Off-chain keepers MUST read this instead of recomputing it, or they
-     *      send a reverting finalize every tick while the window is extended.
-     * @param positionId The position under provisional liquidation.
-     * @return The timestamp at which challenge closes and finalize opens.
-     */
+    /// @notice Deadline at which the challenge window closes and finalize opens.
     function challengeDeadline(bytes32 positionId) external view returns (uint256) {
-        ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
         if (liq.raisedAt == 0) return 0;
         return _challengeDeadline(liq);
     }
 
-    /**
-     * @notice Whether a position has an active provisional liquidation.
-     */
+    /// @notice Read the parts of a provisional liquidation an operator needs.
+    /// @dev The full record is private to keep the deployed bytecode under the
+    ///      EIP-170 limit; the omitted fields are internal accounting values.
+    function getProvisionalLiquidation(bytes32 positionId)
+        external
+        view
+        returns (
+            address liquidator,
+            uint256 markPrice,
+            uint256 markRound,
+            uint256 bond,
+            uint256 raisedAt,
+            uint256 liquidatedSize,
+            uint256 remainingSize,
+            uint256 reward,
+            uint256 insuranceFee,
+            int256 realizedPnl,
+            bool finalized,
+            bool reversed,
+            bool cancelled
+        )
+    {
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        return (
+            liq.liquidator,
+            liq.markPrice,
+            liq.markRound,
+            liq.bond,
+            liq.raisedAt,
+            liq.liquidatedSize,
+            liq.remainingSize,
+            liq.reward,
+            liq.insuranceFee,
+            liq.realizedPnl,
+            liq.finalized,
+            liq.reversed,
+            liq.cancelled
+        );
+    }
+
+    /// @notice Deadline after which anyone may cancel an un-finalized liquidation.
+    function finalizeDeadline(bytes32 positionId) external view returns (uint256) {
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        if (liq.raisedAt == 0 || liq.finalized || liq.reversed || liq.cancelled) return 0;
+        return _challengeDeadline(liq) + FINALIZE_GRACE;
+    }
+
     function _liquidationActive(bytes32 positionId) internal view returns (bool) {
-        ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
-        return liq.raisedAt != 0 && !liq.finalized && !liq.reversed;
+        PerpetualTypes.ProvisionalLiquidation storage liq = provisionalLiquidations[positionId];
+        return liq.raisedAt != 0 && !liq.finalized && !liq.reversed && !liq.cancelled;
     }
 
     /**
-     * @notice Apply a finalized liquidation snapshot (VT-16).
-     * @dev Mirrors the pre-VT-16 {liquidatePosition} mutation, driven by the
-     *      stored snapshot values. Shortfall is recomputed against the
-     *      CURRENT collateral (the account may have received deposits during
-     *      the window), but the reward/insurance-fee/realized-PnL figures are
-     *      the snapshot taken at liquidation time.
+     * @notice Apply a finalized liquidation snapshot.
+     * @dev The body lives in {PerpetualAccounting} to keep this contract under
+     *      the EIP-170 limit. Realised PnL is settled against the insurance
+     *      fund; the reward is paid from the trader's collateral, capped.
      */
-    function _applyLiquidation(bytes32 positionId, ProvisionalLiquidation storage liq) internal {
-        Position storage position = positions[positionId];
-        Account storage account = accounts[position.trader];
-
-        uint256 remainingSize = liq.remainingSize;
-        uint256 markPrice = liq.markPrice;
-
-        if (remainingSize > 0) {
-            uint256 reductionRatio = (remainingSize * BPS_DENOMINATOR) / position.size;
-            position.size = remainingSize;
-            position.notionalValue = (position.notionalValue * reductionRatio) / BPS_DENOMINATOR;
-            position.initialMargin = (position.initialMargin * reductionRatio) / BPS_DENOMINATOR;
-            position.maintenanceMargin = (position.maintenanceMargin * reductionRatio) / BPS_DENOMINATOR;
-            position.lastUpdated = block.timestamp;
-            position.unrealizedPnL = _calculatePnL(
-                position.side,
-                remainingSize,
-                position.entryPrice,
-                markPrice
+    function _applyLiquidation(bytes32 positionId, PerpetualTypes.ProvisionalLiquidation storage liq) internal {
+        (uint256 removedOpenInterest, uint256 credited, uint256 debited) =
+            PerpetualAccounting.applyLiquidation(
+                accounts,
+                userPositions,
+                positions,
+                markPrices,
+                openInterest,
+                insuranceFund,
+                collateralToken,
+                positionId,
+                liq
             );
-        } else {
-            _removePosition(positionId, position.trader);
-        }
-
-        // RT-01 (VT-16.1): debit the liquidation insurance fee from the trader's
-        // collateral so the `insuranceFund.balance +=` credit below is backed by
-        // real tokens. Pre-fix the fee was credited without a debit (phantom
-        // credit), letting the fund's books outgrow its real backing over time.
-        int256 newCollateral =
-            int256(account.totalCollateral) + liq.realizedPnl -
-            int256(liq.insuranceFee);
-
-        if (newCollateral < 0) {
-            _coverShortfall(positionId, uint256(-newCollateral));
-            account.totalCollateral = 0;
-        } else {
-            account.totalCollateral = uint256(newCollateral);
-        }
-
-        insuranceFund.balance += liq.insuranceFee;
-        insuranceFund.totalContributions += liq.insuranceFee;
-
-        // RT-02 (VT-16.1): the liquidator reward is paid ONLY from the trader's
-        // remaining collateral. Pre-fix a zero-equity position fell through to
-        // the insurance fund, letting a LIQUIDATOR_ROLE holder repeatedly
-        // extract the value-proportional reward from the backstop.
-        uint256 liquidatorReward = liq.reward;
-        address liquidator = liq.liquidator;
-        if (liquidatorReward > 0 && account.totalCollateral >= liquidatorReward) {
-            account.totalCollateral -= liquidatorReward;
-            collateralToken.safeTransfer(liquidator, liquidatorReward);
-        }
-
-        _recalculateAccount(position.trader);
+        if (removedOpenInterest > 0) totalOpenInterest -= removedOpenInterest;
+        totalTraderCollateral += credited;
+        totalTraderCollateral -= debited;
     }
 
     // -----------------------------------------------------------------------
@@ -1122,6 +1101,7 @@ contract PerpetualSettlement is
         collateralToken.safeTransferFrom(_msgSender(), address(this), amount);
         insuranceFund.balance += amount;
         insuranceFund.totalContributions += amount;
+        _assertSolvent();
         emit InsuranceContributed(amount, insuranceFund.balance);
     }
 
@@ -1129,8 +1109,14 @@ contract PerpetualSettlement is
         if (amount == 0) revert ZeroAmount();
         if (insuranceTreasury == address(0)) revert InsuranceTreasuryNotSet();
         if (amount > insuranceFund.balance) revert NotEnoughInsuranceFund(amount, insuranceFund.balance);
-        insuranceFund.balance -= amount;
+        uint256 remaining = insuranceFund.balance - amount;
+        if (totalOpenInterest > 0) {
+            uint256 required = (totalOpenInterest * coverageRatioBps) / BPS_DENOMINATOR;
+            if (remaining < required) revert InsufficientInsuranceCoverage(required, remaining);
+        }
+        insuranceFund.balance = remaining;
         collateralToken.safeTransfer(insuranceTreasury, amount);
+        _assertSolvent();
         emit InsuranceWithdrawn(_msgSender(), amount, insuranceFund.balance);
     }
 
@@ -1138,45 +1124,25 @@ contract PerpetualSettlement is
     // Pause
     // -----------------------------------------------------------------------
 
-    /// @notice Halt every `whenNotPaused` entry point.
-    /// @dev PAUSER_ROLE (operational break-glass) or ADMIN_ROLE (governance).
-    ///      A PAUSER_ROLE holder cannot resume trading — {unpause} needs
-    ///      UNPAUSER_ROLE *after a delay*, so a compromised pauser key can
-    ///      only stop the book, never restart it.
     function pause() external {
-        // PAUSER_ROLE, or ADMIN_ROLE as the governance fallback. `_checkRole`
-        // reuses the AccessControl revert path already present in this
-        // contract instead of adding a second error ABI (the implementation
-        // must stay under the 24,576-byte EIP-170 limit).
         if (!hasRole(PAUSER_ROLE, _msgSender())) {
             _checkRole(ADMIN_ROLE);
         }
-        // Every pause restarts the unpause window: a request recorded while
-        // the book was open must not turn into an instant unpause later.
         delete unpauseEligibleAt;
-        // Record when the pause began so challenge windows can be extended by
-        // exactly the time trading was halted.
         if (pauseStartedAt == 0) pauseStartedAt = block.timestamp;
         _pause();
     }
 
-    /// @notice Start the delayed-unpause clock. UNPAUSER_ROLE only.
-    /// @dev Records `unpauseEligibleAt = now + unpauseDelay`. {unpause} by an
-    ///      UNPAUSER_ROLE holder reverts until that instant, leaving ADMIN_ROLE
-    ///      the whole window to {cancelUnpause}.
     function requestUnpause() external onlyRole(UNPAUSER_ROLE) {
         unpauseEligibleAt = block.timestamp + unpauseDelay;
         emit UnpauseRequested(_msgSender(), unpauseEligibleAt);
     }
 
-    /// @notice Cancel a pending unpause request. ADMIN_ROLE only.
     function cancelUnpause() external onlyRole(ADMIN_ROLE) {
         delete unpauseEligibleAt;
         emit UnpauseCancelled(_msgSender());
     }
 
-    /// @notice Adjust the unpause delay. ADMIN_ROLE only, bounded.
-    /// @param delay New delay in seconds, within [5 minutes, 7 days].
     function setUnpauseDelay(uint256 delay) external onlyRole(ADMIN_ROLE) {
         if (delay < MIN_UNPAUSE_DELAY || delay > MAX_UNPAUSE_DELAY) {
             revert UnpauseDelayOutOfBounds(delay);
@@ -1184,10 +1150,6 @@ contract PerpetualSettlement is
         unpauseDelay = delay;
     }
 
-    /// @notice Resume trading.
-    /// @dev Two paths: ADMIN_ROLE resumes immediately (governance escape
-    ///      hatch), UNPAUSER_ROLE resumes only after its {requestUnpause} has
-    ///      aged past {unpauseDelay}. PAUSER_ROLE can never resume.
     function unpause() external {
         if (hasRole(ADMIN_ROLE, _msgSender())) {
             delete unpauseEligibleAt;
@@ -1204,7 +1166,6 @@ contract PerpetualSettlement is
         _unpause();
     }
 
-    /// @dev Fold the elapsed pause into the accumulator exactly once.
     function _recordUnpaused() internal {
         if (pauseStartedAt != 0) {
             pausedTimeAccumulated += block.timestamp - pauseStartedAt;
@@ -1212,14 +1173,11 @@ contract PerpetualSettlement is
         }
     }
 
-    /// @dev Total paused seconds up to `now`, including a pause still running.
     function _pausedSecondsNow() internal view returns (uint256) {
         return pausedTimeAccumulated + (pauseStartedAt != 0 ? block.timestamp - pauseStartedAt : 0);
     }
 
-    /// @dev Deadline for raising or challenging a provisional liquidation,
-    ///      excluding time the book spent paused after it was raised.
-    function _challengeDeadline(ProvisionalLiquidation storage liq) internal view returns (uint256) {
+    function _challengeDeadline(PerpetualTypes.ProvisionalLiquidation storage liq) internal view returns (uint256) {
         return liq.raisedAt + liq.windowAtRaise + (_pausedSecondsNow() - liq.pausedAccumAtRaise);
     }
 
@@ -1227,11 +1185,11 @@ contract PerpetualSettlement is
     // Views
     // -----------------------------------------------------------------------
 
-    function getAccount(address trader) external view returns (Account memory) {
+    function getAccount(address trader) external view returns (PerpetualTypes.Account memory) {
         return accounts[trader];
     }
 
-    function getPosition(bytes32 positionId) external view returns (Position memory) {
+    function getPosition(bytes32 positionId) external view returns (PerpetualTypes.Position memory) {
         return positions[positionId];
     }
 
@@ -1243,40 +1201,14 @@ contract PerpetualSettlement is
         return marketList.length;
     }
 
-    function getInsuranceFund() external view returns (InsuranceFundState memory) {
+    function getInsuranceFund() external view returns (PerpetualTypes.InsuranceFundState memory) {
         return insuranceFund;
     }
 
     function isLiquidatable(address trader) external view returns (bool) {
-        Account storage account = accounts[trader];
+        PerpetualTypes.Account storage account = accounts[trader];
         if (account.lastUpdated == 0) return false;
         return account.healthFactor < HEALTH_PRECISION;
-    }
-
-    /**
-     * @notice Liquidatable positions of the caller.
-     * @dev Every entry of `userPositions[_msgSender()]` belongs to the caller,
-     *      so the result is the caller's address repeated once per liquidatable
-     *      position. Two passes (count, then fill) replace the previous
-     *      `assembly { mstore(array, found) }` truncation: same result, but the
-     *      inline assembly cost ~1.5 KB of viaIR codegen and pushed this
-     *      implementation over the 24,576-byte EIP-170 limit.
-     */
-    function getLiquidatableAccounts() external view returns (address[] memory) {
-        address trader = _msgSender();
-        bytes32[] storage userPos = userPositions[trader];
-        uint256 n = userPos.length;
-        uint256 found;
-        if (accounts[trader].healthFactor < HEALTH_PRECISION) {
-            for (uint256 i = 0; i < n; i++) {
-                if (positions[userPos[i]].size != 0) found++;
-            }
-        }
-        address[] memory liquidatable = new address[](found);
-        for (uint256 i = 0; i < found; i++) {
-            liquidatable[i] = trader;
-        }
-        return liquidatable;
     }
 
     // -----------------------------------------------------------------------
@@ -1288,18 +1220,15 @@ contract PerpetualSettlement is
         bytes32 market,
         uint8 side,
         uint256 size,
-        uint256 _entryPrice,
+        uint256 acceptablePrice,
         uint256 leverage
     ) internal {
         if (_liquidationLockCount[trader] > 0) revert AccountLiquidationLocked(trader);
         if (!marketExists[market]) revert MarketDoesNotExist(market);
         MarketConfig storage marketCfg = markets[market];
         if (!marketCfg.active) revert MarketNotActive(market);
-        // VT-16: a position can only open once a valid committee-signed median
-        // exists for the market — no single seeder, no first-price anchor gap.
-        // The mark is the ONLY authoritative price for the open: `_entryPrice`
-        // is still signed by the trader (ABI compatibility) but is ignored.
-        MarkPrice storage mp = markPrices[market];
+
+        PerpetualTypes.MarkPrice storage mp = markPrices[market];
         uint256 entryPrice = mp.price;
         if (entryPrice == 0) revert PriceZero(market);
         if (block.timestamp > mp.timestamp + maxPriceAge) revert PriceStale(market, mp.timestamp);
@@ -1308,14 +1237,17 @@ contract PerpetualSettlement is
         if (size < minPositionSize) revert PositionSizeTooSmall(size, minPositionSize);
         if (leverage == 0 || leverage > marketCfg.maxLeverage) revert LeverageExceedsMax(leverage, marketCfg.maxLeverage);
         if (size > marketCfg.maxPositionSize) revert PositionSizeExceedsMax(size, marketCfg.maxPositionSize);
+        if (acceptablePrice == 0) revert InvalidAcceptablePrice();
+        // Long fills at or below the acceptable price; short at or above it.
+        if (side == 0 ? entryPrice > acceptablePrice : entryPrice < acceptablePrice) {
+            revert AcceptablePriceNotMet(entryPrice, acceptablePrice);
+        }
 
-        Account storage account = accounts[trader];
+        PerpetualTypes.Account storage account = accounts[trader];
         if (account.lastUpdated == 0) {
             account.lastUpdated = block.timestamp;
             emit AccountCreated(trader);
         }
-        // Every accounting/liquidation path walks this array; an unbounded
-        // count makes an underwater account unliquidatable (audit HIGH-2).
         if (account.positionCount >= MAX_POSITIONS_PER_ACCOUNT) {
             revert TooManyPositions(trader, MAX_POSITIONS_PER_ACCOUNT);
         }
@@ -1326,18 +1258,42 @@ contract PerpetualSettlement is
         uint256 initialMargin = leverageMargin > floorMargin ? leverageMargin : floorMargin;
         uint256 maintenanceMargin = (notionalValue * marketCfg.maintenanceMarginBps) / BPS_DENOMINATOR;
 
-        // A position whose notional rounds down to zero would require zero
-        // margin, so an unfunded account could open it and later realise P&L
-        // on it. Refuse it explicitly, independent of the price source.
         if (initialMargin == 0) revert ZeroInitialMargin();
 
-        if (account.totalCollateral < initialMargin) {
-            revert InsufficientMargin(initialMargin, account.totalCollateral);
+        // Refresh before the gate: `totalCollateral` is the deposit, not free
+        // equity. Without this, one deposit backs many positions each at the
+        // per-position margin limit, and an already-underwater account can
+        // keep opening.
+        _recalculateAccount(trader);
+        if (account.positionCount > 0 && account.healthFactor < HEALTH_PRECISION) {
+            revert AccountUnhealthy(trader, account.healthFactor);
+        }
+
+        uint256 fee = (notionalValue * marketCfg.takerFeeBps) / BPS_DENOMINATOR;
+        uint256 requiredCollateral = initialMargin + fee;
+        uint256 freeMargin = account.availableMargin;
+        if (freeMargin < requiredCollateral) {
+            revert InsufficientMargin(requiredCollateral, freeMargin);
+        }
+
+        uint256 wouldBeAccountNotional = account.totalNotional + notionalValue;
+        if (wouldBeAccountNotional > marketCfg.maxAccountNotional) {
+            revert AccountNotionalCapExceeded(trader, wouldBeAccountNotional, marketCfg.maxAccountNotional);
+        }
+        uint256 wouldBeOpenInterest = openInterest[market] + notionalValue;
+        if (wouldBeOpenInterest > marketCfg.maxOpenInterest) {
+            revert OpenInterestCapExceeded(market, wouldBeOpenInterest, marketCfg.maxOpenInterest);
+        }
+        if (coverageRatioBps > 0) {
+            uint256 requiredCoverage = (wouldBeOpenInterest * coverageRatioBps) / BPS_DENOMINATOR;
+            if (requiredCoverage > insuranceFund.balance) {
+                revert InsufficientInsuranceCoverage(requiredCoverage, insuranceFund.balance);
+            }
         }
 
         bytes32 positionId = keccak256(abi.encode(trader, market, side, block.timestamp, block.number, userNonces[trader]));
 
-        positions[positionId] = Position({
+        positions[positionId] = PerpetualTypes.Position({
             market: market,
             trader: trader,
             side: side,
@@ -1353,71 +1309,68 @@ contract PerpetualSettlement is
         });
 
         userPositions[trader].push(positionId);
+        openInterest[market] += notionalValue;
+        totalOpenInterest += notionalValue;
 
         account.usedMargin += initialMargin;
         account.maintenanceMarginRequired += maintenanceMargin;
         account.totalNotional += notionalValue;
         account.positionCount++;
 
+        if (fee > 0) {
+            _chargeFee(trader, positionId, fee, true);
+        }
+
         _recalculateAccount(trader);
+        _assertSolvent();
 
         emit PositionOpened(positionId, trader, market, side, size, entryPrice, leverage);
     }
 
-    function _closePosition(address trader, bytes32 positionId, uint256 _exitPrice) internal {
+    function _closePosition(address trader, bytes32 positionId, uint256 acceptablePrice) internal {
         if (_liquidationLockCount[trader] > 0) revert AccountLiquidationLocked(trader);
-        Position storage position = positions[positionId];
+        PerpetualTypes.Position storage position = positions[positionId];
         if (position.size == 0) revert PositionNotFound(positionId);
         if (position.trader != trader) revert PositionNotFound(positionId);
 
-        // The mark is the only authoritative exit price. `_exitPrice` is still
-        // signed by the trader (ABI compatibility) but is ignored, so a trader
-        // cannot credit their account with a self-signed P&L.
-        MarkPrice storage mp = markPrices[position.market];
+        PerpetualTypes.MarkPrice storage mp = markPrices[position.market];
         uint256 exitPrice = mp.price;
         if (exitPrice == 0) revert PriceZero(position.market);
         if (block.timestamp > mp.timestamp + maxPriceAge) revert PriceStale(position.market, mp.timestamp);
+        if (acceptablePrice == 0) revert InvalidAcceptablePrice();
+        // Long close sells at or above the acceptable price; short close buys
+        // back at or below it.
+        if (position.side == 0 ? exitPrice < acceptablePrice : exitPrice > acceptablePrice) {
+            revert AcceptablePriceNotMet(exitPrice, acceptablePrice);
+        }
 
         int256 realizedPnl = _calculatePnL(position.side, position.size, position.entryPrice, exitPrice);
+        uint256 fee = (position.notionalValue * markets[position.market].takerFeeBps) / BPS_DENOMINATOR;
 
-        Account storage account = accounts[trader];
+        PerpetualTypes.Account storage account = accounts[trader];
         if (realizedPnl >= 0) {
-            account.totalCollateral += uint256(realizedPnl);
+            _creditProfit(positionId, account, uint256(realizedPnl));
         } else {
-            uint256 loss = uint256(-realizedPnl);
-            if (loss > account.totalCollateral) {
-                account.totalCollateral = 0;
-            } else {
-                account.totalCollateral -= loss;
-            }
+            _debitLoss(positionId, account, uint256(-realizedPnl));
+        }
+        if (fee > 0) {
+            _chargeFee(trader, positionId, fee, false);
         }
 
         _removePosition(positionId, trader);
         _recalculateAccount(trader);
+        _assertSolvent();
 
         emit PositionClosed(positionId, trader, realizedPnl, exitPrice);
     }
 
     function _removePosition(bytes32 positionId, address trader) internal {
-        Position storage position = positions[positionId];
-        Account storage account = accounts[trader];
-
-        account.usedMargin -= position.initialMargin;
-        account.maintenanceMarginRequired -= position.maintenanceMargin;
-        account.totalNotional -= position.notionalValue;
-        if (account.positionCount > 0) {
-            account.positionCount--;
-        }
-
-        delete positions[positionId];
-
-        bytes32[] storage userPos = userPositions[trader];
-        for (uint256 i = 0; i < userPos.length; i++) {
-            if (userPos[i] == positionId) {
-                userPos[i] = userPos[userPos.length - 1];
-                userPos.pop();
-                break;
-            }
+        (uint256 removedNotional, bytes32 market) = PerpetualAccounting.removePosition(
+            accounts, userPositions, positions, positionId, trader
+        );
+        if (removedNotional > 0) {
+            totalOpenInterest -= removedNotional;
+            openInterest[market] -= removedNotional;
         }
     }
 
@@ -1425,50 +1378,39 @@ contract PerpetualSettlement is
     // Internal: Accounting
     // -----------------------------------------------------------------------
 
+    /// @dev Credit a realised profit, capped by the insurance fund. The fund
+    ///      is the counterparty; an empty fund caps the credit to zero and the
+    ///      shortfall is visible in {ProfitCapped}.
+    function _creditProfit(bytes32 positionId, PerpetualTypes.Account storage account, uint256 requested) internal {
+        uint256 credited = PerpetualAccounting.creditProfit(account, insuranceFund, positionId, requested);
+        totalTraderCollateral += credited;
+    }
+
+    /// @dev Debit a realised loss, capped at the account's collateral. The
+    ///      uncovered part is recorded and emitted, never silently forgiven.
+    function _debitLoss(bytes32 positionId, PerpetualTypes.Account storage account, uint256 loss) internal {
+        uint256 paid = PerpetualAccounting.debitLoss(account, insuranceFund, positionId, loss);
+        totalTraderCollateral -= paid;
+    }
+
+    /// @dev Charge a per-market taker fee into the insurance fund.
+    function _chargeFee(address trader, bytes32 positionId, uint256 fee, bool isOpen) internal {
+        uint256 paid = PerpetualAccounting.chargeFee(
+            accounts[trader], insuranceFund, trader, positionId, fee, isOpen
+        );
+        totalTraderCollateral -= paid;
+    }
+
+    /// @dev The solvency invariant. A violation is a bug; it reverts the
+    ///      transaction rather than compounding.
+    function _assertSolvent() internal view {
+        uint256 liabilities = totalTraderCollateral + insuranceFund.balance + totalBondEscrowed;
+        uint256 assets = collateralToken.balanceOf(address(this));
+        if (liabilities > assets) revert SolvencyViolation(liabilities, assets);
+    }
+
     function _recalculateAccount(address trader) internal {
-        Account storage account = accounts[trader];
-        if (account.lastUpdated == 0) return;
-
-        int256 totalUnrealizedPnL;
-        uint256 totalUsedMargin;
-        uint256 totalMaintenanceMargin;
-        uint256 totalNotional;
-
-        bytes32[] storage userPos = userPositions[trader];
-        for (uint256 i = 0; i < userPos.length; i++) {
-            Position storage pos = positions[userPos[i]];
-            if (pos.size == 0) continue;
-
-            MarkPrice storage mp = markPrices[pos.market];
-            uint256 markPrice = mp.price > 0 ? mp.price : pos.entryPrice;
-
-            int256 pnl = _calculatePnL(pos.side, pos.size, pos.entryPrice, markPrice);
-            pos.unrealizedPnL = pnl;
-            totalUnrealizedPnL += pnl;
-            totalUsedMargin += pos.initialMargin;
-            totalMaintenanceMargin += pos.maintenanceMargin;
-            totalNotional += pos.notionalValue;
-        }
-
-        account.unrealizedPnL = totalUnrealizedPnL;
-        account.usedMargin = totalUsedMargin;
-        account.maintenanceMarginRequired = totalMaintenanceMargin;
-        account.totalNotional = totalNotional;
-
-        int256 accountValueInt = int256(account.totalCollateral) + totalUnrealizedPnL;
-        account.accountValue = accountValueInt >= 0 ? uint256(accountValueInt) : 0;
-
-        if (totalMaintenanceMargin > 0) {
-            account.healthFactor = (account.accountValue * HEALTH_PRECISION) / totalMaintenanceMargin;
-        } else {
-            account.healthFactor = type(uint256).max;
-        }
-
-        account.availableMargin = account.accountValue > totalUsedMargin
-            ? account.accountValue - totalUsedMargin
-            : 0;
-
-        account.lastUpdated = block.timestamp;
+        PerpetualAccounting.recalculate(accounts, userPositions, positions, markPrices, trader);
     }
 
     function _calculatePnL(uint8 side, uint256 size, uint256 entryPrice, uint256 exitPrice)
@@ -1476,58 +1418,32 @@ contract PerpetualSettlement is
         pure
         returns (int256)
     {
-        if (exitPrice == entryPrice) return 0;
-
-        if (side == 0) {
-            return (int256(size) * (int256(exitPrice) - int256(entryPrice))) / 1e18;
-        } else {
-            return (int256(size) * (int256(entryPrice) - int256(exitPrice))) / 1e18;
-        }
+        return PerpetualAccounting.calculatePnL(side, size, entryPrice, exitPrice);
     }
 
     function _calculateMinimumCollateral(address trader) internal view returns (uint256) {
-        Account storage account = accounts[trader];
+        PerpetualTypes.Account storage account = accounts[trader];
         if (account.maintenanceMarginRequired == 0) return 0;
 
         uint256 minCollateral = account.maintenanceMarginRequired;
-
         if (account.unrealizedPnL < 0) {
             minCollateral += uint256(-account.unrealizedPnL);
         }
-
         return minCollateral;
     }
 
     function _calculatePartialLiquidationRatio(uint256 healthFactor) internal pure returns (uint256) {
-        uint256 ratio = BPS_DENOMINATOR - ((healthFactor * BPS_DENOMINATOR) / TARGET_HEALTH_AFTER_PARTIAL);
-
-        if (ratio < MIN_PARTIAL_LIQUIDATION_RATIO) return MIN_PARTIAL_LIQUIDATION_RATIO;
-        if (ratio > MAX_PARTIAL_LIQUIDATION_RATIO) return MAX_PARTIAL_LIQUIDATION_RATIO;
-        return ratio;
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal: Insurance
-    // -----------------------------------------------------------------------
-
-    function _coverShortfall(bytes32 positionId, uint256 shortfall) internal {
-        if (insuranceFund.balance >= shortfall) {
-            insuranceFund.balance -= shortfall;
-            insuranceFund.totalPayouts += shortfall;
-            insuranceFund.shortfallsCovered++;
-            emit InsurancePayout(shortfall, insuranceFund.balance);
-        } else {
-            insuranceFund.totalPayouts += insuranceFund.balance;
-            insuranceFund.shortfallsCovered++;
-            emit InsurancePayout(insuranceFund.balance, 0);
-            insuranceFund.balance = 0;
-            emit InsuranceShortfall(positionId, shortfall);
-        }
+        return PerpetualAccounting.partialLiquidationRatio(healthFactor);
     }
 
     // -----------------------------------------------------------------------
     // Internal: Nonce
     // -----------------------------------------------------------------------
+
+    /// @dev Recover the EIP-712 signer and require it to be the trader.
+    function _verifySignature(address trader, bytes32 structHash, bytes calldata signature) internal view {
+        if (ECDSA.recover(_hashTypedDataV4(structHash), signature) != trader) revert InvalidSignature();
+    }
 
     function _useNonce(address trader, uint256 nonce) internal {
         if (nonce <= userNonces[trader]) revert NonceAlreadyUsed(nonce);

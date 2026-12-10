@@ -7,18 +7,20 @@
  * deployer (Pioneer phase), `pauser` = the EmergencyGuardian (pause-only),
  * `unpauser` = the 3-of-5 Safe (delayed unpause). Both are passed on the
  * command line; UNPAUSER_ROLE is granted right after the proxy is created
- * because `initialize` is fixed at 8 arguments.
+ * because `initialize` is fixed at 10 arguments.
  *
- * Kept separate from the CLI wrapper (scripts/deploy-perps-v2.cjs) so the fork
- * rehearsal (scripts/rehearse-perps-v2-fork.cjs) runs the exact same code path
- * a human would broadcast.
+ * The implementation links `PerpetualAccounting` (an external library) so the
+ * contract stays under EIP-170. `deployAccountingLibrary()` and the linked
+ * factory below keep the deploy and the fork rehearsal on one code path.
  *
  * NOTHING here signs or sends unless the caller passes `record`/`broadcast` —
- * and the CLI only reaches `deploy()` when `--broadcast` is on the command line.
+ * and the CLI only reaches `deploy()` when `--broadcast` is on the command
+ * line.
  */
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { execSync } = require("node:child_process");
 
 /** EIP-170 deployed-code ceiling (the chain's genesis sets no override). */
 const EIP170_LIMIT = 24576;
@@ -44,11 +46,10 @@ const INTEGRATION = path.join(
   "Validator", "src", "config", "omnicoin-integration.ts",
 );
 
-/** Minimal read surface of the live proxy; parameter intake only. */
+/** Minimal read surface of the live (old) proxy; parameter intake only. */
 const LIVE_ABI = [
   "function collateralToken() view returns (address)",
   "function insuranceTreasury() view returns (address)",
-  "function tradingFeeBps() view returns (uint256)",
   "function maintenanceMarginBps() view returns (uint256)",
   "function initialMarginBps() view returns (uint256)",
   "function maxLeverage() view returns (uint256)",
@@ -71,6 +72,8 @@ const NEW_ABI = [
   "function insuranceTreasury() view returns (address)",
   "function committeeVerifier() view returns (address)",
   "function getMarketCount() view returns (uint256)",
+  "function marketList(uint256) view returns (bytes32)",
+  "function markets(bytes32) view returns (tuple(uint256 maintenanceMarginBps,uint256 initialMarginBps,uint256 takerFeeBps,uint256 maxLeverage,uint256 maxPositionSize,uint256 maxOpenInterest,uint256 maxAccountNotional,bool active))",
   "function paused() view returns (bool)",
   "function unpauseDelay() view returns (uint256)",
   "function unpauseEligibleAt() view returns (uint256)",
@@ -78,11 +81,18 @@ const NEW_ABI = [
   "function cancelUnpause()",
   "function setUnpauseDelay(uint256)",
   "function unpause()",
-  "function reinitializeVT16(address,uint256,uint256)",
-  "function configureMarket(bytes32,string,address,uint256,uint256,uint256,uint256,uint256,uint256)",
+  "function configureMarket(bytes32,uint256,uint256,uint256,uint256,uint256,uint256,uint256)",
+  "function updateMarket(bytes32,uint256,uint256,uint256,uint256)",
+  "function setInitialMarkPrice(bytes32,uint256)",
+  "function setOracleParams(uint256,uint256)",
   "function grantRole(bytes32,address)",
   "function ORACLE_ROLE() view returns (bytes32)",
   "function LIQUIDATOR_ROLE() view returns (bytes32)",
+  "function INSURANCE_MANAGER_ROLE() view returns (bytes32)",
+  "function totalTraderCollateral() view returns (uint256)",
+  "function totalBondEscrowed() view returns (uint256)",
+  "function totalOpenInterest() view returns (uint256)",
+  "function coverageRatioBps() view returns (uint256)",
 ];
 
 function fail(message) {
@@ -121,7 +131,6 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
   const params = {
     collateralToken: await live.collateralToken(),
     insuranceTreasury: await live.insuranceTreasury(),
-    tradingFeeBps: await live.tradingFeeBps(),
     maintenanceMarginBps: await live.maintenanceMarginBps(),
     initialMarginBps: await live.initialMarginBps(),
     maxLeverage: await live.maxLeverage(),
@@ -130,9 +139,6 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
     liquidatorBondBps: await live.liquidatorBondBps(),
   };
 
-  // The oracle verifier must be the one the Validator signs for; if the live
-  // contract disagrees with the backend config that is a finding, not a
-  // detail, so surface it rather than silently deploying one or the other.
   if (params.committeeVerifier.toLowerCase() !== integration.perpsCommitteeVerifier.toLowerCase()) {
     fail(
       `live committeeVerifier ${params.committeeVerifier} != Validator config ` +
@@ -152,10 +158,13 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
       maintenanceMarginBps: m.maintenanceMarginBps,
       initialMarginBps: m.initialMarginBps,
       takerFeeBps: m.takerFeeBps,
-      makerFeeBps: m.makerFeeBps,
       maxLeverage: m.maxLeverage,
       maxPositionSize: m.maxPositionSize,
-      active: m.active,
+      // The old contract had no OI/account caps. Start both at the per-position
+      // cap; governance can raise them through updateMarket after the fund is
+      // seeded. This is printed by the dry run.
+      maxOpenInterest: m.maxPositionSize,
+      maxAccountNotional: m.maxPositionSize,
     });
   }
   return params;
@@ -164,7 +173,7 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
 /**
  * Assemble everything a deploy needs. Pure reads; no transaction is built.
  */
-async function buildPlan(ethers, { provider, pauser, unpauser, admin, artifact }) {
+async function buildPlan(ethers, { provider, pauser, unpauser, admin, initialPrice, artifact }) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
 
@@ -176,20 +185,12 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, artifact }
   };
 
   const c = manifest.contracts;
-  // Pioneer phase (AGENTS.md): the deployer EOA is the sole admin, no timelock
-  // intermediary. `--admin` can still name the OmniTimelockController, but the
-  // default is the deployer so unpause and market configuration need no
-  // governance round trip. The guardian keeps pause-only, which is its
-  // documented design.
   const adminAddress = admin === undefined || admin === null
     ? checkAddress(ethers, "admin (successor deployer)", SUCCESSOR_ADMIN)
     : checkAddress(ethers, "admin", admin);
   const liveProxy = checkAddress(ethers, "live PerpetualSettlement", c.PerpetualSettlement);
   const pauserAddress = checkAddress(ethers, "pauser", pauser);
   if (pauserAddress === ethers.ZeroAddress) fail("pauser must not be the zero address");
-  // UNPAUSER_ROLE cannot ride in initialize() (that ABI is fixed at 8
-  // arguments), so deploy() grants it from the admin key immediately after the
-  // proxy is created. The unpauser is the 3-of-5 Safe.
   const unpauserAddress = checkAddress(ethers, "unpauser", unpauser);
   if (unpauserAddress === ethers.ZeroAddress) fail("unpauser must not be the zero address");
 
@@ -204,26 +205,57 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, artifact }
     live.collateralToken,
     adminAddress,
     live.insuranceTreasury,
-    live.tradingFeeBps,
     live.maintenanceMarginBps,
     live.initialMarginBps,
     live.maxLeverage,
     pauserAddress,
+    live.committeeVerifier,
+    live.liquidationChallengeWindow,
+    live.liquidatorBondBps,
   ];
+
+  let anchor = 0n;
+  if (initialPrice !== undefined && initialPrice !== null && String(initialPrice) !== "") {
+    anchor = BigInt(initialPrice);
+    if (anchor <= 0n) fail("--initial-price must be > 0");
+  }
 
   return {
     manifest, integration, live, liveProxy,
     admin: adminAddress, pauser: pauserAddress, unpauser: unpauserAddress,
-    initArgs, size, artifact,
+    initArgs, size, artifact, initialPrice: anchor,
   };
+}
+
+/** Deploy the external accounting library. */
+async function deployAccountingLibrary({ ethers, signer }) {
+  if (!signer) fail("broadcast needs a signing account");
+  const Lib = await ethers.getContractFactory("PerpetualAccounting", signer);
+  const lib = await Lib.deploy();
+  await lib.waitForDeployment();
+  const address = await lib.getAddress();
+  const receipt = await lib.deploymentTransaction().wait();
+  console.log(`library:        ${address} (tx ${receipt.hash})`);
+  return { address, receipt };
+}
+
+/** Build a factory for the settlement implementation linked to the library. */
+async function linkedFactory({ ethers, signer, libraryAddress }) {
+  return ethers.getContractFactory("PerpetualSettlement", {
+    signer,
+    libraries: { PerpetualAccounting: libraryAddress },
+  });
 }
 
 /**
  * Deploy implementation + ERC1967 proxy. Only reached with an explicit
  * `--broadcast` on the command line.
  */
-async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
+async function deploy({ ethers, provider, signer }, plan, { record }) {
   if (!signer) fail("broadcast needs a signing account");
+
+  const lib = await deployAccountingLibrary({ ethers, signer });
+  const factory = await linkedFactory({ ethers, signer, libraryAddress: lib.address });
 
   const impl = await factory.deploy(plan.integration.forwarder);
   await impl.waitForDeployment();
@@ -243,10 +275,6 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
 
   const attached = new ethers.Contract(proxyAddress, NEW_ABI, provider);
 
-  // UNPAUSER_ROLE is not an initialize() argument (the 8-arg initializer is
-  // fixed by the deployed proxies), so grant it now from the admin key. The
-  // unpauser is a 3-of-5 Safe: it can only requestUnpause(), then unpause()
-  // after `unpauseDelay` (1 hour by default).
   const writable = new ethers.Contract(proxyAddress, NEW_ABI, signer);
   const unpauserTx = await writable.grantRole(await writable.UNPAUSER_ROLE(), plan.unpauser);
   const unpauserReceipt = await unpauserTx.wait(1);
@@ -265,6 +293,7 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
     unpauseDelay: (await attached.unpauseDelay()).toString(),
     unpauseEligibleAt: (await attached.unpauseEligibleAt()).toString(),
     paused: await attached.paused(),
+    coverageRatioBps: (await attached.coverageRatioBps()).toString(),
   };
   console.log("-- post-deploy reads --");
   for (const [k, v] of Object.entries(reads)) console.log(`  ${k}: ${v}`);
@@ -277,49 +306,77 @@ async function deploy({ ethers, provider, signer, factory }, plan, { record }) {
   }
   if (reads.paused) fail("fresh proxy reports paused");
 
+  // Provenance from the deployed artifact and the running code, not from the
+  // source tree (T5.7). Source commit is the Coin repo's HEAD at build time.
+  let sourceCommit = "unknown";
+  try {
+    sourceCommit = execSync("git rev-parse HEAD", { cwd: path.join(__dirname, "..", "..") })
+      .toString().trim();
+  } catch {
+    /* leave "unknown" when git is unavailable */
+  }
+  const deployedCode = await provider.getCode(implAddress);
+  const provenance = {
+    sourceCommit,
+    solc: "0.8.24",
+    optimizerRuns: 1,
+    viaIR: true,
+    evmVersion: "paris",
+    bytecodeHash: "none",
+    implementationBytecodeKeccak: ethers.keccak256(deployedCode),
+    library: lib.address,
+    builtAt: new Date().toISOString(),
+  };
+
   if (record) {
     const manifest = plan.manifest;
     manifest.contracts.PerpetualSettlementV2 = proxyAddress;
     manifest.contracts.PerpetualSettlementV2Implementation = implAddress;
     manifest.contracts.PerpetualSettlementV2DeployedAt = new Date().toISOString();
     manifest.contracts.PerpetualSettlementV2DeployTx = proxyReceipt.hash;
+    manifest.contracts.PerpetualSettlementV2AccountingLibrary = lib.address;
+    manifest.contracts.PerpetualSettlementV2Provenance = provenance;
     manifest.contracts.PerpetualSettlementV2InitializedWith = {
       collateralToken: plan.live.collateralToken,
       admin: plan.admin,
       insuranceTreasury: plan.live.insuranceTreasury,
-      tradingFeeBps: plan.live.tradingFeeBps.toString(),
       maintenanceMarginBps: plan.live.maintenanceMarginBps.toString(),
       initialMarginBps: plan.live.initialMarginBps.toString(),
       maxLeverage: plan.live.maxLeverage.toString(),
       pauser: plan.pauser,
       unpauser: plan.unpauser,
+      committeeVerifier: plan.live.committeeVerifier,
+      challengeWindow: plan.live.liquidationChallengeWindow.toString(),
+      bondBps: plan.live.liquidatorBondBps.toString(),
     };
     fs.writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
     console.log(`manifest: new PerpetualSettlementV2 record written to ${MANIFEST}`);
     console.log("          existing PerpetualSettlement / PerpetualSettlementImplementation entries untouched");
   }
 
-  return { implAddress, proxyAddress, reads };
+  return { implAddress, proxyAddress, libraryAddress: lib.address, provenance, reads };
 }
 
 /** The calls the ADMIN must make next. With admin = deployer these are direct. */
 function printFollowUps(plan) {
   console.log(`\n-- wiring calls, made by the admin (${plan.admin}) --`);
-  console.log(
-    `   1. reinitializeVT16(${plan.live.committeeVerifier}, ${plan.live.liquidationChallengeWindow}, ${plan.live.liquidatorBondBps})`,
-  );
   for (const m of plan.live.markets) {
     console.log(
-      `   2. configureMarket(${m.id}, "${m.name}", ${m.token}, ${m.maintenanceMarginBps}, ` +
-        `${m.initialMarginBps}, ${m.takerFeeBps}, ${m.makerFeeBps}, ${m.maxLeverage}, ${m.maxPositionSize})`,
+      `   1. configureMarket(${m.id}, ${m.maintenanceMarginBps}, ${m.initialMarginBps}, ` +
+        `${m.takerFeeBps}, ${m.maxLeverage}, ${m.maxPositionSize}, ${m.maxOpenInterest}, ${m.maxAccountNotional})`,
+    );
+    console.log(
+      `   2. setInitialMarkPrice(${m.id}, <fresh committee median>)` +
+        (plan.initialPrice > 0n ? `  [--initial-price ${plan.initialPrice}]` : ""),
     );
   }
   console.log("   3. grantRole(ORACLE_ROLE, <oracle aggregator>)");
   console.log("   4. grantRole(LIQUIDATOR_ROLE, <liquidation keeper>)");
-  console.log(`   UNPAUSER_ROLE is already granted to ${plan.unpauser} by this script;`);
-  console.log("   that account can only requestUnpause(), then unpause() after the");
-  console.log("   1-hour default delay (ADMIN can cancel or unpause instantly).");
-  console.log("   until 1 and 2 land, openPosition reverts InvalidCommitteeVerifier / PriceZero.");
+  console.log("   5. fund the book: depositInsurance(<amount>) before opening the market.");
+  console.log("      The insurance fund is the counterparty; with a zero fund every");
+  console.log("      winner is capped to zero. coverageRatioBps is 1000 (10% of OI).");
+  console.log(`   UNPAUSER_ROLE is already granted to ${plan.unpauser} by this script.`);
+  console.log("   until 1 and 2 land, openPosition reverts InitialPriceNotSet / PriceZero.");
   console.log("   run the same script with --configure to send 1 and 2 (and any");
   console.log("   --oracle/--liquidator grants) from the admin key.");
   console.log("   The old proxy keeps its ~1,000,000 XOM insurance balance: withdrawInsurance");
@@ -327,11 +384,8 @@ function printFollowUps(plan) {
 }
 
 /**
- * Wire a freshly deployed proxy: committee verifier, markets, and optional
- * role grants. With `admin` = the deployer these are ordinary signed calls, so
- * the replacement is usable without a governance round trip.
- * @param context - ethers, proxy address, signer, plan, oracle and liquidator.
- * @returns The list of sent transaction hashes.
+ * Wire a freshly deployed proxy: markets, initial marks, and optional role
+ * grants. With `admin` = the deployer these are ordinary signed calls.
  */
 async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidator, unpauser }) {
   if (!signer) fail("--configure needs a signing account");
@@ -344,24 +398,26 @@ async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidato
     sent.push(receipt.hash);
   };
 
-  await send(
-    "reinitializeVT16",
-    c.reinitializeVT16(
-      plan.live.committeeVerifier,
-      plan.live.liquidationChallengeWindow,
-      plan.live.liquidatorBondBps,
-    ),
-  );
   for (const m of plan.live.markets) {
     await send(
       `configureMarket(${m.name})`,
       c.configureMarket(
-        m.id, m.name, m.token,
-        m.maintenanceMarginBps, m.initialMarginBps,
-        m.takerFeeBps, m.makerFeeBps,
-        m.maxLeverage, m.maxPositionSize,
+        m.id,
+        m.maintenanceMarginBps,
+        m.initialMarginBps,
+        m.takerFeeBps,
+        m.maxLeverage,
+        m.maxPositionSize,
+        m.maxOpenInterest,
+        m.maxAccountNotional,
       ),
     );
+    if (plan.initialPrice > 0n) {
+      await send(
+        `setInitialMarkPrice(${m.name})`,
+        c.setInitialMarkPrice(m.id, plan.initialPrice),
+      );
+    }
   }
   if (oracle) await send(`grantRole(ORACLE_ROLE, ${oracle})`, c.grantRole(await c.ORACLE_ROLE(), oracle));
   if (liquidator) {
@@ -387,6 +443,8 @@ module.exports = {
   buildPlan,
   configure,
   deploy,
+  deployAccountingLibrary,
+  linkedFactory,
   printFollowUps,
   checkAddress,
   fail,

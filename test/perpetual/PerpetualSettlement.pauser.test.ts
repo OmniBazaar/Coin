@@ -36,35 +36,47 @@ async function deployFixture() {
     await verifier.waitForDeployment();
     await verifier.setVerify(true, [admin.address]);
 
-    const Factory = await ethers.getContractFactory('PerpetualSettlement');
+    const Accounting = await ethers.getContractFactory('PerpetualAccounting');
+    const accounting = await Accounting.deploy();
+    await accounting.waitForDeployment();
+    const Factory = await ethers.getContractFactory('PerpetualSettlement', {
+        libraries: { PerpetualAccounting: await accounting.getAddress() },
+    });
     const ps = (await upgrades.deployProxy(
         Factory,
         [
             await collateral.getAddress(),
             admin.address,
             treasury.address,
-            10n,
             MAINT_BPS,
             INIT_BPS,
             MAX_LEVERAGE,
             pauser.address,
+            await verifier.getAddress(),
+            3600n,
+            1000n,
         ],
-        { kind: 'uups', constructorArgs: [FORWARDER], initializer: 'initialize' },
+        { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [FORWARDER], initializer: 'initialize' },
     )) as any;
     await ps.waitForDeployment();
 
-    await ps.connect(admin).reinitializeVT16(await verifier.getAddress(), 3600n, 1000n);
     await ps.connect(admin).configureMarket(
         MARKET,
-        'XOM-USD',
-        await collateral.getAddress(),
         MAINT_BPS,
         INIT_BPS,
         10n,
-        5n,
         MAX_LEVERAGE,
         ethers.parseEther('1000000'),
+        ethers.parseEther('10000000'),
+        ethers.parseEther('1000000'),
     );
+
+    await ps.connect(admin).setInitialMarkPrice(MARKET, ethers.parseEther('1'));
+
+    const seed = ethers.parseEther('1000');
+    await collateral.mint(admin.address, seed);
+    await collateral.connect(admin).approve(await ps.getAddress(), seed);
+    await ps.connect(admin).depositInsurance(seed);
 
     return { ps, collateral, verifier, admin, pauser, stranger, treasury };
 }

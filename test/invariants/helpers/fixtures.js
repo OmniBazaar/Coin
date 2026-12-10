@@ -25,10 +25,13 @@ const HOUR = 3600n;
 // Perps market config: 100x max leverage, maintenance 0.5% < initial 1%.
 const MAINT_BPS = 50n;
 const INIT_BPS = 100n;
-const TAKER_BPS = 10n;
+const TAKER_BPS = 0n; // fee behaviour is covered by its own test
 const MAKER_BPS = 5n;
 const MAX_LEVERAGE = 100n;
 const MAX_POSITION_SIZE = ethers.parseEther('1000000');
+const MAX_OPEN_INTEREST = ethers.parseEther('10000000');
+const MAX_ACCOUNT_NOTIONAL = ethers.parseEther('1000000');
+const INSURANCE_SEED = ethers.parseEther('1000');
 const MARKET = ethers.id('XOM-USD');
 
 /** Pin the chain clock. Safe to call once per test; throws if called twice. */
@@ -70,39 +73,47 @@ async function deployPerpsFixture() {
     await verifier.waitForDeployment();
     await verifier.setVerify(true, [admin.address]);
 
-    const Factory = await ethers.getContractFactory('PerpetualSettlement');
+    const Accounting = await ethers.getContractFactory('PerpetualAccounting');
+    const accounting = await Accounting.deploy();
+    await accounting.waitForDeployment();
+    const Factory = await ethers.getContractFactory('PerpetualSettlement', {
+        libraries: { PerpetualAccounting: await accounting.getAddress() },
+    });
     const ps = await upgrades.deployProxy(
         Factory,
         [
             await collateral.getAddress(),
             admin.address,
             treasury.address,
-            10n,
             MAINT_BPS,
             INIT_BPS,
             MAX_LEVERAGE,
             pauser.address,
+            await verifier.getAddress(),
+            HOUR,
+            1000n,
         ],
-        { kind: 'uups', constructorArgs: [ethers.ZeroAddress], initializer: 'initialize' },
+        { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [ethers.ZeroAddress], initializer: 'initialize' },
     );
     await ps.waitForDeployment();
 
     await ps.connect(admin).grantRole(await ps.ORACLE_ROLE(), admin.address);
     await ps.connect(admin).grantRole(await ps.LIQUIDATOR_ROLE(), liquidator.address);
-    await ps
-        .connect(admin)
-        .reinitializeVT16(await verifier.getAddress(), HOUR, 1000n);
     await ps.connect(admin).configureMarket(
         MARKET,
-        'XOM-USD',
-        await collateral.getAddress(),
         MAINT_BPS,
         INIT_BPS,
         TAKER_BPS,
-        MAKER_BPS,
         MAX_LEVERAGE,
         MAX_POSITION_SIZE,
+        MAX_OPEN_INTEREST,
+        MAX_ACCOUNT_NOTIONAL,
     );
+    await ps.connect(admin).setInitialMarkPrice(MARKET, ethers.parseEther('1'));
+    // The insurance fund is the counterparty: seed it before trading.
+    await collateral.mint(admin.address, INSURANCE_SEED);
+    await collateral.connect(admin).approve(await ps.getAddress(), INSURANCE_SEED);
+    await ps.connect(admin).depositInsurance(INSURANCE_SEED);
 
     return { ps, collateral, verifier, admin, liquidator, challenger, treasury, trader, other, pauser };
 }
@@ -208,16 +219,23 @@ async function closePosition(ps, trader, positionId, opts) {
  * `totalCollateral` without any token arriving, so the book balance outran the
  * real balance and the difference was withdrawable.
  */
-async function assertPerpsSolvent(ps, collateral, traders, outstandingBonds = 0n) {
+async function assertPerpsSolvent(ps, collateral, traders, outstandingBonds = null) {
     let booked = 0n;
     for (const t of traders) {
         const acc = await ps.getAccount(t);
         booked += BigInt(acc.totalCollateral);
     }
     const fund = await ps.getInsuranceFund();
-    booked += BigInt(fund.balance) + outstandingBonds;
+    const bonds = outstandingBonds === null ? BigInt(await ps.totalBondEscrowed()) : BigInt(outstandingBonds);
+    const ledger = BigInt(await ps.totalTraderCollateral());
+    booked += BigInt(fund.balance) + bonds;
     const held = BigInt(await collateral.balanceOf(await ps.getAddress()));
 
+    invariant(
+        ledger === booked - BigInt(fund.balance) - bonds,
+        `PERPS-LEDGER: totalTraderCollateral ${ledger} != sum of account collateral ` +
+            `${booked - BigInt(fund.balance) - bonds}. The incremental ledger drifted.`,
+    );
     invariant(
         held >= booked,
         `PERPS-SOLVENCY: contract holds ${held} collateral wei but books ${booked} wei ` +
@@ -443,6 +461,9 @@ module.exports = {
     MAKER_BPS,
     MAX_LEVERAGE,
     MAX_POSITION_SIZE,
+    MAX_OPEN_INTEREST,
+    MAX_ACCOUNT_NOTIONAL,
+    INSURANCE_SEED,
     MARKET,
     pinTime,
     nowTs,

@@ -38,7 +38,7 @@
  *
  *   # dry run — reads only, needs no key
  *   node scripts/deploy-perps-v2.cjs --network mainnet \
- *     --pauser 0x<guardian> --unpauser 0x<safe>
+ *     --pauser 0x<guardian> --unpauser 0x<safe> [--initial-price 0x<median>]
  *
  *   # broadcast
  *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/deployer.pk) \
@@ -81,6 +81,7 @@ async function main() {
   const adminArg = arg("--admin");
   const oracleArg = arg("--oracle");
   const liquidatorArg = arg("--liquidator");
+  const initialPriceArg = arg("--initial-price");
   const configureOnly = process.argv.includes("--configure");
   const proxyArg = arg("--proxy");
 
@@ -115,6 +116,7 @@ async function main() {
     pauser: pauserArg || (proxyArg && "0x0000000000000000000000000000000000000001"),
     unpauser: unpauserArg || (proxyArg && "0x0000000000000000000000000000000000000002"),
     admin: adminArg,
+    initialPrice: initialPriceArg,
     artifact,
   });
 
@@ -139,11 +141,13 @@ async function main() {
   console.log(`  collateralToken      : ${plan.initArgs[0]}`);
   console.log(`  admin                : ${plan.initArgs[1]} (--admin, default successor deployer)`);
   console.log(`  insuranceTreasury    : ${plan.initArgs[2]}`);
-  console.log(`  tradingFeeBps        : ${plan.initArgs[3]}`);
-  console.log(`  maintenanceMarginBps : ${plan.initArgs[4]}`);
-  console.log(`  initialMarginBps     : ${plan.initArgs[5]}`);
-  console.log(`  maxLeverage          : ${plan.initArgs[6]}`);
-  console.log(`  pauser               : ${plan.initArgs[7]}`);
+  console.log(`  maintenanceMarginBps : ${plan.initArgs[3]}`);
+  console.log(`  initialMarginBps     : ${plan.initArgs[4]}`);
+  console.log(`  maxLeverage          : ${plan.initArgs[5]}`);
+  console.log(`  pauser               : ${plan.initArgs[6]}`);
+  console.log(`  committeeVerifier    : ${plan.initArgs[7]}`);
+  console.log(`  challengeWindow      : ${plan.initArgs[8]}`);
+  console.log(`  bondBps              : ${plan.initArgs[9]}`);
   console.log("\n-- granted right after proxy creation --");
   console.log(`  unpauser (UNPAUSER_ROLE, delayed: requestUnpause + 1h): ${plan.unpauser}`);
   console.log("\n-- copied from the live contract (post-init wiring) --");
@@ -151,8 +155,9 @@ async function main() {
   console.log(`  challengeWindow      : ${plan.live.liquidationChallengeWindow}`);
   console.log(`  liquidatorBondBps    : ${plan.live.liquidatorBondBps}`);
   for (const m of plan.live.markets) {
-    console.log(`  market ${m.name} (${m.id}): maxLeverage ${m.maxLeverage}, maxSize ${m.maxPositionSize}`);
+    console.log(`  market ${m.name} (${m.id}): maxLeverage ${m.maxLeverage}, maxSize ${m.maxPositionSize}, maxOI ${m.maxOpenInterest}, maxAccount ${m.maxAccountNotional}`);
   }
+  console.log(`  initial mark anchor  : ${plan.initialPrice > 0n ? plan.initialPrice : "(not set — pass --initial-price <fresh median>)"}`);
 
   if (!broadcast) {
     console.log("\n-- plan (nothing was deployed) --");
@@ -173,9 +178,8 @@ async function main() {
     );
   }
 
-  const factory = await ethers.getContractFactory("PerpetualSettlement", signer);
   const { proxyAddress, implAddress } = await deploy(
-    { ethers, provider, signer, factory },
+    { ethers, provider, signer },
     plan,
     { record: chainId === MAINNET_CHAIN_ID },
   );

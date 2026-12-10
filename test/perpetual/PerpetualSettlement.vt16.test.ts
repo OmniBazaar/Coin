@@ -32,10 +32,13 @@ const ETH_SIGNED_PREFIX = '\x19Ethereum Signed Message:\n32';
 // Market config (100x max leverage; maintenance 0.5% < initial 1%).
 const MAINT_BPS = 50n;
 const INIT_BPS = 100n;
-const TAKER_BPS = 10n;
+const TAKER_BPS = 0n; // fee behaviour is covered by its own test
 const MAKER_BPS = 5n;
 const MAX_LEVERAGE = 100n;
 const MAX_POSITION_SIZE = ethers.parseEther('1000000');
+const MAX_OPEN_INTEREST = ethers.parseEther('10000000');
+const MAX_ACCOUNT_NOTIONAL = ethers.parseEther('1000000');
+const INSURANCE_SEED = ethers.parseEther('1000');
 
 async function deployFixture() {
     const [admin, liquidator, challenger, treasury, pauser] = await ethers.getSigners();
@@ -49,37 +52,47 @@ async function deployFixture() {
     await verifier.waitForDeployment();
     await verifier.setVerify(true, [admin.address]);
 
-    const Factory = await ethers.getContractFactory('PerpetualSettlement');
+    const Accounting = await ethers.getContractFactory('PerpetualAccounting');
+    const accounting = await Accounting.deploy();
+    await accounting.waitForDeployment();
+    const Factory = await ethers.getContractFactory('PerpetualSettlement', {
+        libraries: { PerpetualAccounting: await accounting.getAddress() },
+    });
     const ps = (await upgrades.deployProxy(
         Factory,
         [
             await collateral.getAddress(),
             admin.address,
             treasury.address,
-            10n,
             MAINT_BPS,
             INIT_BPS,
             MAX_LEVERAGE,
             pauser.address,
+            await verifier.getAddress(),
+            HOUR,
+            1000n,
         ],
-        { kind: 'uups', constructorArgs: [FORWARDER], initializer: 'initialize' },
+        { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [FORWARDER], initializer: 'initialize' },
     )) as any;
     await ps.waitForDeployment();
 
     await ps.connect(admin).grantRole(await ps.ORACLE_ROLE(), admin.address);
     await ps.connect(admin).grantRole(await ps.LIQUIDATOR_ROLE(), liquidator.address);
-    await ps.connect(admin).reinitializeVT16(await verifier.getAddress(), HOUR, 1000n);
     await ps.connect(admin).configureMarket(
         MARKET,
-        'XOM-USD',
-        await collateral.getAddress(),
         MAINT_BPS,
         INIT_BPS,
         TAKER_BPS,
-        MAKER_BPS,
         MAX_LEVERAGE,
         MAX_POSITION_SIZE,
+        MAX_OPEN_INTEREST,
+        MAX_ACCOUNT_NOTIONAL,
     );
+    await collateral.mint(admin.address, INSURANCE_SEED);
+    await collateral.connect(admin).approve(await ps.getAddress(), INSURANCE_SEED);
+    await ps.connect(admin).depositInsurance(INSURANCE_SEED);
+
+    await ps.connect(admin).setInitialMarkPrice(MARKET, ethers.parseEther('1'));
 
     return { ps, collateral, verifier, admin, liquidator, challenger, treasury, pauser };
 }
@@ -203,10 +216,21 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
         ).to.be.revertedWithCustomError(ps, 'PriceDeviationExceedsMax');
     });
 
-    it('reinitializer is one-shot (reinitializer(2))', async function () {
-        const { ps, verifier, admin } = await deployFixture();
+    it('initialize is one-shot', async function () {
+        const { ps, collateral, verifier, admin, treasury, pauser } = await deployFixture();
         await expect(
-            ps.connect(admin).reinitializeVT16(await verifier.getAddress(), HOUR, 1000n),
+            ps.connect(admin).initialize(
+                await collateral.getAddress(),
+                admin.address,
+                treasury.address,
+                MAINT_BPS,
+                INIT_BPS,
+                MAX_LEVERAGE,
+                pauser.address,
+                await verifier.getAddress(),
+                HOUR,
+                1000n,
+            ),
         ).to.be.reverted;
     });
 
@@ -247,7 +271,7 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
         // Account locked.
         await expect(ps.connect(trader).withdrawMargin(1n)).to.be.revertedWithCustomError(ps, 'AccountLiquidationLocked');
 
-        const rec = await ps.provisionalLiquidations(positionId);
+        const rec = await ps.getProvisionalLiquidation(positionId);
         expect(rec.bond).to.equal(bond);
         expect(rec.markRound).to.equal(2);
         expect(rec.liquidator).to.equal(liquidator.address);
@@ -318,14 +342,15 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
         const fee = (positionValue * 10n) / BPS;
         const reward = (positionValue * 10n) / BPS;
 
-        // RT-01: no shortfall, so the insurance fund rises by exactly the debited
-        // fee (real tokens) and the trader's collateral is debited by it.
-        expect((await ps.getInsuranceFund()).balance).to.equal(fundBefore + fee);
+        // RT-01: the fund is the counterparty, so it rises by the trader's
+        // realised loss (0.5 * (1 - 0.964) = 0.018) plus the debited fee.
+        const realisedLoss = ethers.parseEther('0.018');
+        expect((await ps.getInsuranceFund()).balance).to.equal(fundBefore + realisedLoss + fee);
 
         // RT-02: the trader has equity, so the reward is paid from collateral —
         // the liquidator receives bond + reward, and the fund is untouched by it.
         expect(await collateral.balanceOf(liquidator.address)).to.equal(liqBefore + bond + reward);
-        expect((await ps.getInsuranceFund()).balance).to.equal(fundBefore + fee);
+        expect((await ps.getInsuranceFund()).balance).to.equal(fundBefore + realisedLoss + fee);
     });
 
     it('challengeLiquidation reverses + slashes the bond on an outlier mark price', async function () {
@@ -455,33 +480,44 @@ describe('PerpetualSettlement VT-16 (real committee verifier, end-to-end)', func
         const Collateral = await ethers.getContractFactory('MockERC20');
         const collateral = await Collateral.deploy('XOM', 'XOM');
         await collateral.waitForDeployment();
-        const Factory = await ethers.getContractFactory('PerpetualSettlement');
+        const Accounting = await ethers.getContractFactory('PerpetualAccounting');
+    const accounting = await Accounting.deploy();
+    await accounting.waitForDeployment();
+    const Factory = await ethers.getContractFactory('PerpetualSettlement', {
+        libraries: { PerpetualAccounting: await accounting.getAddress() },
+    });
         const ps = (await upgrades.deployProxy(
             Factory,
-            [await collateral.getAddress(), admin.address, admin.address, 10n, MAINT_BPS, INIT_BPS, MAX_LEVERAGE, admin.address],
-            { kind: 'uups', constructorArgs: [FORWARDER], initializer: 'initialize' },
+            [
+                await collateral.getAddress(), admin.address, admin.address,
+                MAINT_BPS, INIT_BPS, MAX_LEVERAGE, admin.address,
+                await verifier.getAddress(), HOUR, 1000n,
+            ],
+            { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [FORWARDER], initializer: 'initialize' },
         )) as any;
         await ps.waitForDeployment();
         await ps.connect(admin).grantRole(await ps.ORACLE_ROLE(), admin.address);
-        await ps.connect(admin).reinitializeVT16(await verifier.getAddress(), HOUR, 1000n);
         await ps.connect(admin).configureMarket(
             MARKET,
-            'XOM-USD',
-            await collateral.getAddress(),
             MAINT_BPS,
             INIT_BPS,
             TAKER_BPS,
-            MAKER_BPS,
             MAX_LEVERAGE,
             MAX_POSITION_SIZE,
+            MAX_OPEN_INTEREST,
+            MAX_ACCOUNT_NOTIONAL,
         );
+        await ps.connect(admin).setInitialMarkPrice(MARKET, ethers.parseEther('1'));
+        await collateral.mint(admin.address, INSURANCE_SEED);
+        await collateral.connect(admin).approve(await ps.getAddress(), INSURANCE_SEED);
+        await ps.connect(admin).depositInsurance(INSURANCE_SEED);
 
         const price = ethers.parseEther('1');
         const round = 1n;
         const digest = keccak256(
             ethers.AbiCoder.defaultAbiCoder().encode(
-                ['bytes32', 'address', 'bytes32', 'uint256', 'uint256'],
-                [await ps.ORACLE_PRICE_DOMAIN(), await ps.getAddress(), MARKET, price, round],
+                ['bytes32', 'uint256', 'address', 'bytes32', 'uint256', 'uint256'],
+                [await ps.ORACLE_PRICE_DOMAIN(), (await ethers.provider.getNetwork()).chainId, await ps.getAddress(), MARKET, price, round],
             ),
         );
 

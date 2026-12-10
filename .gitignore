@@ -88,3 +88,7 @@ deploy-prep/
 slither-results/
 signatures/
 bin/
+
+# Separate Safe v1.4.1 build (hardhat.safe.config.js)
+cache-safe/
+artifacts-safe/
