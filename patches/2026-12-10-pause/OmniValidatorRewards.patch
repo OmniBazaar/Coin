@@ -1,0 +1,250 @@
+diff --git a/contracts/OmniValidatorRewards.sol b/contracts/OmniValidatorRewards.sol
+index dbc3f08..06aa5a0 100644
+--- a/contracts/OmniValidatorRewards.sol
++++ b/contracts/OmniValidatorRewards.sol
+@@ -220,8 +220,8 @@
+  * - Pausable by admin for emergency scenarios
+  * - Sequential epoch enforcement prevents reward destruction
+  * - Retired validators can still claim earned rewards
+- * - 48h timelock on contract reference updates
+- * - 48h timelock on UUPS upgrades (H-01 audit fix Round 3)
++ * - Contract reference updates: propose/apply, no in-contract delay
++ *   (the OmniTimelockController owns them behind its 7-day critical delay)
+  * - Flash-stake protection via lock expiry check
+  * - Validator iteration capped at 200 per epoch
+  * - Transaction recording capped at 1000 per call
+@@ -326,6 +326,23 @@
+  * - Solvency: the pending bucket is excluded from `availableForRewards`
+  *   and `totalDistributed` bumps at commit (local leg on push,
+  *   cross-chain leg on ICTT send).
++ *
++ * Governance hardening (2026-12-10 — reinitializeV6):
++ * - Pause split: `PAUSER_ROLE` gates BOTH {pause} and {unpause}. The key
++ *   that stops this contract is no longer the key that can replace its
++ *   code ({_authorizeUpgrade} stays on DEFAULT_ADMIN_ROLE).
++ * - `UPGRADE_DELAY` and `CONTRACT_UPDATE_DELAY` are now zero. The proxy
++ *   has been owned by OmniTimelockController (7-day critical delay) since
++ *   the 2026-09-01 handover, so the in-contract 48-hour queue was a second
++ *   wait behind the first: it forced one upgrade to be split across two
++ *   governance proposals (13 "step 1 of 2" — propose, 14 "step 2 of 2" —
++ *   apply). The propose/apply pair is kept as the external interface; the
++ *   timelock now supplies the wait.
++ * - `OPS_ADMIN_ROLE` administers `BLOCKCHAIN_ROLE`, `PENALTY_ROLE` and
++ *   `ROLE_MANAGER_ROLE`, so a 2-of-3 operations safe can rotate validator
++ *   operators and apply bounded penalties / role multipliers without a
++ *   governance vote. It administers nothing else — not
++ *   DEFAULT_ADMIN_ROLE, not PAUSER_ROLE, not itself.
+  */
+ // solhint-disable max-states-count
+ contract OmniValidatorRewards is
+@@ -374,6 +391,32 @@
+     bytes32 public constant ROLE_MANAGER_ROLE =
+         keccak256("ROLE_MANAGER_ROLE");
+ 
++    /// @notice Role for the emergency pause guardian
++    /// @dev Split out of DEFAULT_ADMIN_ROLE (2026-12-10). The key that can
++    ///      stop this contract must never be the key that can replace its
++    ///      code: {_authorizeUpgrade} stays gated on DEFAULT_ADMIN_ROLE, and a
++    ///      PAUSER_ROLE holder can only {pause} and {unpause} — it cannot move
++    ///      rewards, change a recipient, grant a role or upgrade. Grant it to
++    ///      PauseController, which needs several guardian approvals per action.
++    ///      Declared `constant`, so it consumes no storage slot and shifts no
++    ///      existing variable.
++    bytes32 public constant PAUSER_ROLE =
++        keccak256("PAUSER_ROLE");
++
++    /// @notice Administers the operational roles (BLOCKCHAIN_ROLE,
++    ///         PENALTY_ROLE, ROLE_MANAGER_ROLE)
++    /// @dev Keeps routine operator rotation off the upgrade key: an ops
++    ///      multisig can seat or retire a transaction-recording operator, apply
++    ///      a bounded reward penalty (1-100%, auto-expiring after
++    ///      {MAX_PENALTY_DURATION}) or set a gateway/service-node multiplier
++    ///      (1.0x-{MAX_ROLE_MULTIPLIER}) without holding DEFAULT_ADMIN_ROLE.
++    ///      Deliberately narrow: it administers nothing else — not
++    ///      DEFAULT_ADMIN_ROLE, not PAUSER_ROLE, not itself (see
++    ///      {reinitializeV6}). Declared `constant`, so it consumes no storage
++    ///      slot.
++    bytes32 public constant OPS_ADMIN_ROLE =
++        keccak256("OPS_ADMIN_ROLE");
++
+     /// @notice Maximum role multiplier in basis points (1.5x cap)
+     /// @dev Audit H-01 Round 4: Prevents ROLE_MANAGER from
+     ///      concentrating rewards via unbounded multipliers.
+@@ -468,14 +511,23 @@
+     uint256 public constant MAX_BATCH_EPOCHS = 50;
+ 
+     /// @notice Timelock delay for contract reference updates
+-    /// @dev 48 hours in seconds
+-    uint256 public constant CONTRACT_UPDATE_DELAY = 48 hours;
++    /// @dev Zero since the 2026-12-10 governance hardening. This proxy is
++    ///      owned by OmniTimelockController, which already holds every such
++    ///      change behind its 7-day critical delay, so a second in-contract
++    ///      48-hour queue only doubled the waiting and the proposal count
++    ///      (proposal 13 "step 1 of 2" / 14 "step 2 of 2" existed solely
++    ///      because of it). The propose/apply pair is unchanged as an
++    ///      interface — propose then apply in one governance batch.
++    uint256 public constant CONTRACT_UPDATE_DELAY = 0;
+ 
+     /// @notice Timelock delay for UUPS upgrades
+-    /// @dev H-01 Round 3 audit fix: 48 hours to allow monitoring
+-    ///      and intervention before an upgrade takes effect.
+-    ///      MUST be used with a multisig wallet for production.
+-    uint256 public constant UPGRADE_DELAY = 48 hours;
++    /// @dev Zero since the 2026-12-10 governance hardening; see
++    ///      {CONTRACT_UPDATE_DELAY}. The protection that the H-01 Round 3
++    ///      audit asked for (monitoring time before an upgrade takes effect)
++    ///      now lives in OmniTimelockController's 7-day critical delay, which
++    ///      is longer and is enforced on the only address that can call
++    ///      {_authorizeUpgrade}.
++    uint256 public constant UPGRADE_DELAY = 0;
+ 
+     /// @notice Timelock delay for admin role transfer
+     /// @dev V2: Two-step admin transfer requires 48h wait to prevent
+@@ -563,8 +615,8 @@
+     uint256 public totalOutstandingRewards;
+ 
+     /// @notice Pending upgrade awaiting timelock
+-    /// @dev H-01 Round 3 audit fix: UUPS upgrades require proposal +
+-    ///      48h delay before execution
++    /// @dev UUPS upgrades require a proposal and then an apply; the wait
++    ///      between them is OmniTimelockController's, not this contract's
+     PendingUpgrade public pendingUpgrade;
+ 
+     /// @notice Reward multiplier per validator (0-100 percentage)
+@@ -1432,6 +1484,47 @@
+         emit MinOverflowTransferUpdated(oldMin, _minOverflowTransfer);
+     }
+ 
++    /**
++     * @notice Governance hardening initializer (2026-12-10) — pause split and
++     *         operational-role administration
++     * @dev Runs once, inside the `upgradeToAndCall` that installs this
++     *      implementation, so the role wiring and the new code land in the
++     *      same transaction and there is no block in which the proxy has the
++     *      new code but the old role admins.
++     *
++     *      What it does:
++     *      1. Seeds {OPS_ADMIN_ROLE} and {PAUSER_ROLE} on the caller. The
++     *         caller is the timelock (the only DEFAULT_ADMIN_ROLE holder), so
++     *         the result is the status quo — the timelock can still administer
++     *         BLOCKCHAIN_ROLE, PENALTY_ROLE and ROLE_MANAGER_ROLE, and can
++     *         still stop the contract. Nothing is orphaned; the same governance
++     *         batch then grants both roles to their real holders (PauseController
++     *         and the ops safe) as separate actions.
++     *      2. Routes BLOCKCHAIN_ROLE, PENALTY_ROLE and ROLE_MANAGER_ROLE to
++     *         {OPS_ADMIN_ROLE} as their admin. BLOCKCHAIN_ROLE could also have
++     *         been moved with the existing {setBlockchainRoleAdmin} call, but
++     *         PENALTY_ROLE and ROLE_MANAGER_ROLE have no setter of their own,
++     *         so a reinitializer is needed for them regardless; folding all
++     *         three in here keeps the routing atomic.
++     *
++     *      What it deliberately does NOT do: {OPS_ADMIN_ROLE} never becomes
++     *      admin of DEFAULT_ADMIN_ROLE, PAUSER_ROLE or itself, so an ops key
++     *      cannot escalate to upgrade authority, cannot mint pause keys, and
++     *      cannot widen its own remit.
++     */
++    function reinitializeV6()
++        external
++        onlyRole(DEFAULT_ADMIN_ROLE)
++        reinitializer(6)
++    {
++        _grantRole(OPS_ADMIN_ROLE, _msgSender());
++        _grantRole(PAUSER_ROLE, _msgSender());
++
++        _setRoleAdmin(BLOCKCHAIN_ROLE, OPS_ADMIN_ROLE);
++        _setRoleAdmin(PENALTY_ROLE, OPS_ADMIN_ROLE);
++        _setRoleAdmin(ROLE_MANAGER_ROLE, OPS_ADMIN_ROLE);
++    }
++
+     // ══════════════════════════════════════════════════════════════════
+     //                       EXTERNAL FUNCTIONS
+     // ══════════════════════════════════════════════════════════════════
+@@ -1747,9 +1840,11 @@
+     // ══════════════════════════════════════════════════════════════════
+ 
+     /**
+-     * @notice Propose new contract references (48h timelock)
+-     * @dev Changes are not applied immediately. After the
+-     *      timelock elapses, call applyContracts() to finalize.
++     * @notice Propose new contract references
++     * @dev Changes are not applied by this call. Call applyContracts() to
++     *      finalize them — in the same governance batch, since
++     *      {CONTRACT_UPDATE_DELAY} is zero and the batch itself already
++     *      waited out the timelock's 7-day critical delay.
+      *      V5 fix: also rejects an address with no code — all three
+      *      are same-chain (L1) contract references, so `code.length`
+      *      is a real, checkable guarantee here (unlike the C-Chain
+@@ -1852,11 +1947,11 @@
+     }
+ 
+     /**
+-     * @notice Propose a UUPS upgrade (48h timelock)
+-     * @dev H-01 Round 3 audit fix: upgrades cannot be executed
+-     *      immediately. The admin must propose the new
+-     *      implementation, wait UPGRADE_DELAY (48h), then
+-     *      call upgradeToAndCall(). The _authorizeUpgrade()
++     * @notice Propose a UUPS upgrade
++     * @dev The admin must propose the new implementation, then
++     *      call upgradeToAndCall() — in the same governance batch, since
++     *      {UPGRADE_DELAY} is zero and the batch itself already waited out
++     *      the timelock's 7-day critical delay. The _authorizeUpgrade()
+      *      function verifies that the proposed implementation
+      *      matches and the timelock has elapsed.
+      *      MUST be combined with a multisig wallet for production.
+@@ -2012,20 +2107,28 @@
+ 
+     /**
+      * @notice Pause all operations
+-     * @dev Only DEFAULT_ADMIN_ROLE can pause. Blocks epoch
+-     *      processing, heartbeats, claims, and recording.
++     * @dev PAUSER_ROLE only. Blocks epoch processing, heartbeats, claims, and
++     *      recording. The role is deliberately separate from
++     *      DEFAULT_ADMIN_ROLE — the only key that can replace this contract's
++     *      code through {_authorizeUpgrade} — so the guardian that halts the
++     *      contract is never the key that can also upgrade it. How an external
++     *      controller drives it: grant PAUSER_ROLE to PauseController; three
++     *      guardians approve the `pause()` call, the controller executes it as
++     *      its own call, and only then does {_pause} run.
+      */
+     function pause()
+         external
+-        onlyRole(DEFAULT_ADMIN_ROLE)
++        onlyRole(PAUSER_ROLE)
+     {
+         _pause();
+     }
+ 
+     /**
+      * @notice Unpause operations
+-     * @dev Only DEFAULT_ADMIN_ROLE can unpause. Resumes
+-     *      normal contract operation after emergency.
++     * @dev PAUSER_ROLE only — the same role as {pause}, so whoever can halt
++     *      the contract can restore it and a halt can never outlive its cause
++     *      for want of a second role. Resumes normal contract operation after
++     *      an emergency.
+      *
+      *      V5: reverts if more than {MAX_UNSKIPPED_PENDING_EPOCHS}
+      *      epochs are pending and un-skipped. Without this, an admin
+@@ -2043,7 +2146,7 @@
+      */
+     function unpause()
+         external
+-        onlyRole(DEFAULT_ADMIN_ROLE)
++        onlyRole(PAUSER_ROLE)
+     {
+         if (!_ossified) {
+             uint256 currentEpoch = getCurrentEpoch();
+@@ -2806,9 +2909,10 @@
+ 
+     /**
+      * @notice Authorize contract upgrade
+-     * @dev H-01 Round 3 audit fix: verifies that the upgrade
+-     *      was proposed via proposeUpgrade() and the 48h timelock
+-     *      has elapsed. Reverts if contract is ossified or if the
++     * @dev Verifies that the upgrade was proposed via proposeUpgrade() for
++     *      this exact implementation, and that {UPGRADE_DELAY} has elapsed
++     *      (zero: the timelock's 7-day critical delay already ran). Reverts
++     *      if the contract is ossified or if the
+      *      implementation address does not match the proposal.
+      *      MUST be combined with a multisig wallet for production.
+      * @param newImplementation Address of new implementation

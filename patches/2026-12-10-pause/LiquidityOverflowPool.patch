@@ -1,0 +1,126 @@
+diff --git a/contracts/liquidity/LiquidityOverflowPool.sol b/contracts/liquidity/LiquidityOverflowPool.sol
+index 9584d11..0071a8a 100644
+--- a/contracts/liquidity/LiquidityOverflowPool.sol
++++ b/contracts/liquidity/LiquidityOverflowPool.sol
+@@ -74,6 +74,15 @@
+  * - CEI pattern throughout
+  * - Emergency withdrawal available even when paused
+  * - AccessControl for admin operations
++ *
++ * Governance hardening (2026-12-10 — reinitializeV2):
++ * - Pause split: `PAUSER_ROLE` gates BOTH {pause} and {unpause}, so the key
++ *   that stops the pool is not the key that can replace its code
++ *   ({_authorizeUpgrade} stays on DEFAULT_ADMIN_ROLE).
++ * - `POOL_MANAGER_ROLE` (pool list, weights, vesting parameters, active
++ *   flags) is administered by `OPS_ADMIN_ROLE` instead of the timelock, so
++ *   routine pool maintenance no longer needs a governance vote. It is an
++ *   operational role: it moves no funds, grants no roles and cannot upgrade.
+  */
+ contract LiquidityOverflowPool is
+     AccessControlUpgradeable,
+@@ -132,6 +141,29 @@
+     bytes32 public constant POOL_MANAGER_ROLE =
+         keccak256("POOL_MANAGER_ROLE");
+ 
++    /// @notice Role for the emergency pause guardian
++    /// @dev Split out of DEFAULT_ADMIN_ROLE (2026-12-10). The key that can
++    ///      stop the pool must never be the key that can replace its code:
++    ///      {_authorizeUpgrade} stays gated on DEFAULT_ADMIN_ROLE, and a
++    ///      PAUSER_ROLE holder can only {pause} and {unpause} — it cannot
++    ///      stake, claim, move LP tokens, change a pool or upgrade. Grant it to
++    ///      PauseController, which needs several guardian approvals per action.
++    ///      Declared `constant`, so it consumes no storage slot and shifts no
++    ///      existing variable.
++    bytes32 public constant PAUSER_ROLE =
++        keccak256("PAUSER_ROLE");
++
++    /// @notice Administers POOL_MANAGER_ROLE
++    /// @dev Keeps routine pool maintenance off the upgrade key: an ops
++    ///      multisig can add a pool, rebalance weights, change a vesting split
++    ///      or deactivate a pool without holding DEFAULT_ADMIN_ROLE. Deliberately
++    ///      narrow: it administers POOL_MANAGER_ROLE and nothing else — not
++    ///      DEFAULT_ADMIN_ROLE, not PAUSER_ROLE, not itself (see
++    ///      {reinitializeV2}). Declared `constant`, so it consumes no storage
++    ///      slot.
++    bytes32 public constant OPS_ADMIN_ROLE =
++        keccak256("OPS_ADMIN_ROLE");
++
+     /// @notice Precision factor for accRewardPerShare (1e18)
+     uint256 public constant PRECISION = 1e18;
+ 
+@@ -407,6 +439,39 @@
+         protocolTreasury = treasury;
+     }
+ 
++    /**
++     * @notice Governance hardening initializer (2026-12-10) — pause split and
++     *         operational-role administration
++     * @dev Runs once, inside the `upgradeToAndCall` that installs this
++     *      implementation, so the role wiring and the new code land in the same
++     *      transaction and there is no block in which the proxy has the new
++     *      code but the old role admins.
++     *
++     *      What it does:
++     *      1. Seeds {OPS_ADMIN_ROLE} and {PAUSER_ROLE} on the caller. The
++     *         caller is the timelock (the only DEFAULT_ADMIN_ROLE holder), so
++     *         the result is the status quo — it can still administer
++     *         POOL_MANAGER_ROLE and can still stop the pool. Nothing is
++     *         orphaned; the same governance batch then grants both roles to
++     *         their real holders (PauseController and the ops safe) as
++     *         separate actions.
++     *      2. Routes POOL_MANAGER_ROLE to {OPS_ADMIN_ROLE} as its admin.
++     *
++     *      What it deliberately does NOT do: {OPS_ADMIN_ROLE} never becomes
++     *      admin of DEFAULT_ADMIN_ROLE, PAUSER_ROLE or itself, so an ops key
++     *      cannot escalate to upgrade authority and cannot mint pause keys.
++     */
++    function reinitializeV2()
++        external
++        onlyRole(DEFAULT_ADMIN_ROLE)
++        reinitializer(2)
++    {
++        _grantRole(OPS_ADMIN_ROLE, _msgSender());
++        _grantRole(PAUSER_ROLE, _msgSender());
++
++        _setRoleAdmin(POOL_MANAGER_ROLE, OPS_ADMIN_ROLE);
++    }
++
+     // ══════════════════════════════════════════════════════════════════
+     //                       OVERFLOW DISTRIBUTION
+     // ══════════════════════════════════════════════════════════════════
+@@ -842,22 +907,31 @@
+ 
+     /**
+      * @notice Pause the contract
+-     * @dev Blocks staking and overflow distribution.
+-     *      Claims and emergency withdrawals remain available.
++     * @dev PAUSER_ROLE only. Blocks staking and overflow distribution;
++     *      claims and emergency withdrawals remain available, so a halt can
++     *      never strand a user's LP tokens. The role is deliberately separate
++     *      from DEFAULT_ADMIN_ROLE — the only key that can replace this
++     *      contract's code through {_authorizeUpgrade} — so the guardian that
++     *      halts the pool is never the key that can also upgrade it. How an
++     *      external controller drives it: grant PAUSER_ROLE to PauseController;
++     *      three guardians approve the `pause()` call, the controller executes
++     *      it as its own call, and only then does {_pause} run.
+      */
+     function pause()
+         external
+-        onlyRole(DEFAULT_ADMIN_ROLE)
++        onlyRole(PAUSER_ROLE)
+     {
+         _pause();
+     }
+ 
+     /**
+      * @notice Unpause the contract
++     * @dev PAUSER_ROLE only — the same role as {pause}, so a halt can never
++     *      outlive its cause for want of a second role.
+      */
+     function unpause()
+         external
+-        onlyRole(DEFAULT_ADMIN_ROLE)
++        onlyRole(PAUSER_ROLE)
+     {
+         _unpause();
+     }

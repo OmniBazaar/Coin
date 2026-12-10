@@ -1,6 +1,6 @@
 # Pause-role patches — draft 1 (2026-12-10)
 
-Eight of the ten upgrades in `FIX_GOVERNANCE.md` P-03/P-04, drafted and
+All ten upgrades in `FIX_GOVERNANCE.md` P-03/P-04, drafted and
 storage-checked. **Not applied, not merged, not audited.** They are here so the
 work is reviewable and survives a session boundary.
 
@@ -14,22 +14,47 @@ work is reviewable and survives a session boundary.
 | `OmniCore.patch` | PAUSER_ROLE split (ADMIN_ROLE keeps upgrades) | 75 slots, identical | 19,682 → 20,347 B |
 | `OmniMarketplace.patch` | PAUSER_ROLE split + `UPGRADE_DELAY` 48h → 0 | 60 slots, identical | 10,022 → 10,600 B |
 | `StakingRewardPool.patch` | PAUSER_ROLE split | 75 slots, identical | 9,511 → 10,111 B |
+| `OmniValidatorRewards.patch` | PAUSER_ROLE split + both 48h delays → 0 + OPS_ADMIN for BLOCKCHAIN/PENALTY/ROLE_MANAGER | 43 slots, identical | 23,439 → 24,377 B (199 B spare) |
+| `LiquidityOverflowPool.patch` | PAUSER_ROLE split + OPS_ADMIN for POOL_MANAGER | 9 slots, identical | 10,530 → 11,436 B |
+| `UnifiedFeeVault.trim.patch` | trim only: drop the duplicate `__EIP712_init` in `initializeV2` | 52 slots, identical | −191 B (684 B headroom after the pause patch) |
+| `PerpetualSettlement.trim.patch` | trim only: route three copies of the liquidation predicate through `_liquidationActive()` | 35 slots, identical | −177 B (534 B headroom, enough for the reinitializer) |
 
 Apply with `git apply patches/2026-12-10-pause/<name>.patch` from `Coin/`.
 
-## Two constraints the drafts hit (EIP-170)
+## The EIP-170 constraint, and how it is now solved
 
-`UnifiedFeeVault` and `PerpetualSettlement` cannot take a reinitializer: it costs
-~351 bytes and they are already within 16 and 8 bytes of the 24,576-byte limit.
-Consequences:
+`UnifiedFeeVault` and `PerpetualSettlement` sat 16 and 8 bytes under the 24,576-byte
+limit, so neither could take the ~351-byte reinitializer that seeds the new role.
+Two trim patches fix that without changing behaviour:
 
-- **UnifiedFeeVault**: grant `PAUSER_ROLE` in the same proposal as the upgrade,
-  as a second action in the batch (the upgrade call itself cannot grant it).
-- **PerpetualSettlement**: `_setRoleAdmin(ORACLE_ROLE/LIQUIDATOR_ROLE/
-  INSURANCE_MANAGER_ROLE, OPS_ADMIN_ROLE)` runs in `initialize()` only, so on the
-  live proxy the ops roles stay timelock-administered until bytecode is freed.
-  Freeing 8 bytes is enough (for example replacing one revert string with a
-  custom error); do that before the upgrade and the reinitializer fits.
+- **UnifiedFeeVault −191 B**: `initializeV2` called `__EIP712_init("OmniBazaar","1")`
+  a second time; `initialize` had already done it, and `initializeV2`'s own
+  `NotInitialized` guard on `stakingPool`/`protocolTreasury` proves `initialize`
+  ran first. Headroom after the pause patch: 684 B.
+- **PerpetualSettlement −177 B**: three sites open-coded the negation of
+  `_liquidationActive()`; they now call it. Same inputs, same reverts, same returns.
+  Headroom after the pause patch: 534 B — enough for the reinitializer, so its
+  `OPS_ADMIN_ROLE` routing can now run at upgrade time instead of only on a fresh
+  deploy.
+
+Apply order: either patch order works; the trim and the pause patch touch disjoint
+code and converge to identical trees.
+
+## Blast radius of setting the validator-rewards delays to zero
+
+- `Coin/scripts/governance-ovr-v6.ts` and `Coin/scripts/ovr-v6-gov-autopilot.cjs`
+  encode the two-round `proposeUpgrade` → wait 48h → `upgradeToAndCall` flow and must
+  be collapsed into one batch.
+- `Coin/test/OmniValidatorRewards.test.ts:747-753` ("should reject apply before timelock
+  elapses") will fail by design and must be removed with the change.
+- No code in Validator, WebApp, Wallet or Mobile reads either constant.
+
+## One operational hazard introduced on OmniValidatorRewards
+
+A pause held longer than 24 hours makes `unpause` revert `PendingBacklogTooLarge`;
+recovery then needs the timelock's `skipToEpoch`, a ~7-day governance action. The
+guardian runbook must say so: on that contract, pause is for hours, not days, and the
+unpause must be driven the same day.
 
 ## Not covered here
 
