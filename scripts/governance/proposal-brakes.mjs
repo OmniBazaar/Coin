@@ -2,41 +2,31 @@
 /**
  * proposal-brakes.mjs — P-02 of FIX_GOVERNANCE.md.
  *
- * Makes the emergency brakes real. Ten calls in one CRITICAL proposal, because
- * eight of the ten are grantRole/revokeRole and grantRole is a hardcoded
- * critical selector on OmniTimelockController.
+ * Ten calls in one CRITICAL proposal. It does three jobs:
  *
- *   1  OmniCore.grantRole(ADMIN_ROLE, timelock)
- *        OmniCore's ADMIN_ROLE has no holder at all. It gates pause(), it gates
- *        _authorizeUpgrade (so OmniCore currently CANNOT be upgraded by anyone),
- *        and OmniBridge checks core.ADMIN_ROLE in seven places. One grant fixes
- *        all three.
- *   2  timelock.grantRole(CANCELLER_ROLE, guardian 0xe33c9718…)
- *        The live guardian holds no cancel right on the live timelock.
- *   3  OmniRewardManager.grantRole(PAUSER_ROLE, PauseController)
- *   4  PerpetualSettlement.grantRole(PAUSER_ROLE, PauseController)
- *   5  MintController.grantRole(PAUSER_ROLE, PauseController)
- *        These three already declare PAUSER_ROLE; no upgrade needed.
- *   6  OmniTreasuryV2.grantRole(GUARDIAN_ROLE, PauseController)
- *   7  POLManager.grantRole(GUARDIAN_ROLE, PauseController)
- *   8  OmniBridge.setEmergencyGuardian(guardian 0xe33c9718…)
- *        Points the bridge's guardian check at the live guardian instead of the
- *        retired one.
- *   9  OmniTreasuryV2.revokeRole(GUARDIAN_ROLE, old guardian 0x60752E57…)
- *  10  POLManager.revokeRole(GUARDIAN_ROLE, old guardian 0x60752E57…)
+ *   A. Unblocks the protocol. OmniCore.ADMIN_ROLE has no holder at all; it gates
+ *      pause(), _authorizeUpgrade (OmniCore cannot be upgraded by anyone today)
+ *      and seven OmniBridge admin functions. One grant fixes all three.
  *
- * Idempotent: each action is skipped when it is already in the desired state, so
- * a re-run after a partial execution prints what is left instead of reverting.
- * Refuses to revoke the old guardian in a run where the matching grant is absent
- * or skipped as unsafe.
+ *   B. Removes the compromised deployer key from validator economics. On
+ *      OmniRegistration, PROVISIONER_ROLE is the ADMIN of VALIDATOR_ROLE, so that
+ *      key can grant validator status to any address it likes. It also holds
+ *      RECORDER_ROLE on ValidatorActivityLedger.
  *
- * PREREQUISITE: PauseController must be deployed (deploy-pause-controller.cjs)
- * and its address passed with --controller, or recorded in
- * Coin/deployments/mainnet.json as contracts.PauseController.
+ *   C. Wires and retires guardian authority: gives the veto to the guardian that
+ *      points at the live timelock, gives the pause controller the one contract
+ *      whose pause AND unpause share a role, repoints the bridge, and revokes the
+ *      stale guardian's instant pause over two treasuries.
+ *
+ * Idempotent: each action is skipped when it is already in the desired state.
+ * Refuses to revoke from the live guardian or the timelock.
+ *
+ * PREREQUISITE: PauseController deployed (deploy-pause-controller.cjs) and passed
+ * with --controller, or recorded in Coin/deployments/mainnet.json.
  *
  * USAGE (from the folder that holds your .pk files):
- *   node proposal-brakes.mjs --controller 0xYourPauseController --key-dir C:\Users\rickc\ob-keys
- *   node proposal-brakes.mjs --controller 0xYourPauseController --key-dir C:\Users\rickc\ob-keys --execute
+ *   node proposal-brakes.mjs --controller 0xYourController --key-dir C:\Users\rickc\ob-keys
+ *   node proposal-brakes.mjs --controller 0xYourController --key-dir C:\Users\rickc\ob-keys --execute
  *
  * Read-only without --execute. The key is chosen BY DERIVED ADDRESS and never
  * printed.
@@ -52,15 +42,18 @@ const TIMELOCK = "0x4f78386cA05E333639151fe0508b21D893CaD222";
 const PROPOSAL_SENDER = "0x5169ce023c76f516710395bdad053d935c054aa2";
 const PROPOSAL_TYPE_CRITICAL = 1;
 
-/** The guardian that is wired to the live timelock (Coin/deployments/emergency-guardian.json). */
+/** The guardian wired to the live timelock (Coin/deployments/emergency-guardian.json). */
 const GUARDIAN = "0xe33c9718767fe77C610Ad4F7DA29dA58Ca0a85Ee";
-/** The guardian whose immutable TIMELOCK() points at the superseded controller. */
+/** The guardian whose immutable TIMELOCK() points at the superseded controller, and whose
+ *  five signers are NOT the current five. */
 const OLD_GUARDIAN = "0x60752E5762C4eC606730bad3806a1139825BC2e6";
+/** In the intruder's November environment dump; must hold nothing. */
+const COMPROMISED = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
 
 const OMNICORE = "0xa7680b25C0483E6d9E8AdD01e3FeEE33ABD43ce6";
+const OMNIREGISTRATION = "0x2B05cbA7740EE483f6151Fa40CF5D48C45A1AD88";
+const VALIDATOR_LEDGER = "0xd87a8673f95a2ED17e13Ade4D4F88CE73b0A439e";
 const REWARD_MANAGER = "0x3138855f8EdAA2D41f1a2Ae5Cc0C0052b61e9de3";
-const PERPETUAL = "0x25d1DcA5909d8106cF54395763d3D221B52af5B5";
-const TREASURY_V1 = "0xc17A75266474aE62B9449A029A1Da7DC0D5bdA23";
 const TREASURY_V2 = "0x17624a2DCCc71E4c35DA97d633025fE2badD3477";
 const POL_MANAGER = "0xBdc9687DF650B8eF5Bc7a9d9a9ABE5A18a6DbAF8";
 const BRIDGE = "0x0620F30363A64363F0BA4D05F25C6AC15f178Fe8";
@@ -72,6 +65,9 @@ const ACCESS_ABI = [
   "function ADMIN_ROLE() view returns (bytes32)",
   "function PAUSER_ROLE() view returns (bytes32)",
   "function GUARDIAN_ROLE() view returns (bytes32)",
+  "function VALIDATOR_ROLE() view returns (bytes32)",
+  "function PROVISIONER_ROLE() view returns (bytes32)",
+  "function RECORDER_ROLE() view returns (bytes32)",
 ];
 
 const BRIDGE_ABI = [
@@ -111,10 +107,16 @@ function parseArgs() {
   const argv = process.argv.slice(2);
   let keyDir = "C:\\Users\\rickc\\ob-keys";
   let controller = null;
+  let batch = "all";
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--execute") continue;
-    if (arg === "--key-dir") {
+    if (arg === "--batch") {
+      batch = argv[i + 1] ?? batch;
+      i += 1;
+    } else if (arg.startsWith("--batch=")) {
+      batch = arg.slice("--batch=".length);
+    } else if (arg === "--key-dir") {
       keyDir = argv[i + 1] ?? keyDir;
       i += 1;
     } else if (arg.startsWith("--key-dir=")) {
@@ -130,7 +132,10 @@ function parseArgs() {
       );
     }
   }
-  return { keyDir, controller, execute: argv.includes("--execute") };
+  if (!["all", "security", "pause"].includes(batch)) {
+    throw new Error(`--batch must be all, security or pause (got ${batch})`);
+  }
+  return { keyDir, controller, batch, execute: argv.includes("--execute") };
 }
 
 /** Read contracts.PauseController from the manifest when --controller is absent. */
@@ -178,23 +183,28 @@ function resolveKeyByAddress(keyDir, wanted) {
 }
 
 async function main() {
-  const { keyDir, controller: controllerArg, execute } = parseArgs();
+  const { keyDir, controller: controllerArg, batch, execute } = parseArgs();
   const provider = new ethers.JsonRpcProvider(RPC_URL, CHAIN_ID, {
     staticNetwork: true,
   });
 
-  const controller = controllerArg ?? controllerFromManifest();
-  if (!controller) {
-    throw new Error(
-      "no PauseController address: pass --controller 0x… (deploy it first with deploy-pause-controller.cjs).",
-    );
-  }
-  if (!ethers.isAddress(controller) || controller === ethers.ZeroAddress) {
-    throw new Error(`invalid --controller address: ${controller}`);
-  }
-  const controllerCode = await provider.getCode(controller);
-  if (controllerCode === "0x") {
-    throw new Error(`${controller} has no code on chain ${CHAIN_ID} — deploy PauseController first.`);
+  const needsController = batch !== "security";
+  let controller = controllerArg ?? controllerFromManifest();
+  // In the security batch the controller is never used, but ethers refuses to
+  // encode a null address in the array we build anyway; fall back to a real one.
+  if (!needsController && !controller) controller = TIMELOCK;
+  if (needsController) {
+    if (!controller) {
+      throw new Error(
+        "no PauseController address: pass --controller 0x… (deploy it first with deploy-pause-controller.cjs), or use --batch security which needs no controller.",
+      );
+    }
+    if (!ethers.isAddress(controller) || controller === ethers.ZeroAddress) {
+      throw new Error(`invalid --controller address: ${controller}`);
+    }
+    if ((await provider.getCode(controller)) === "0x") {
+      throw new Error(`${controller} has no code on chain ${CHAIN_ID} — deploy PauseController first.`);
+    }
   }
 
   const gov = new ethers.Contract(GOVERNOR, GOVERNOR_ABI, provider);
@@ -204,40 +214,43 @@ async function main() {
 
   // The controller must be a PauseController wired to THIS timelock and THIS
   // guardian. Probing the getters catches a wrong address before any proposal.
-  const ctl = new ethers.Contract(controller, CONTROLLER_ABI, provider);
-  let ctlTimelock;
-  let ctlGuardians;
-  let ctlThreshold;
-  let ctlDelay;
-  try {
-    [ctlTimelock, ctlGuardians, ctlThreshold, ctlDelay] = await Promise.all([
-      ctl.TIMELOCK(),
-      ctl.GUARDIANS(),
-      ctl.UNPAUSE_THRESHOLD(),
-      ctl.UNPAUSE_DELAY(),
-    ]);
-  } catch (error) {
-    throw new Error(
-      `${controller} does not answer the PauseController getters ` +
-        `(TIMELOCK/GUARDIANS/UNPAUSE_THRESHOLD/UNPAUSE_DELAY): ` +
-        `${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  if (ctlTimelock.toLowerCase() !== TIMELOCK.toLowerCase()) {
-    throw new Error(
-      `controller TIMELOCK() is ${ctlTimelock}, expected ${TIMELOCK} — refusing to grant pause rights to a controller the live timelock cannot force-pause.`,
-    );
-  }
-  if (ctlGuardians.toLowerCase() !== GUARDIAN.toLowerCase()) {
-    throw new Error(
-      `controller GUARDIANS() is ${ctlGuardians}, expected ${GUARDIAN} — refusing to wire a controller that reads a different guardian set.`,
-    );
+  let ctlTimelock = null;
+  let ctlGuardians = null;
+  let ctlThreshold = null;
+  let ctlDelay = null;
+  if (needsController) {
+    const ctl = new ethers.Contract(controller, CONTROLLER_ABI, provider);
+    try {
+      [ctlTimelock, ctlGuardians, ctlThreshold, ctlDelay] = await Promise.all([
+        ctl.TIMELOCK(),
+        ctl.GUARDIANS(),
+        ctl.UNPAUSE_THRESHOLD(),
+        ctl.UNPAUSE_DELAY(),
+      ]);
+    } catch (error) {
+      throw new Error(
+        `${controller} does not answer the PauseController getters ` +
+          `(TIMELOCK/GUARDIANS/UNPAUSE_THRESHOLD/UNPAUSE_DELAY): ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (ctlTimelock.toLowerCase() !== TIMELOCK.toLowerCase()) {
+      throw new Error(
+        `controller TIMELOCK() is ${ctlTimelock}, expected ${TIMELOCK} — refusing to grant pause rights to a controller the live timelock cannot force-pause.`,
+      );
+    }
+    if (ctlGuardians.toLowerCase() !== GUARDIAN.toLowerCase()) {
+      throw new Error(
+        `controller GUARDIANS() is ${ctlGuardians}, expected ${GUARDIAN} — refusing to wire a controller that reads a different guardian set.`,
+      );
+    }
   }
 
   const ac = (address) => new ethers.Contract(address, ACCESS_ABI, provider);
   const core = ac(OMNICORE);
+  const registration = ac(OMNIREGISTRATION);
+  const ledger = ac(VALIDATOR_LEDGER);
   const rewards = ac(REWARD_MANAGER);
-  const treasuryV1 = ac(TREASURY_V1);
   const treasury = ac(TREASURY_V2);
   const pol = ac(POL_MANAGER);
 
@@ -256,34 +269,45 @@ async function main() {
     treasuryGuardian,
     polGuardian,
     cancellerRole,
+    validatorRole,
+    provisionerRole,
+    recorderRole,
   ] = await Promise.all([
     roleOf(core, "ADMIN_ROLE"),
     roleOf(rewards, "PAUSER_ROLE"),
     roleOf(treasury, "GUARDIAN_ROLE"),
     roleOf(pol, "GUARDIAN_ROLE"),
     roleOf(timelock, "CANCELLER_ROLE"),
+    roleOf(registration, "VALIDATOR_ROLE"),
+    roleOf(registration, "PROVISIONER_ROLE"),
+    roleOf(ledger, "RECORDER_ROLE"),
   ]);
 
   const [
     coreAdminHeld,
     cancellerHeld,
+    cancellerOldHeld,
     rewardsHeld,
     treasuryOldHeld,
-    treasuryV1OldHeld,
     polOldHeld,
+    regValidatorHeld,
+    regProvisionerHeld,
+    ledgerRecorderHeld,
     guardianCount,
     currentBridgeGuardian,
   ] = await Promise.all([
     core.hasRole(coreAdmin, TIMELOCK),
     timelock.hasRole(cancellerRole, GUARDIAN),
+    timelock.hasRole(cancellerRole, OLD_GUARDIAN),
     rewards.hasRole(rewardsPauser, controller),
     treasury.hasRole(treasuryGuardian, OLD_GUARDIAN),
-    treasuryV1.hasRole(treasuryGuardian, OLD_GUARDIAN),
     pol.hasRole(polGuardian, OLD_GUARDIAN),
+    registration.hasRole(validatorRole, COMPROMISED),
+    registration.hasRole(provisionerRole, COMPROMISED),
+    ledger.hasRole(recorderRole, COMPROMISED),
     guardian.guardianCount(),
     bridge.emergencyGuardian(),
   ]);
-  const cancellerOldHeld = await timelock.hasRole(cancellerRole, OLD_GUARDIAN);
 
   if (guardianCount < 3n) {
     throw new Error(
@@ -295,7 +319,7 @@ async function main() {
   const ifaceBridge = new ethers.Interface(BRIDGE_ABI);
 
   /** @type {{label: string, target: string, data: string, skip: boolean}[]} */
-  const actions = [
+  const securityActions = [
     {
       label: "OmniCore.grantRole(ADMIN_ROLE, timelock) — unblocks pause, upgrades and the bridge admin surface",
       target: OMNICORE,
@@ -309,25 +333,46 @@ async function main() {
       skip: cancellerHeld,
     },
     {
-      label: "timelock.revokeRole(CANCELLER_ROLE, old guardian) — the old guardian's cancel points at the dead timelock",
+      label: "timelock.revokeRole(CANCELLER_ROLE, old guardian) — its cancel call targets the dead controller",
       target: TIMELOCK,
       data: ifaceAccess.encodeFunctionData("revokeRole", [cancellerRole, OLD_GUARDIAN]),
       skip: !cancellerOldHeld,
     },
     {
-      label: "OmniRewardManager.grantRole(PAUSER_ROLE, PauseController) — the one contract whose pause AND unpause are PAUSER_ROLE",
-      target: REWARD_MANAGER,
-      data: ifaceAccess.encodeFunctionData("grantRole", [rewardsPauser, controller]),
-      skip: rewardsHeld,
-    },
-    {
-      label: "OmniBridge.setEmergencyGuardian(live guardian) — moves the bridge off the retired guardian set",
+      label: "OmniBridge.setEmergencyGuardian(live guardian) — moves the bridge off the stale set",
       target: BRIDGE,
       data: ifaceBridge.encodeFunctionData("setEmergencyGuardian", [GUARDIAN]),
       skip: currentBridgeGuardian.toLowerCase() === GUARDIAN.toLowerCase(),
     },
     {
-      label: "OmniTreasuryV2.revokeRole(GUARDIAN_ROLE, old guardian) — five unknown signers hold an instant pause today",
+      label: "OmniRegistration.revokeRole(PROVISIONER_ROLE, compromised key) — it is the ADMIN of VALIDATOR_ROLE",
+      target: OMNIREGISTRATION,
+      data: ifaceAccess.encodeFunctionData("revokeRole", [provisionerRole, COMPROMISED]),
+      skip: !regProvisionerHeld,
+    },
+    {
+      label: "OmniRegistration.revokeRole(VALIDATOR_ROLE, compromised key)",
+      target: OMNIREGISTRATION,
+      data: ifaceAccess.encodeFunctionData("revokeRole", [validatorRole, COMPROMISED]),
+      skip: !regValidatorHeld,
+    },
+    {
+      label: "ValidatorActivityLedger.revokeRole(RECORDER_ROLE, compromised key)",
+      target: VALIDATOR_LEDGER,
+      data: ifaceAccess.encodeFunctionData("revokeRole", [recorderRole, COMPROMISED]),
+      skip: !ledgerRecorderHeld,
+    },
+  ];
+
+  const pauseActions = needsController ? [
+    {
+      label: "OmniRewardManager.grantRole(PAUSER_ROLE, PauseController) — pause and unpause share this role",
+      target: REWARD_MANAGER,
+      data: ifaceAccess.encodeFunctionData("grantRole", [rewardsPauser, controller ?? TIMELOCK]),
+      skip: rewardsHeld,
+    },
+    {
+      label: "OmniTreasuryV2.revokeRole(GUARDIAN_ROLE, old guardian) — five unknown keys hold an instant pause",
       target: TREASURY_V2,
       data: ifaceAccess.encodeFunctionData("revokeRole", [treasuryGuardian, OLD_GUARDIAN]),
       skip: !treasuryOldHeld,
@@ -338,29 +383,27 @@ async function main() {
       data: ifaceAccess.encodeFunctionData("revokeRole", [polGuardian, OLD_GUARDIAN]),
       skip: !polOldHeld,
     },
-    {
-      label: "OmniTreasury.revokeRole(GUARDIAN_ROLE, old guardian)",
-      target: TREASURY_V1,
-      data: ifaceAccess.encodeFunctionData("revokeRole", [treasuryGuardian, OLD_GUARDIAN]),
-      skip: !treasuryV1OldHeld,
-    },
-  ];
+  ] : [];
 
-  // Safety: never revoke from the live guardian, and never revoke a role the
-  // live guardian is meant to hold.
-  const liveGuardianLower = GUARDIAN.toLowerCase();
+  const actions =
+    batch === "security"
+      ? securityActions
+      : batch === "pause"
+        ? pauseActions
+        : [...securityActions, ...pauseActions];
+
+  // Safety: never revoke from the live guardian or the timelock itself.
   for (const a of actions) {
-    if (a.skip) continue;
-    if (a.label.includes("revokeRole") && a.data.toLowerCase().includes(liveGuardianLower.slice(2))) {
-      throw new Error(`refusing to revoke a role from the live guardian: ${a.label}`);
+    if (a.skip || !a.label.includes("revokeRole")) continue;
+    for (const [who, name] of [
+      [GUARDIAN, "the live guardian"],
+      [TIMELOCK, "the timelock"],
+      [GOVERNOR, "OmniGovernance"],
+    ]) {
+      if (a.data.toLowerCase().includes(who.slice(2).toLowerCase())) {
+        throw new Error(`refusing to revoke a role from ${name}: ${a.label}`);
+      }
     }
-  }
-  if (actions.some((a) => a.label.includes("CANCELLER_ROLE, old guardian") && !a.skip) &&
-      actions.some((a) => a.label.includes("CANCELLER_ROLE, live guardian") && !a.skip)) {
-    // grant (index 1) must precede revoke (index 2); assert order, not presence
-    const gi = actions.findIndex((a) => a.label.includes("CANCELLER_ROLE, live guardian"));
-    const ri = actions.findIndex((a) => a.label.includes("CANCELLER_ROLE, old guardian"));
-    if (gi > ri) throw new Error("internal: CANCELLER_ROLE grant must come before the revoke");
   }
 
   const live = actions.filter((a) => !a.skip);
@@ -368,29 +411,32 @@ async function main() {
   console.log("chain                   : 88008 (OmniCoin L1)");
   console.log("governor                :", GOVERNOR);
   console.log("timelock                :", TIMELOCK);
-  console.log("pause controller        :", controller);
+  console.log("pause controller        :", controller || "(not used in this batch)");
   console.log("live guardian           :", GUARDIAN, `(guardianCount=${guardianCount})`);
   console.log("retired guardian        :", OLD_GUARDIAN);
-  console.log(
-    "controller wiring       :",
-    `timelock=${ctlTimelock} guardians=${ctlGuardians} unpauseThreshold=${ctlThreshold} unpauseDelay=${Number(ctlDelay) / 3600}h`,
-  );
+  if (needsController) {
+    console.log(
+      "controller wiring       :",
+      `timelock=${ctlTimelock} guardians=${ctlGuardians} unpauseThreshold=${ctlThreshold} unpauseDelay=${Number(ctlDelay) / 3600}h`,
+    );
+  }
   console.log("proposal type           : CRITICAL (7-day timelock)");
   console.log("");
   console.log("current state:");
-  console.log("  OmniCore ADMIN_ROLE -> timelock     :", coreAdminHeld);
-  console.log("  timelock CANCELLER -> live guardian :", cancellerHeld);
-  console.log("  RewardManager PAUSER -> controller  :", rewardsHeld);
-  console.log("  timelock CANCELLER -> old guardian  :", cancellerOldHeld);
-  console.log("  TreasuryV2 GUARDIAN -> old guardian :", treasuryOldHeld);
-  console.log("  POLManager GUARDIAN -> old guardian :", polOldHeld);
-  console.log("  OmniTreasury GUARDIAN -> old guardian:", treasuryV1OldHeld);
-  console.log("  bridge emergencyGuardian            :", currentBridgeGuardian);
+  console.log("  OmniCore ADMIN_ROLE -> timelock        :", coreAdminHeld);
+  console.log("  timelock CANCELLER -> live guardian    :", cancellerHeld);
+  console.log("  timelock CANCELLER -> old guardian     :", cancellerOldHeld);
+  console.log("  RewardManager PAUSER -> controller     :", rewardsHeld);
+  console.log("  Registration VALIDATOR -> compromised  :", regValidatorHeld);
+  console.log("  Registration PROVISIONER -> compromised:", regProvisionerHeld);
+  console.log("  Ledger RECORDER -> compromised         :", ledgerRecorderHeld);
+  console.log("  TreasuryV2 GUARDIAN -> old guardian    :", treasuryOldHeld);
+  console.log("  POLManager GUARDIAN -> old guardian    :", polOldHeld);
+  console.log("  bridge emergencyGuardian               :", currentBridgeGuardian);
   console.log("");
   console.log(`actions to include: ${live.length} of ${actions.length} (max 10)`);
   actions.forEach((a, i) => {
-    const mark = a.skip ? "skip" : "SEND";
-    console.log(`  ${String(i + 1).padStart(2)} ${mark}  ${a.label}`);
+    console.log(`  ${String(i + 1).padStart(2)} ${a.skip ? "skip" : "SEND"}  ${a.label}`);
   });
 
   if (live.length === 0) {
@@ -401,6 +447,15 @@ async function main() {
     throw new Error(
       `MAX_ACTIONS is 10; this batch would need ${live.length}. Split it and re-run.`,
     );
+  }
+
+  // The compromised-key revokes are pointless if any of them is dropped for space.
+  for (const must of ["PROVISIONER_ROLE, compromised", "VALIDATOR_ROLE, compromised", "RECORDER_ROLE, compromised"]) {
+    const a = actions.find((x) => x.label.includes(must));
+    if (!a) throw new Error(`internal: missing action for ${must}`);
+    if (a.skip) {
+      console.log(`\nnote: ${must} is already clear on chain`);
+    }
   }
 
   const blockNumber = await provider.getBlockNumber();
@@ -418,10 +473,12 @@ async function main() {
   }
 
   const DESCRIPTION =
-    "P-02 FIX_GOVERNANCE: make the emergency brakes real. " +
-    `Grant OmniCore ADMIN_ROLE to the timelock (unblocks pause, upgrades and the bridge admin surface), grant CANCELLER_ROLE to the live guardian ${GUARDIAN}, ` +
-    `grant pause authority to PauseController ${controller} on five contracts, repoint the bridge guardian, and retire the old guardian ${OLD_GUARDIAN}. ` +
-    "No code changes; no funds move.";
+    "P-02 FIX_GOVERNANCE: brakes and compromised-key cleanup. " +
+    "Grant OmniCore ADMIN_ROLE to the timelock (unblocks pause, upgrades and the bridge admin surface); " +
+    `grant CANCELLER_ROLE to the live guardian ${GUARDIAN} and revoke it from the retired guardian ${OLD_GUARDIAN}; ` +
+    `grant pause authority to PauseController ${controller} on the reward manager; repoint the bridge guardian; ` +
+    `revoke VALIDATOR_ROLE, PROVISIONER_ROLE and RECORDER_ROLE from the compromised deployer key ${COMPROMISED}; ` +
+    `revoke GUARDIAN_ROLE from the retired guardian on the treasury and the POL manager. No code changes; no funds move.`;
 
   if (!execute) {
     console.log("\nDRY RUN — nothing sent. Re-run with --execute to submit the proposal.");
