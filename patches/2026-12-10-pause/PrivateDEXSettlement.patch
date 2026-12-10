@@ -1,0 +1,86 @@
+diff --git a/contracts/privacy/PrivateDEXSettlement.sol b/contracts/privacy/PrivateDEXSettlement.sol
+index 2e5727e..cb95e41 100644
+--- a/contracts/privacy/PrivateDEXSettlement.sol
++++ b/contracts/privacy/PrivateDEXSettlement.sol
+@@ -189,6 +189,17 @@ contract PrivateDEXSettlement is
+     /// @notice Role for matchers (validator off-chain matcher service).
+     bytes32 public constant SETTLER_ROLE = keccak256("SETTLER_ROLE");
+ 
++    /// @notice Role for the emergency pause guardian.
++    /// @dev Split out of DEFAULT_ADMIN_ROLE: the key that can halt settlement
++    ///      must never be the key that can replace this contract's code (UUPS
++    ///      upgrades stay gated on DEFAULT_ADMIN_ROLE, and the pause gate used
++    ///      to be the same admin role). A PAUSER_ROLE holder can only {pause}
++    ///      and {unpause} — it cannot move collateral, redirect a fee, cancel a
++    ///      settlement or upgrade. Grant it to a controller that needs several
++    ///      approvals (a 3-of-N Safe, for example). Declared `constant`, so it
++    ///      consumes no storage slot.
++    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
++
+     /// @notice Basis-points divisor (100 %).
+     uint256 public constant BASIS_POINTS_DIVISOR = 10_000;
+ 
+@@ -631,6 +642,10 @@ contract PrivateDEXSettlement is
+         __EIP712_init("OmniBazaar PrivateDEXSettlement", "1");
+ 
+         _grantRole(DEFAULT_ADMIN_ROLE, admin);
++        // Seed the pause guardian on the deploy key so a fresh deployment can
++        // be halted from block one. The operator then grants PAUSER_ROLE to a
++        // multi-approval guardian controller and renounces it here.
++        _grantRole(PAUSER_ROLE, admin);
+         for (uint256 i = 0; i < settlers.length; ++i) {
+             address s = settlers[i];
+             if (s == address(0)) revert InvalidAddress();
+@@ -672,6 +687,30 @@ contract PrivateDEXSettlement is
+         _bootstrapSnapshot(seed, l1Block, 1);
+     }
+ 
++    /**
++     * @notice One-time post-upgrade wiring of the pause guardian (version 3)
++     * @dev Run it in the same transaction as the upgrade:
++     *      `upgradeToAndCall(impl,
++     *      abi.encodeCall(PrivateDEXSettlement.initializeV3, (pauser)))`.
++     *      Without it the upgraded proxy has no PAUSER_ROLE holder, so nobody
++     *      could halt settlement until DEFAULT_ADMIN_ROLE granted the role.
++     *
++     *      It grants ONLY {PAUSER_ROLE}: no collateral, fee recipient,
++     *      committee parameter or other authority is touched, so a mis-signed
++     *      upgrade cannot escalate with it. Choose a controller that needs
++     *      several approvals (a 3-of-N Safe); that controller, not the upgrade
++     *      key, is then the only thing that can halt settlement. Uses
++     *      `reinitializer(3)` because `initialize` ran at version 1 and
++     *      {initializeV2} at version 2.
++     * @param pauser Address that becomes the pause guardian. MUST be non-zero.
++     */
++    function initializeV3(
++        address pauser
++    ) external reinitializer(3) onlyRole(DEFAULT_ADMIN_ROLE) {
++        if (pauser == address(0)) revert InvalidAddress();
++        _grantRole(PAUSER_ROLE, pauser);
++    }
++
+     /**
+      * @notice Admin-gated update of committee (N, M) parameters.
+      * @param newCommitteeSize New N.
+@@ -1307,13 +1346,18 @@ contract PrivateDEXSettlement is
+     // EXTERNAL — ADMIN (PAUSE + OSSIFICATION)
+     // ========================================================================
+ 
+-    /// @notice Pause settlements (admin emergency control).
+-    function pause() external onlyRole(DEFAULT_ADMIN_ROLE) {
++    /// @notice Pause settlements (guardian emergency control).
++    /// @dev PAUSER_ROLE only, so the key that can halt settlement is never the
++    ///      DEFAULT_ADMIN_ROLE key that can replace this contract's code. User
++    ///      escape paths ({cancelPrivateIntent}, {invalidateNonce}) stay open
++    ///      while paused (audit M-01).
++    function pause() external onlyRole(PAUSER_ROLE) {
+         _pause();
+     }
+ 
+     /// @notice Resume settlements.
+-    function unpause() external onlyRole(DEFAULT_ADMIN_ROLE) {
++    /// @dev PAUSER_ROLE only.
++    function unpause() external onlyRole(PAUSER_ROLE) {
+         _unpause();
+     }
+ 

@@ -1,0 +1,55 @@
+diff --git a/contracts/UnifiedFeeVault.sol b/contracts/UnifiedFeeVault.sol
+index e5684ff..ac6dd17 100644
+--- a/contracts/UnifiedFeeVault.sol
++++ b/contracts/UnifiedFeeVault.sol
+@@ -247,6 +247,25 @@ contract UnifiedFeeVault is
+     bytes32 public constant ADMIN_ROLE =
+         keccak256("ADMIN_ROLE");
+ 
++    /// @notice Role for the emergency pause guardian
++    /// @dev Split out of ADMIN_ROLE: the key that can stop the vault must never
++    ///      be the key that can replace its code. UUPS upgrades stay gated on
++    ///      DEFAULT_ADMIN_ROLE (see {_authorizeUpgrade}); a PAUSER_ROLE holder
++    ///      can only {pause} and {unpause} — it cannot move funds, change a
++    ///      recipient or upgrade. Grant it to a controller that needs several
++    ///      approvals (a 3-of-N Safe, for example). Declared `constant`, so it
++    ///      consumes no storage slot and shifts no existing variable.
++    ///
++    ///      No initializer grants it: this vault runs within ~150 bytes of the
++    ///      24,576-byte EIP-170 limit, and seeding the role cost more than the
++    ///      remaining headroom. Grant it explicitly, in the same batch as the
++    ///      upgrade that introduces this role (batch `upgradeToAndCall` with
++    ///      `grantRole(PAUSER_ROLE, guardian)`), so there is no window in which
++    ///      the vault cannot be paused. DEFAULT_ADMIN_ROLE administers
++    ///      PAUSER_ROLE and is unchanged.
++    bytes32 public constant PAUSER_ROLE =
++        keccak256("PAUSER_ROLE");
++
+     /// @notice Delay between proposing and applying a configuration change.
+     /// @dev Zero during the Pioneer phase: the DEPLOYER EOA is the sole admin
+     ///      and must be able to propose + apply a recipient / router / bridge /
+@@ -2273,17 +2292,20 @@ contract UnifiedFeeVault is
+     /**
+      * @notice Pause the contract in case of emergency
+      * @dev Blocks deposit, distribute, and bridgeToTreasury.
+-     *      Only ADMIN_ROLE can pause.
++     *      Only PAUSER_ROLE can pause. That role is separate from
++     *      DEFAULT_ADMIN_ROLE, which is the only key that can replace this
++     *      contract's code, so the guardian that halts the vault is never the
++     *      key that can also upgrade it.
+      */
+-    function pause() external onlyRole(ADMIN_ROLE) {
++    function pause() external onlyRole(PAUSER_ROLE) {
+         _pause();
+     }
+ 
+     /**
+      * @notice Unpause the contract after emergency resolution
+-     * @dev Only ADMIN_ROLE can unpause.
++     * @dev Only PAUSER_ROLE can unpause.
+      */
+-    function unpause() external onlyRole(ADMIN_ROLE) {
++    function unpause() external onlyRole(PAUSER_ROLE) {
+         _unpause();
+     }
+ 
