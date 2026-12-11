@@ -8,8 +8,11 @@
  *              directions (F-2.1 / F-8.2). The profit credit is now capped at
  *              the winner's own posted collateral, so the two legs net to zero.
  *   RT-ECON-2  a one-sided winner was paid N*d out of the fund while risking
- *              only N/L (F-2.2). The credit now cannot exceed what the trader
- *              posted, so the house never pays more than the bet.
+ *              only N/L (F-2.2). The credit now cannot exceed the position's
+ *              own margin, so the house never pays more than the bet.
+ *   RT-ECON-3  a deposit made after the outcome was known raised the live
+ *              collateral cap and restored the straddle (G2-1.1). The cap is
+ *              the position margin fixed at open, which no deposit can change.
  *   RT-WD-1    withdrawing to the maintenance floor turned a 100x position into
  *              196x and made the loss cap a ~10:1 option (F-8.1).
  *   RT-COV-1   coverage was checked per market, so N markets over-committed the
@@ -85,7 +88,7 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
         expect(up).to.equal(down);
     });
 
-    it('RT-ECON-2: a winning close is capped at the collateral the trader posted', async function () {
+    it('RT-ECON-2: a winning close is capped at the margin fixed at open', async function () {
         const { ps, collateral, admin, trader } = await deployPerpsFixture();
         await submit(ps, admin, MARKET, ethers.parseEther('1'), 1);
         await depositMargin(collateral, ps, trader, ethers.parseEther('1'));
@@ -239,6 +242,36 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
         // Bond returned PLUS a non-zero reward. Before the fix the fee consumed
         // the residual and the reward was zero.
         expect(after - before).to.be.greaterThan(bond);
+    });
+
+    it('RT-ECON-3: a deposit after the outcome cannot raise the profit cap', async function () {
+        const { ps, collateral, admin, trader, other } = await deployPerpsFixture();
+        await submit(ps, admin, MARKET, ethers.parseEther('1'), 1);
+        await depositMargin(collateral, ps, trader, ethers.parseEther('1'));
+        await depositMargin(collateral, ps, other, ethers.parseEther('1'));
+        await openPosition(ps, trader, { size: ethers.parseEther('100'), entryPrice: MAX, leverage: 100n });
+        await openPosition(ps, other, { side: 1, size: ethers.parseEther('100'), entryPrice: MIN, leverage: 100n });
+        const [longId] = await ps.getUserPositions(trader.address);
+        const [shortId] = await ps.getUserPositions(other.address);
+
+        const fundBefore = (await ps.getInsuranceFund()).balance;
+        await submit(ps, admin, MARKET, ethers.parseEther('1.05'), 2);
+
+        // The old cap was the LIVE balance, so topping up the winner after the
+        // move raised the payout to the full 5. The cap is now the position's
+        // margin (1), which no deposit can change.
+        await depositMargin(collateral, ps, trader, ethers.parseEther('4'));
+        await closePosition(ps, trader, longId, { exitPrice: MIN });
+        await closePosition(ps, other, shortId, { exitPrice: MAX });
+
+        const a = await ps.getAccount(trader.address);
+        const b = await ps.getAccount(other.address);
+        // 5 posted + exactly 1 credited; the other leg paid 1 into the fund.
+        expect(a.totalCollateral).to.equal(ethers.parseEther('6'));
+        expect(b.totalCollateral).to.equal(0n);
+        expect((await ps.getInsuranceFund()).balance).to.equal(fundBefore);
+        // The attacker controls both accounts: 6 in, 6 out, no profit.
+        expect(a.totalCollateral + b.totalCollateral).to.equal(ethers.parseEther('6'));
     });
 
     it('RT-STALE-WD: a withdrawal on a stale mark is refused like open/close', async function () {

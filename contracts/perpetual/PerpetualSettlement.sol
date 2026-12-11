@@ -1389,7 +1389,7 @@ contract PerpetualSettlement is
 
         PerpetualTypes.Account storage account = accounts[trader];
         if (realizedPnl >= 0) {
-            _creditProfit(positionId, account, uint256(realizedPnl));
+            _creditProfit(positionId, account, uint256(realizedPnl), position.initialMargin);
         } else {
             _debitLoss(positionId, account, uint256(-realizedPnl));
         }
@@ -1418,11 +1418,19 @@ contract PerpetualSettlement is
     // Internal: Accounting
     // -----------------------------------------------------------------------
 
-    /// @dev Credit a realised profit, capped by the insurance fund. The fund
-    ///      is the counterparty; an empty fund caps the credit to zero and the
-    ///      shortfall is visible in {ProfitCapped}.
-    function _creditProfit(bytes32 positionId, PerpetualTypes.Account storage account, uint256 requested) internal {
-        uint256 credited = PerpetualAccounting.creditProfit(account, insuranceFund, positionId, requested);
+    /// @dev Credit a realised profit, capped by the insurance fund and by the
+    ///      position's margin fixed at open. The cap is deliberately NOT the
+    ///      live account balance: a deposit made after the outcome is known
+    ///      would raise it (G2-1.1).
+    function _creditProfit(
+        bytes32 positionId,
+        PerpetualTypes.Account storage account,
+        uint256 requested,
+        uint256 maxCredit
+    ) internal {
+        uint256 credited = PerpetualAccounting.creditProfit(
+            account, insuranceFund, positionId, requested, maxCredit
+        );
         totalTraderCollateral += credited;
     }
 

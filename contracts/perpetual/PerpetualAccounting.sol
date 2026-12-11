@@ -136,29 +136,31 @@ library PerpetualAccounting {
 
     /**
      * @notice Credit a realised profit, capped by the insurance fund AND by
-     *         the collateral the trader actually posted.
+     *         the margin this position posted at open.
      * @dev The second cap is what makes the book safe against a hedge: a
      *      trader can hold a long and a short (in one account or two) and the
-     *      loser's debit is capped at its own collateral. Without capping the
-     *      winner's credit at the winner's collateral, a balanced book pays
-     *      `N*d` out of the fund while collecting only `C < N*d` from the
-     *      loser, so an unprivileged risk-free straddle drains the fund in
-     *      either direction. With the cap, the two legs net to zero when their
-     *      collateral matches and to a fair directional bet when it does not.
-     *      A trader can still be paid more than a single position's margin —
-     *      the cap is their whole posted balance, not the position's.
+     *      loser's debit is capped at its own collateral. Capping the winner at
+     *      the LIVE account balance is not enough: a trader can deposit after
+     *      the outcome is known, raising the cap, then withdraw the deposit and
+     *      the profit together (flood 2, G2-1.1). The cap must be a value fixed
+     *      at open, so it is the position's own `initialMargin`. With it, the
+     *      two legs net to zero when their margin matches and to a fair
+     *      directional bet when it does not, and a post-open deposit buys
+     *      nothing but a larger balance.
+     * @param maxCredit The position margin fixed at open (the liquidated slice's
+     *        share on the liquidation path).
      * @return credited The amount actually credited.
      */
     function creditProfit(
         PerpetualTypes.Account storage account,
         PerpetualTypes.InsuranceFundState storage fund,
         bytes32 positionId,
-        uint256 requested
+        uint256 requested,
+        uint256 maxCredit
     ) public returns (uint256 credited) {
         credited = requested;
         uint256 available = fund.balance;
-        uint256 posted = account.totalCollateral;
-        uint256 cap = available < posted ? available : posted;
+        uint256 cap = available < maxCredit ? available : maxCredit;
         if (credited > cap) {
             credited = cap;
             fund.totalProfitCapped += requested - credited;
@@ -190,7 +192,8 @@ library PerpetualAccounting {
             emit InsuranceContributed(paid, fund.balance);
         }
         if (loss > paid) {
-            fund.shortfallsCovered++;
+            // Count the uncovered AMOUNT, not the event (G2-1.2).
+            fund.shortfallsCovered += loss - paid;
             emit InsuranceShortfall(positionId, loss - paid);
         }
     }
@@ -264,7 +267,13 @@ library PerpetualAccounting {
         }
 
         if (liq.realizedPnl >= 0) {
-            credited = creditProfit(account, fund, positionId, uint256(liq.realizedPnl));
+            credited = creditProfit(
+                account,
+                fund,
+                positionId,
+                uint256(liq.realizedPnl),
+                position.initialMargin
+            );
         } else {
             debited = debitLoss(account, fund, positionId, uint256(-liq.realizedPnl));
         }
