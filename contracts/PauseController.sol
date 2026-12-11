@@ -448,16 +448,6 @@ contract PauseController {
         // solhint-disable-next-line not-rely-on-time
         uint256 nowTimestamp = block.timestamp;
 
-        // First approval of this epoch for this guardian: stamp it once. A revoke
-        // and re-approve inside the same epoch leaves the key matching, so the
-        // original stamp stands; a new epoch, a changed guardian roster or a
-        // changed guardian set changes the key, so the stamp is written fresh.
-        uint256 stampKey = _firstApprovalKey(slot, guardianEpochNow, setEpochNow);
-        if (_firstApprovedKey[target][msg.sender] != stampKey) {
-            firstApprovedAt[target][msg.sender] = nowTimestamp;
-            _firstApprovedKey[target][msg.sender] = stampKey;
-        }
-
         if (approvedAtEpoch[target][msg.sender] == slot) {
             // Already approved in this controller epoch. A repeat is refused
             // unless the guardian set changed in between, in which case this is a
@@ -476,6 +466,17 @@ contract PauseController {
             unchecked {
                 approvalCount[target] += 1;
             }
+        }
+
+        // First approval of this epoch for this guardian: stamp it once, after the
+        // duplicate check above so a refused repeat cannot pay for the write. A
+        // revoke and re-approve inside the same epoch leaves the key matching, so
+        // the original stamp stands; a new epoch, a changed guardian roster or a
+        // changed guardian set changes the key, so the stamp is written fresh.
+        uint256 stampKey = _firstApprovalKey(slot, guardianEpochNow, setEpochNow);
+        if (_firstApprovedKey[target][msg.sender] != stampKey) {
+            firstApprovedAt[target][msg.sender] = nowTimestamp;
+            _firstApprovedKey[target][msg.sender] = stampKey;
         }
 
         approvedAtGuardianEpoch[target][msg.sender] = guardianEpochNow;
