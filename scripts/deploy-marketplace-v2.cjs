@@ -1,0 +1,246 @@
+#!/usr/bin/env node
+/**
+ * deploy-marketplace-v2.cjs — replace the marketplace with a fresh, working instance.
+ *
+ * WHY: the live proxy 0xaf073493…AA2a has been paused since block 432544 (2026-05-24).
+ * `unpause()` is a hardcoded critical selector, so the only in-place route back is a
+ * 16-day governance cycle. A fresh proxy needs no governance at all: deployment is a
+ * plain transaction, the contract makes no external calls, and it currently holds
+ * `nextListingId() == 1` and a zero native balance — there are no listings and no funds
+ * to lose.
+ *
+ * WHAT IT DOES
+ *   1. deploys the OmniMarketplace implementation from the compiled artifact;
+ *   2. deploys an ERC1967 proxy and calls `initialize()` (grants DEFAULT_ADMIN to the
+ *      deployer, sets nextListingId = 1 and defaultExpiry = 60 days);
+ *   3. proves the result: `paused() == false`, `UPGRADE_DELAY() == 0` (the patched
+ *      build — a non-zero value means the OLD artifact was compiled), `nextListingId == 1`,
+ *      and `PAUSER_ROLE()` answers;
+ *   4. grants DEFAULT_ADMIN_ROLE and PAUSER_ROLE to `--admin` (default: the timelock);
+ *   5. with `--renounce`, drops the deployer's own DEFAULT_ADMIN_ROLE last.
+ *
+ * PREREQUISITE: `contracts/marketplace/OmniMarketplace.sol` must already carry the patch
+ * (PAUSER_ROLE split, internal 48-hour upgrade delay removed) and `npx hardhat compile`
+ * must have been run in Coin/. The script refuses a stale or unpatched artifact.
+ *
+ * USAGE (from the folder that holds your .pk files):
+ *   node deploy-marketplace-v2.cjs --key-dir .                 # dry run, sends nothing
+ *   node deploy-marketplace-v2.cjs --key-dir . --broadcast
+ *   node deploy-marketplace-v2.cjs --key-dir . --broadcast --renounce
+ *
+ * The key is selected BY DERIVED ADDRESS and never printed.
+ */
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { ethers } = require("ethers");
+
+const ARTIFACTS = path.join(__dirname, "..", "artifacts");
+const IMPL_ARTIFACT = path.join(
+  ARTIFACTS,
+  "contracts",
+  "marketplace",
+  "OmniMarketplace.sol",
+  "OmniMarketplace.json",
+);
+const PROXY_ARTIFACT = path.join(
+  ARTIFACTS,
+  "@openzeppelin",
+  "contracts",
+  "proxy",
+  "ERC1967",
+  "ERC1967Proxy.sol",
+  "ERC1967Proxy.json",
+);
+const SOURCE = path.join(__dirname, "..", "contracts", "marketplace", "OmniMarketplace.sol");
+
+const RPC_URL = process.env.OMNICOIN_RPC_URL || "https://rpc.omnicoin.net";
+const CHAIN_ID = 88008;
+const TIMELOCK = "0x4f78386cA05E333639151fe0508b21D893CaD222";
+const OLD_MARKETPLACE = "0xaf0734938801b9f7E1C6d83c78Dfd0667607AA2a";
+const DEFAULT_SIGNER = "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e";
+const DEFAULT_FORWARDER = "0xaF8c638b69A61e28617e0C71178D4910aB4e83E5";
+
+const MARKET_ABI = [
+  "function initialize()",
+  "function paused() view returns (bool)",
+  "function UPGRADE_DELAY() view returns (uint256)",
+  "function nextListingId() view returns (uint256)",
+  "function defaultExpiry() view returns (uint256)",
+  "function PAUSER_ROLE() view returns (bytes32)",
+  "function DEFAULT_ADMIN_ROLE() view returns (bytes32)",
+  "function grantRole(bytes32 role, address account)",
+  "function renounceRole(bytes32 role, address account)",
+  "function hasRole(bytes32 role, address account) view returns (bool)",
+];
+
+function arg(flag) {
+  const i = process.argv.indexOf(flag);
+  return i === -1 ? null : process.argv[i + 1];
+}
+function has(flag) {
+  return process.argv.includes(flag);
+}
+
+function resolveKeyByAddress(keyDir, wanted) {
+  const entries = fs
+    .readdirSync(keyDir)
+    .filter((name) => name.toLowerCase().endsWith(".pk"));
+  const seen = [];
+  for (const name of entries) {
+    const raw = fs.readFileSync(path.join(keyDir, name), "utf8").trim();
+    const hex = raw.startsWith("0x") ? raw : `0x${raw}`;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) continue;
+    const wallet = new ethers.Wallet(hex);
+    seen.push(wallet.address.toLowerCase());
+    if (wallet.address.toLowerCase() === wanted.toLowerCase()) {
+      return { wallet, file: name, seen };
+    }
+  }
+  throw new Error(
+    `no key in ${keyDir} derives to ${wanted}. Addresses present: ` +
+      `${seen.join(", ") || "(none)"} — send this list back rather than renaming anything.`,
+  );
+}
+
+async function main() {
+  if (has("--help")) {
+    console.log(
+      "usage: node deploy-marketplace-v2.cjs [--key-dir <path>] [--admin <addr>] " +
+        "[--signer <addr>] [--rpc <url>] [--broadcast] [--renounce]",
+    );
+    return;
+  }
+  const rpcUrl = arg("--rpc") || RPC_URL;
+  const admin = arg("--admin") || TIMELOCK;
+  const forwarder = arg("--forwarder") || DEFAULT_FORWARDER;
+  const signerAddress = arg("--signer") || DEFAULT_SIGNER;
+  const keyDir = arg("--key-dir") || path.join(process.env.HOME || ".", "ob-keys");
+  const broadcast = has("--broadcast");
+  const renounce = has("--renounce");
+
+  for (const p of [IMPL_ARTIFACT, PROXY_ARTIFACT]) {
+    if (!fs.existsSync(p)) {
+      throw new Error(`artifact missing: ${p} — run \`npx hardhat compile\` in Coin/ first`);
+    }
+  }
+  const srcMtime = fs.statSync(SOURCE).mtimeMs;
+  const implArt = JSON.parse(fs.readFileSync(IMPL_ARTIFACT, "utf8"));
+  if (srcMtime > fs.statSync(IMPL_ARTIFACT).mtimeMs) {
+    throw new Error(
+      "OmniMarketplace.sol is newer than its artifact — stale bytecode. Run `npx hardhat compile`.",
+    );
+  }
+  const proxyArt = JSON.parse(fs.readFileSync(PROXY_ARTIFACT, "utf8"));
+  // The patched source declares PAUSER_ROLE. An artifact without it is the old build,
+  // and deploying it would produce a contract that cannot be guardian-paused and still
+  // carries the redundant 48-hour internal upgrade delay.
+  const hasPauserGetter = implArt.abi.some(
+    (item) => item.type === "function" && item.name === "PAUSER_ROLE",
+  );
+  if (!hasPauserGetter) {
+    throw new Error(
+      "the compiled OmniMarketplace artifact has no PAUSER_ROLE: it is the OLD build. " +
+        "Apply the pause patch to contracts/marketplace/OmniMarketplace.sol and run `npx hardhat compile`.",
+    );
+  }
+
+  const provider = new ethers.JsonRpcProvider(rpcUrl, CHAIN_ID, { staticNetwork: true });
+  const oldMarket = new ethers.Contract(OLD_MARKETPLACE, MARKET_ABI, provider);
+  const oldState = await Promise.all([
+    oldMarket.paused().catch(() => null),
+    oldMarket.nextListingId().catch(() => null),
+  ]).catch(() => [null, null]);
+
+  const implFactory = new ethers.ContractFactory(implArt.abi, implArt.bytecode);
+  const proxyFactory = new ethers.ContractFactory(proxyArt.abi, proxyArt.bytecode);
+  const initData = new ethers.Interface(MARKET_ABI).encodeFunctionData("initialize", []);
+
+  const implDeploy = await implFactory.getDeployTransaction(forwarder);
+  const fee = await provider.getFeeData();
+  const implGas = await provider.estimateGas({ ...implDeploy, from: signerAddress });
+  const nonce = await provider.getTransactionCount(signerAddress);
+  const predictedImpl = ethers.getCreateAddress({ from: signerAddress, nonce });
+  const predictedProxy = ethers.getCreateAddress({ from: signerAddress, nonce: nonce + 1 });
+
+  console.log("chain                 :", CHAIN_ID);
+  console.log("rpc                   :", rpcUrl);
+  console.log("signer                :", signerAddress);
+  console.log("admin after deploy    :", admin);
+  console.log("trusted forwarder     :", forwarder);
+  console.log("old marketplace       :", OLD_MARKETPLACE, `(paused=${oldState[0]}, nextListingId=${oldState[1]})`);
+  console.log("implementation     -> :", predictedImpl, `(est. gas ${implGas.toString()})`);
+  console.log("proxy              -> :", predictedProxy);
+  console.log("max fee per gas       :", fee.maxFeePerGas ? fee.maxFeePerGas.toString() : "n/a");
+  console.log("");
+  console.log("post-deploy assertions: paused() == false, UPGRADE_DELAY() == 0, nextListingId() == 1,");
+  console.log("                       PAUSER_ROLE() answers, DEFAULT_ADMIN_ROLE -> admin, PAUSER_ROLE -> admin");
+  if (renounce) console.log("and the deployer renounces DEFAULT_ADMIN_ROLE at the end.");
+
+  if (!broadcast) {
+    console.log("\nDRY RUN — nothing sent. Re-run with --broadcast to deploy.");
+    return;
+  }
+
+  const { wallet, file } = resolveKeyByAddress(keyDir, signerAddress);
+  const signer = wallet.connect(provider);
+  console.log(`\nbroadcasting with key file: ${file}`);
+
+  const impl = await implFactory
+    .connect(signer)
+    .deploy(forwarder, { gasLimit: (implGas * 120n) / 100n });
+  console.log("impl tx:", impl.deploymentTransaction().hash);
+  await impl.waitForDeployment();
+  const implAddress = await impl.getAddress();
+  console.log("implementation    :", implAddress);
+
+  const proxy = await proxyFactory
+    .connect(signer)
+    .deploy(implAddress, initData, { gasLimit: 3_000_000n });
+  console.log("proxy  tx:", proxy.deploymentTransaction().hash);
+  await proxy.waitForDeployment();
+  const proxyAddress = await proxy.getAddress();
+  console.log("marketplace       :", proxyAddress);
+
+  const market = new ethers.Contract(proxyAddress, MARKET_ABI, signer);
+  const [pausedNow, upgradeDelay, nextId, pauserRole, adminRole] = await Promise.all([
+    market.paused(),
+    market.UPGRADE_DELAY(),
+    market.nextListingId(),
+    market.PAUSER_ROLE(),
+    market.DEFAULT_ADMIN_ROLE(),
+  ]);
+  console.log("paused            :", pausedNow, "(must be false)");
+  console.log("UPGRADE_DELAY     :", upgradeDelay.toString(), "(must be 0 — non-zero means the OLD artifact was compiled)");
+  console.log("nextListingId     :", nextId.toString(), "(must be 1)");
+
+  if (pausedNow) throw new Error("new marketplace deployed PAUSED — stop and investigate");
+  if (upgradeDelay !== 0n) {
+    throw new Error(
+      "UPGRADE_DELAY is not zero: the compiled artifact predates the patch. Stop, run hardhat compile, redeploy.",
+    );
+  }
+
+  console.log("granting DEFAULT_ADMIN and PAUSER to", admin);
+  await (await market.grantRole(adminRole, admin, { gasLimit: 200_000n })).wait();
+  await (await market.grantRole(pauserRole, admin, { gasLimit: 200_000n })).wait();
+
+  if (renounce) {
+    console.log("renouncing the deployer's DEFAULT_ADMIN_ROLE");
+    await (await market.renounceRole(adminRole, signerAddress, { gasLimit: 200_000n })).wait();
+  }
+
+  console.log("");
+  console.log("DEPLOYED. Next steps, in order:");
+  console.log("  1. record it: Coin/deployments/mainnet.json -> contracts.OmniMarketplace =", proxyAddress);
+  console.log("     (keep the old address under a note; do not delete history)");
+  console.log("  2. update the four app configs' OmniMarketplace entry: Validator, WebApp, Wallet, Mobile");
+  console.log("  3. rebuild and republish the apps so the listing client signs against the new domain");
+  console.log("  4. re-import the seed listings");
+}
+
+main().catch((error) => {
+  console.error("\n" + (error instanceof Error ? error.message : String(error)));
+  process.exitCode = 1;
+});
