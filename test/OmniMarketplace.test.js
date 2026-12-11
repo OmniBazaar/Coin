@@ -194,7 +194,22 @@ describe("OmniMarketplace", function () {
       ).to.not.be.reverted;
     });
 
-    it("Should revert on duplicate CID", async function () {
+    it("Should revert on a live duplicate CID by the same seller", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+
+      await marketplace
+        .connect(creator)
+        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+
+      await expect(
+        marketplace
+          .connect(creator)
+          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+      ).to.be.revertedWithCustomError(marketplace, "DuplicateListing");
+    });
+
+    it("Should allow a different seller to list the same CID", async function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
 
@@ -206,7 +221,29 @@ describe("OmniMarketplace", function () {
         marketplace
           .connect(creator2)
           .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
-      ).to.be.revertedWithCustomError(marketplace, "DuplicateListing");
+      ).to.not.be.reverted;
+
+      expect(await marketplace.getListingByCID(creator.address, ipfsCID)).to.equal(1);
+      expect(await marketplace.getListingByCID(creator2.address, ipfsCID)).to.equal(2);
+    });
+
+    it("Should allow the same seller to re-list a CID after expiry", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+
+      await marketplace
+        .connect(creator)
+        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+
+      await time.increase(SIXTY_DAYS + 1);
+
+      await expect(
+        marketplace
+          .connect(creator)
+          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+      ).to.not.be.reverted;
+
+      expect(await marketplace.getListingByCID(creator.address, ipfsCID)).to.equal(2);
     });
 
     it("Should revert on zero price", async function () {
@@ -332,25 +369,20 @@ describe("OmniMarketplace", function () {
       ).to.be.revertedWithCustomError(marketplace, "InvalidSignature");
     });
 
-    it("Should apply defaultExpiry when expiry is 0 (signed)", async function () {
+    it("Should reject a signed listing with expiry 0", async function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
 
-      // M-02 fix: The contract now preserves the original expiry (0) for
-      // signature verification, then substitutes the default expiry AFTER
-      // the signature check passes. So signing with expiry=0 now works.
+      // The signed path requires the creator to name a real expiry. A relayer
+      // must not be able to hold a "use the default" signature and submit it
+      // later. Only the direct path may use 0 for the default.
       const sig = await signListing(creator, ipfsCID, contentHash, PRICE, 0);
 
-      const tx = await marketplace
-        .connect(owner)
-        .registerListing(creator.address, ipfsCID, contentHash, PRICE, 0, sig);
-      const block = await tx.getBlock();
-
-      const listing = await marketplace.listings(1);
-      // Verify that default expiry was applied
-      expect(listing.expiry).to.equal(block.timestamp + SIXTY_DAYS);
-      expect(listing.creator).to.equal(creator.address);
-      expect(listing.active).to.be.true;
+      await expect(
+        marketplace
+          .connect(owner)
+          .registerListing(creator.address, ipfsCID, contentHash, PRICE, 0, sig)
+      ).to.be.revertedWithCustomError(marketplace, "InvalidExpiry");
     });
   });
 
@@ -637,11 +669,11 @@ describe("OmniMarketplace", function () {
         .connect(creator)
         .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
 
-      expect(await marketplace.getListingByCID(ipfsCID)).to.equal(1);
+      expect(await marketplace.getListingByCID(creator.address, ipfsCID)).to.equal(1);
     });
 
     it("Should return 0 for unknown CID", async function () {
-      expect(await marketplace.getListingByCID(randomBytes32())).to.equal(0);
+      expect(await marketplace.getListingByCID(creator.address, randomBytes32())).to.equal(0);
     });
   });
 
@@ -866,6 +898,101 @@ describe("OmniMarketplace", function () {
       // delistListing does NOT have whenNotPaused, so it should work while paused
       await expect(marketplace.connect(creator).delistListing(1)).to.not.be
         .reverted;
+    });
+  });
+
+  // ================================================================
+  // 12. Community Policing removal and importer exemption
+  // ================================================================
+  describe("Moderation and imports", function () {
+    it("Only MODERATOR_ROLE can remove a listing", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      await marketplace
+        .connect(creator)
+        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+
+      await expect(
+        marketplace
+          .connect(creator2)
+          .removeListing(1, ethers.id("illegal"))
+      ).to.be.revertedWithCustomError(
+        marketplace,
+        "AccessControlUnauthorizedAccount"
+      );
+    });
+
+    it("Removing clears the seller's CID and decrements the count", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      await marketplace
+        .connect(creator)
+        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+
+      const MODERATOR_ROLE = await marketplace.MODERATOR_ROLE();
+      await marketplace.grantRole(MODERATOR_ROLE, other.address);
+
+      const reasonHash = ethers.id("illegal:evidence-123");
+      await expect(
+        marketplace.connect(other).removeListing(1, reasonHash)
+      )
+        .to.emit(marketplace, "ListingRemoved")
+        .withArgs(1, creator.address, other.address, reasonHash);
+
+      expect((await marketplace.listings(1)).active).to.be.false;
+      expect(await marketplace.listingCount(creator.address)).to.equal(0);
+      expect(
+        await marketplace.getListingByCID(creator.address, ipfsCID)
+      ).to.equal(0);
+
+      // Removal is not a permanent content ban: the seller may re-list.
+      await expect(
+        marketplace
+          .connect(creator)
+          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+      ).to.not.be.reverted;
+    });
+
+    it("Removal works while the registry is paused", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      await marketplace
+        .connect(creator)
+        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+
+      const MODERATOR_ROLE = await marketplace.MODERATOR_ROLE();
+      await marketplace.grantRole(MODERATOR_ROLE, other.address);
+      await marketplace.connect(owner).pause();
+
+      await expect(
+        marketplace.connect(other).removeListing(1, ethers.id("reason"))
+      ).to.not.be.reverted;
+    });
+
+    it("An importer registration does not consume the daily limit", async function () {
+      const IMPORTER_ROLE = await marketplace.IMPORTER_ROLE();
+
+      // Exhaust the organic allowance for creator.
+      for (let i = 0; i < 50; i++) {
+        await marketplace
+          .connect(creator)
+          .registerListingDirect(randomBytes32(), randomBytes32(), PRICE, 0);
+      }
+
+      await expect(
+        marketplace
+          .connect(creator)
+          .registerListingDirect(randomBytes32(), randomBytes32(), PRICE, 0)
+      ).to.be.revertedWithCustomError(marketplace, "DailyLimitExceeded");
+
+      await marketplace.grantRole(IMPORTER_ROLE, creator.address);
+
+      // The importer path succeeds past the organic cap.
+      await expect(
+        marketplace
+          .connect(creator)
+          .registerListingDirect(randomBytes32(), randomBytes32(), PRICE, 0)
+      ).to.not.be.reverted;
     });
   });
 });

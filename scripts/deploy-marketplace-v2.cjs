@@ -16,8 +16,12 @@
  *   3. proves the result: `paused() == false`, `UPGRADE_DELAY() == 0` (the patched
  *      build — a non-zero value means the OLD artifact was compiled), `nextListingId == 1`,
  *      and `PAUSER_ROLE()` answers;
- *   4. grants DEFAULT_ADMIN_ROLE and PAUSER_ROLE to `--admin` (default: the timelock);
- *   5. with `--renounce`, drops the deployer's own DEFAULT_ADMIN_ROLE last.
+ *   4. grants DEFAULT_ADMIN_ROLE to `--admin` (default: the timelock) and
+ *      PAUSER_ROLE to `--pauser` (default: the timelock), then revokes the
+ *      deployer's own PAUSER_ROLE so one human key is not a pause authority;
+ *      grants optional MODERATOR_ROLE / IMPORTER_ROLE before dropping admin;
+ *   5. by default drops the deployer's own DEFAULT_ADMIN_ROLE last. Pass
+ *      `--keep-admin` only for a rehearsal.
  *
  * PREREQUISITE: `contracts/marketplace/OmniMarketplace.sol` must already carry the patch
  * (PAUSER_ROLE split, internal 48-hour upgrade delay removed) and `npx hardhat compile`
@@ -26,7 +30,8 @@
  * USAGE (from the folder that holds your .pk files):
  *   node deploy-marketplace-v2.cjs --key-dir .                 # dry run, sends nothing
  *   node deploy-marketplace-v2.cjs --key-dir . --broadcast
- *   node deploy-marketplace-v2.cjs --key-dir . --broadcast --renounce
+ *   node deploy-marketplace-v2.cjs --key-dir . --broadcast \
+ *     --pauser <controller> --moderator <addr> --importer <addr>
  *
  * The key is selected BY DERIVED ADDRESS and never printed.
  */
@@ -69,8 +74,11 @@ const MARKET_ABI = [
   "function nextListingId() view returns (uint256)",
   "function defaultExpiry() view returns (uint256)",
   "function PAUSER_ROLE() view returns (bytes32)",
+  "function MODERATOR_ROLE() view returns (bytes32)",
+  "function IMPORTER_ROLE() view returns (bytes32)",
   "function DEFAULT_ADMIN_ROLE() view returns (bytes32)",
   "function grantRole(bytes32 role, address account)",
+  "function revokeRole(bytes32 role, address account)",
   "function renounceRole(bytes32 role, address account)",
   "function hasRole(bytes32 role, address account) view returns (bool)",
 ];
@@ -108,17 +116,23 @@ async function main() {
   if (has("--help")) {
     console.log(
       "usage: node deploy-marketplace-v2.cjs [--key-dir <path>] [--admin <addr>] " +
-        "[--signer <addr>] [--rpc <url>] [--broadcast] [--renounce]",
+        "[--pauser <addr>] [--moderator <addr>] [--importer <addr>] " +
+        "[--signer <addr>] [--rpc <url>] [--broadcast] [--keep-admin]",
     );
     return;
   }
   const rpcUrl = arg("--rpc") || RPC_URL;
   const admin = arg("--admin") || TIMELOCK;
+  const pauser = arg("--pauser") || admin;
+  const moderator = arg("--moderator");
+  const importer = arg("--importer");
   const forwarder = arg("--forwarder") || DEFAULT_FORWARDER;
   const signerAddress = arg("--signer") || DEFAULT_SIGNER;
   const keyDir = arg("--key-dir") || path.join(process.env.HOME || ".", "ob-keys");
   const broadcast = has("--broadcast");
-  const renounce = has("--renounce");
+  // Renounce is the safe default: the timelock must be the only admin after
+  // deploy. --keep-admin is the explicit opt-out for a rehearsal.
+  const renounce = !has("--keep-admin");
 
   for (const p of [IMPL_ARTIFACT, PROXY_ARTIFACT]) {
     if (!fs.existsSync(p)) {
@@ -168,6 +182,9 @@ async function main() {
   console.log("rpc                   :", rpcUrl);
   console.log("signer                :", signerAddress);
   console.log("admin after deploy    :", admin);
+  console.log("pauser after deploy   :", pauser);
+  console.log("moderator (optional)  :", moderator || "(none)");
+  console.log("importer (optional)   :", importer || "(none)");
   console.log("trusted forwarder     :", forwarder);
   console.log("old marketplace       :", OLD_MARKETPLACE, `(paused=${oldState[0]}, nextListingId=${oldState[1]})`);
   console.log("implementation     -> :", predictedImpl, `(est. gas ${implGas.toString()})`);
@@ -175,8 +192,9 @@ async function main() {
   console.log("max fee per gas       :", fee.maxFeePerGas ? fee.maxFeePerGas.toString() : "n/a");
   console.log("");
   console.log("post-deploy assertions: paused() == false, UPGRADE_DELAY() == 0, nextListingId() == 1,");
-  console.log("                       PAUSER_ROLE() answers, DEFAULT_ADMIN_ROLE -> admin, PAUSER_ROLE -> admin");
-  if (renounce) console.log("and the deployer renounces DEFAULT_ADMIN_ROLE at the end.");
+  console.log("                       PAUSER_ROLE() answers, DEFAULT_ADMIN_ROLE -> admin, PAUSER_ROLE -> pauser");
+  console.log("                       the deployer's own PAUSER_ROLE is revoked, and (by default)");
+  console.log("                       the deployer renounces DEFAULT_ADMIN_ROLE at the end.");
 
   if (!broadcast) {
     console.log("\nDRY RUN — nothing sent. Re-run with --broadcast to deploy.");
@@ -221,14 +239,39 @@ async function main() {
       "UPGRADE_DELAY is not zero: the compiled artifact predates the patch. Stop, run hardhat compile, redeploy.",
     );
   }
+  if (nextId !== 1n) {
+    throw new Error(
+      `nextListingId is ${nextId.toString()}, not 1 — this is not a fresh registry. Stop and investigate.`,
+    );
+  }
 
-  console.log("granting DEFAULT_ADMIN and PAUSER to", admin);
+  console.log("granting DEFAULT_ADMIN to", admin, "and PAUSER to", pauser);
   await (await market.grantRole(adminRole, admin, { gasLimit: 200_000n })).wait();
-  await (await market.grantRole(pauserRole, admin, { gasLimit: 200_000n })).wait();
+  await (await market.grantRole(pauserRole, pauser, { gasLimit: 200_000n })).wait();
+
+  // The deployer seeded itself as PAUSER in initialize(). Revoke that so a
+  // single human key is not a second pause authority.
+  if (pauser.toLowerCase() !== signerAddress.toLowerCase()) {
+    console.log("revoking the deployer's PAUSER_ROLE");
+    await (await market.revokeRole(pauserRole, signerAddress, { gasLimit: 200_000n })).wait();
+  }
+
+  if (moderator) {
+    console.log("granting MODERATOR_ROLE to", moderator);
+    await (await market.grantRole(await market.MODERATOR_ROLE(), moderator, { gasLimit: 200_000n })).wait();
+  }
+  if (importer) {
+    console.log("granting IMPORTER_ROLE to", importer);
+    await (await market.grantRole(await market.IMPORTER_ROLE(), importer, { gasLimit: 200_000n })).wait();
+  }
 
   if (renounce) {
-    console.log("renouncing the deployer's DEFAULT_ADMIN_ROLE");
-    await (await market.renounceRole(adminRole, signerAddress, { gasLimit: 200_000n })).wait();
+    if (admin.toLowerCase() === signerAddress.toLowerCase()) {
+      console.warn("WARNING: admin is the deploying key; skipping renounce. Set --admin to the timelock.");
+    } else {
+      console.log("renouncing the deployer's DEFAULT_ADMIN_ROLE");
+      await (await market.renounceRole(adminRole, signerAddress, { gasLimit: 200_000n })).wait();
+    }
   }
 
   console.log("");

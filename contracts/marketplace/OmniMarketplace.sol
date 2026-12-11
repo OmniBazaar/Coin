@@ -142,6 +142,25 @@ contract OmniMarketplace is
     ///      shifts no existing variable.
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
 
+    /// @notice Role that may remove a listing under the Community Policing
+    ///         rules. Separate from PAUSER_ROLE and DEFAULT_ADMIN_ROLE: the
+    ///         moderator can remove one listing, not halt the registry and not
+    ///         replace its code. Administered by DEFAULT_ADMIN_ROLE (the
+    ///         timelock), so governance can revoke it in one action.
+    /// @dev The off-chain gates (report weight, quorum, seller-score ratio) live
+    ///      in the Validator's CommunityPolicingService; this role is the
+    ///      on-chain enforcement point and records the reason hash in an event.
+    bytes32 public constant MODERATOR_ROLE = keccak256("MODERATOR_ROLE");
+
+    /// @notice Role whose registrations do not count against the per-creator
+    ///         daily limit. Held only by the import service (seller-authorized
+    ///         bulk imports and the Shopify extension), so an import campaign
+    ///         cannot exhaust a seller's organic 50-per-day allowance.
+    /// @dev The seller's EIP-712 signature is still required on the signed
+    ///      path; this role only relaxes the anti-gaming counter, never the
+    ///      consent check.
+    bytes32 public constant IMPORTER_ROLE = keccak256("IMPORTER_ROLE");
+
     /// @notice Maximum expiry duration (365 days)
     uint256 public constant MAX_EXPIRY_DURATION = 365 days;
 
@@ -179,7 +198,12 @@ contract OmniMarketplace is
     /// @notice All listings by ID
     mapping(uint256 => Listing) public listings;
 
-    /// @notice Per-creator listing count (active)
+    /// @notice Per-creator count of listings not yet delisted or removed
+    /// @dev This is a lifetime "still on the book" count, not a live-listing
+    ///      count: an expired listing remains counted until the seller delists
+    ///      it or a moderator removes it. Callers that need "active right now"
+    ///      must use {isListingValid}, not this counter. It is a cheap
+    ///      participation signal, not an authoritative live count.
     mapping(address => uint256) public listingCount;
 
     /// @notice Per-creator total listings ever created
@@ -188,8 +212,12 @@ contract OmniMarketplace is
     /// @notice Nonce per creator for replay protection
     mapping(address => uint256) public nonces;
 
-    /// @notice CID to listing ID mapping (deduplication)
-    mapping(bytes32 => uint256) public cidToListingId;
+    /// @notice Per-seller CID to listing ID mapping (deduplication)
+    /// @dev Keyed by seller first: two different sellers may list the same
+    ///      content, but one seller cannot have two live listings for the same
+    ///      CID. A different seller's identical item is a legitimate listing,
+    ///      not a duplicate.
+    mapping(address => mapping(bytes32 => uint256)) public cidToListingId;
 
     /// @notice Default expiry duration (60 days)
     uint256 public defaultExpiry;
@@ -221,8 +249,8 @@ contract OmniMarketplace is
      *   - pendingImplementation  (1 slot)
      *   - upgradeScheduledAt     (1 slot)
      * Total sequential slots: 4
-     * Mappings (5): listings, listingCount, totalListingsCreated,
-     *   nonces, cidToListingId, dailyListingCount
+     * Mappings (6): listings, listingCount, totalListingsCreated,
+     *   nonces, cidToListingId (now seller => CID => id), dailyListingCount
      *   — do not consume sequential slots per OZ convention
      *
      * Pre-mainnet: gap set to 50. Reduce by N when adding N new state variables.
@@ -255,6 +283,21 @@ contract OmniMarketplace is
     event ListingDelisted(
         uint256 indexed listingId,
         address indexed creator
+    );
+
+    /// @notice Emitted when a listing is removed by the Community Policing
+    ///         moderator. The seller can re-list the same content afterwards
+    ///         (the per-seller CID entry is cleared), so removal is not a
+    ///         permanent ban of the content.
+    /// @param listingId Removed listing identifier
+    /// @param creator Address of the listing creator
+    /// @param moderator Address that removed it
+    /// @param reasonHash Off-chain reason/evidence hash
+    event ListingRemoved(
+        uint256 indexed listingId,
+        address indexed creator,
+        address indexed moderator,
+        bytes32 reasonHash
     );
 
     /// @notice Emitted when a listing is renewed
@@ -395,14 +438,19 @@ contract OmniMarketplace is
         if (ipfsCID == bytes32(0)) revert InvalidIPFSCID();
         if (contentHash == bytes32(0)) revert InvalidContentHash();
         if (price == 0) revert ZeroPrice();
-        if (cidToListingId[ipfsCID] != 0) {
-            revert DuplicateListing(ipfsCID);
-        }
 
-        // M-04: Rate limit per creator per day
+        // A live listing by this seller for this CID is a duplicate. An expired
+        // or removed one is stale and may be replaced, so a lost key cannot lock
+        // the content forever.
+        _clearReusableCid(creator, ipfsCID);
+
+        // M-04: Rate limit per creator per day. Importer-role registrations
+        // (seller-authorized bulk imports) are exempt; organic listings are not.
         // solhint-disable-next-line not-rely-on-time
         uint256 today = block.timestamp / 1 days;
+        bool importer = hasRole(IMPORTER_ROLE, _msgSender());
         if (
+            !importer &&
             dailyListingCount[creator][today] >=
             MAX_LISTINGS_PER_DAY
         ) {
@@ -412,8 +460,11 @@ contract OmniMarketplace is
         // Get creator nonce for replay protection
         uint256 nonce = nonces[creator];
 
-        // M-02: Preserve original expiry for signature verification
+        // M-02: Preserve original expiry for signature verification. The signed
+        // path requires a real expiry: a relayer must not be able to hold a
+        // "use the default" signature and submit it months later.
         uint256 signedExpiry = expiry;
+        if (signedExpiry == 0) revert InvalidExpiry();
 
         // Verify EIP-712 signature against what creator actually signed
         bytes32 structHash = keccak256(
@@ -435,12 +486,6 @@ contract OmniMarketplace is
         // Increment nonce
         nonces[creator] = nonce + 1;
 
-        // Apply default expiry after signature verification
-        if (expiry == 0) {
-            // solhint-disable-next-line not-rely-on-time
-            expiry = block.timestamp + defaultExpiry;
-        }
-
         // M-01: Reject expired or already-passed expiry timestamps.
         // Without this floor, a listing can be registered with an expiry
         // in the past, making it permanently unfillable but still consuming
@@ -457,8 +502,8 @@ contract OmniMarketplace is
             );
         }
 
-        // M-04: Increment daily count
-        dailyListingCount[creator][today]++;
+        // M-04: Increment daily count only for non-import registrations
+        if (!importer) dailyListingCount[creator][today]++;
 
         // Create listing
         uint256 listingId = nextListingId++;
@@ -474,7 +519,7 @@ contract OmniMarketplace is
             active: true
         });
 
-        cidToListingId[ipfsCID] = listingId;
+        cidToListingId[creator][ipfsCID] = listingId;
         listingCount[creator]++;
         totalListingsCreated[creator]++;
 
@@ -511,14 +556,18 @@ contract OmniMarketplace is
         if (ipfsCID == bytes32(0)) revert InvalidIPFSCID();
         if (contentHash == bytes32(0)) revert InvalidContentHash();
         if (price == 0) revert ZeroPrice();
-        if (cidToListingId[ipfsCID] != 0) {
-            revert DuplicateListing(ipfsCID);
-        }
 
-        // M-04: Rate limit per creator per day
+        // A live listing by this seller for this CID is a duplicate. An expired
+        // or removed one is stale and may be replaced.
+        _clearReusableCid(caller, ipfsCID);
+
+        // M-04: Rate limit per creator per day. Importer-role registrations
+        // (seller-authorized bulk imports) are exempt; organic listings are not.
         // solhint-disable-next-line not-rely-on-time
         uint256 today = block.timestamp / 1 days;
+        bool importer = hasRole(IMPORTER_ROLE, caller);
         if (
+            !importer &&
             dailyListingCount[caller][today] >=
             MAX_LISTINGS_PER_DAY
         ) {
@@ -542,8 +591,8 @@ contract OmniMarketplace is
             );
         }
 
-        // M-04: Increment daily count
-        dailyListingCount[caller][today]++;
+        // M-04: Increment daily count only for non-import registrations
+        if (!importer) dailyListingCount[caller][today]++;
 
         uint256 listingId = nextListingId++;
 
@@ -558,7 +607,7 @@ contract OmniMarketplace is
             active: true
         });
 
-        cidToListingId[ipfsCID] = listingId;
+        cidToListingId[caller][ipfsCID] = listingId;
         listingCount[caller]++;
         totalListingsCreated[caller]++;
 
@@ -607,10 +656,43 @@ contract OmniMarketplace is
             if (listingCount[caller] > 0) listingCount[caller]--;
         }
 
-        // M-03: Clear CID deduplication so CID can be re-listed
-        delete cidToListingId[l.ipfsCID];
+        // M-03: Clear this seller's CID deduplication entry so the same CID can
+        // be re-listed by this seller after delisting.
+        delete cidToListingId[l.creator][l.ipfsCID];
 
         emit ListingDelisted(listingId, caller);
+    }
+
+    /**
+     * @notice Remove a listing under the Community Policing rules.
+     * @dev Only MODERATOR_ROLE. This is the on-chain enforcement point for a
+     *      ban decided off-chain (report weight / seller-score ratio, quorum,
+     *      and the evidence hash recorded here). It removes ONE listing: it
+     *      cannot halt the registry, change an expiry, or replace code, so a
+     *      compromised moderator key is bounded to listing removal. The
+     *      seller's per-seller CID entry is cleared, so the same content can be
+     *      re-listed; removal is not a permanent content ban.
+     *
+     *      Callable while paused, like {delistListing}: moderation must work
+     *      during an incident.
+     * @param listingId ID of the listing to remove
+     * @param reasonHash Hash of the off-chain reason and evidence
+     */
+    function removeListing(
+        uint256 listingId,
+        bytes32 reasonHash
+    ) external onlyRole(MODERATOR_ROLE) nonReentrant {
+        Listing storage l = listings[listingId];
+        if (l.creator == address(0)) revert ListingNotFound(listingId);
+        if (!l.active) revert ListingNotFound(listingId);
+
+        l.active = false;
+        unchecked {
+            if (listingCount[l.creator] > 0) listingCount[l.creator]--;
+        }
+        delete cidToListingId[l.creator][l.ipfsCID];
+
+        emit ListingRemoved(listingId, l.creator, _msgSender(), reasonHash);
     }
 
     /**
@@ -718,14 +800,16 @@ contract OmniMarketplace is
     }
 
     /**
-     * @notice Get listing by IPFS CID
+     * @notice Get a seller's listing by IPFS CID
+     * @param seller Seller whose listing is being looked up
      * @param ipfsCID IPFS content identifier
      * @return listingId The listing ID (0 if not found)
      */
     function getListingByCID(
+        address seller,
         bytes32 ipfsCID
     ) external view returns (uint256 listingId) {
-        return cidToListingId[ipfsCID];
+        return cidToListingId[seller][ipfsCID];
     }
 
     /**
@@ -838,6 +922,23 @@ contract OmniMarketplace is
     // ══════════════════════════════════════════════════════════════════
     //                       INTERNAL FUNCTIONS
     // ══════════════════════════════════════════════════════════════════
+
+    /**
+     * @dev Reject a live duplicate for this seller, but clear a stale entry so
+     *      an expired or removed listing does not lock the content ID forever.
+     *      A live duplicate is one that is still active and not yet expired.
+     *      Called before writing the new listing's CID entry.
+     */
+    function _clearReusableCid(address seller, bytes32 ipfsCID) private {
+        uint256 existing = cidToListingId[seller][ipfsCID];
+        if (existing == 0) return;
+        Listing storage previous = listings[existing];
+        // solhint-disable-next-line not-rely-on-time
+        if (previous.active && previous.expiry > block.timestamp) {
+            revert DuplicateListing(ipfsCID);
+        }
+        delete cidToListingId[seller][ipfsCID];
+    }
 
     /**
      * @notice Authorize UUPS upgrades against the scheduled implementation
