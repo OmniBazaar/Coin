@@ -29,9 +29,12 @@
  *     Deploy grants UNPAUSER_ROLE right after the proxy is created; that account
  *     may only requestUnpause(), then unpause() after the 1-hour default delay;
  *   - ops admin: `--ops-admin <address>`, default the unpauser Safe. initialize
- *     grants it OPS_ADMIN_ROLE (admin of ORACLE/LIQUIDATOR/INSURANCE_MANAGER)
- *     and INSURANCE_MANAGER_ROLE, so hot-key rotation is a routine ops action
- *     rather than a ~12-day timelock proposal, and the fund has an exit.
+ *     grants it OPS_ADMIN_ROLE (admin of ORACLE/LIQUIDATOR) and
+ *     INSURANCE_MANAGER_ROLE, so hot-key rotation is a routine ops action
+ *     rather than a ~12-day timelock proposal, and the fund has an exit. The
+ *     insurance role's admin stays DEFAULT_ADMIN_ROLE (the timelock), so
+ *     governance can revoke a compromised Safe's withdrawal authority in one
+ *     action without taking away normal day-to-day withdrawals.
  *
  * SAFETY
  *   - dry run by default: prints the plan and every value, sends nothing;
@@ -235,7 +238,7 @@ async function main() {
   console.log(`  committeeVerifier    : ${plan.initArgs[7]}`);
   console.log(`  challengeWindow      : ${plan.initArgs[8]}`);
   console.log(`  bondBps              : ${plan.initArgs[9]}`);
-  console.log(`  opsAdmin (OPS_ADMIN_ROLE: administers ORACLE/LIQUIDATOR/INSURANCE_MANAGER): ${plan.initArgs[10]}`);
+  console.log(`  opsAdmin (OPS_ADMIN_ROLE: administers ORACLE/LIQUIDATOR; holds INSURANCE_MANAGER directly): ${plan.initArgs[10]}`);
   console.log("\n-- granted right after proxy creation --");
   console.log(`  unpauser (UNPAUSER_ROLE, granted after creation): ${plan.unpauser}`);
   console.log("\n-- copied from the live contract (post-init wiring) --");

@@ -219,8 +219,10 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, opsAdmin, 
   const unpauserAddress = checkAddress(ethers, "unpauser", unpauser);
   if (unpauserAddress === ethers.ZeroAddress) fail("unpauser must not be the zero address");
 
-  // OPS_ADMIN_ROLE administers ORACLE/LIQUIDATOR/INSURANCE_MANAGER so those
-  // keys rotate in a routine 48-hour action, not a ~12-day timelock proposal.
+  // OPS_ADMIN_ROLE administers ORACLE/LIQUIDATOR so those keys rotate in a
+  // routine 48-hour action, not a ~12-day timelock proposal. INSURANCE_MANAGER
+  // is held by the ops Safe directly but its admin stays DEFAULT_ADMIN_ROLE
+  // (the timelock), so governance can revoke it in one action.
   // Default holder is the unpauser Safe (the ops multisig).
   const opsAdminAddress = opsAdmin === undefined || opsAdmin === null || opsAdmin === ""
     ? unpauserAddress

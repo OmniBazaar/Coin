@@ -197,7 +197,7 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
 
     it('PERPS-PROFIT-CAPPED: a fund below the profit caps the credit and emits the shortfall', async function () {
         const { ps, collateral, admin, trader, ops } = await deployPerpsFixture();
-        await ps.connect(ops).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('1'), 1, '0x00');
         await depositMargin(collateral, ps, trader, ethers.parseEther('1'));
 
@@ -342,7 +342,7 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
     it('PERPS-COVERAGE: open interest must be covered by the insurance fund', async function () {
         const { ps, collateral, admin, trader, treasury, ops } = await deployPerpsFixture();
         // Drain the fund to 0.001, then a 0.02 open needs 0.002 coverage.
-        await ps.connect(ops).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
         const fund = (await ps.getInsuranceFund()).balance;
         await ps.connect(admin).withdrawInsurance(fund - ethers.parseEther('0.001'));
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('1'), 1, '0x00');

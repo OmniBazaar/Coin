@@ -120,10 +120,15 @@ contract PerpetualSettlement is
     bytes32 public constant ORACLE_ROLE = keccak256("ORACLE_ROLE");
     bytes32 public constant LIQUIDATOR_ROLE = keccak256("LIQUIDATOR_ROLE");
     bytes32 public constant INSURANCE_MANAGER_ROLE = keccak256("INSURANCE_MANAGER_ROLE");
-    /// @notice Operational role rotation. Holds the admin of ORACLE_ROLE,
-    ///         LIQUIDATOR_ROLE and INSURANCE_MANAGER_ROLE, so the ops Safe can
-    ///         rotate those three keys in a routine action instead of a ~12-day
-    ///         timelock governance proposal. It is NOT the admin of
+    /// @notice Operational role rotation. Holds the admin of ORACLE_ROLE and
+    ///         LIQUIDATOR_ROLE, so the ops Safe can rotate those two hot keys in
+    ///         a routine action instead of a ~12-day timelock governance
+    ///         proposal. It is deliberately NOT the admin of
+    ///         INSURANCE_MANAGER_ROLE: that role's admin stays
+    ///         DEFAULT_ADMIN_ROLE (the timelock), so governance can revoke a
+    ///         compromised Safe's withdrawal authority in one action. The Safe
+    ///         still holds INSURANCE_MANAGER_ROLE directly from {initialize}, so
+    ///         it can withdraw without a vote. It is NOT the admin of
     ///         DEFAULT_ADMIN_ROLE, ADMIN_ROLE, PAUSER_ROLE, UNPAUSER_ROLE or
     ///         itself: those stay with the timelock/DEFAULT_ADMIN path.
     bytes32 public constant OPS_ADMIN_ROLE = keccak256("OPS_ADMIN_ROLE");
@@ -393,22 +398,23 @@ contract PerpetualSettlement is
         _grantRole(ADMIN_ROLE, admin_);
         _grantRole(PAUSER_ROLE, pauser_);
 
-        // Operational rotation: the ops Safe administers the three hot roles.
-        // Rotating an oracle/liquidator/insurance key is then a routine ops
-        // action, not a timelock proposal. The contract's own admin chain is
-        // untouched (OPS_ADMIN_ROLE's admin stays DEFAULT_ADMIN_ROLE).
+        // Operational rotation: the ops Safe administers the two hot roles
+        // (oracle price submission and liquidation). Rotating either key is a
+        // routine ops action, not a timelock proposal. The contract's own admin
+        // chain is untouched (OPS_ADMIN_ROLE's admin stays DEFAULT_ADMIN_ROLE).
+        //
+        // INSURANCE_MANAGER_ROLE is deliberately NOT in that set. Its admin stays
+        // DEFAULT_ADMIN_ROLE (the timelock) so a compromised ops Safe can have its
+        // withdrawal authority revoked in one governance action. The Safe still
+        // holds the role directly below, so normal withdrawals need no vote.
         _setRoleAdmin(ORACLE_ROLE, OPS_ADMIN_ROLE);
         _setRoleAdmin(LIQUIDATOR_ROLE, OPS_ADMIN_ROLE);
-        _setRoleAdmin(INSURANCE_MANAGER_ROLE, OPS_ADMIN_ROLE);
         _grantRole(OPS_ADMIN_ROLE, opsAdmin_);
         // The fund needs an exit from day one; the ops Safe is the multisig
-        // that already holds the role's admin. Granting the role directly here
-        // avoids a bootstrap transaction the deployer EOA could not send.
-        // NOTE (G2-2.1): this is a DIRECT grant. Revoking OPS_ADMIN_ROLE does
-        // NOT remove it, and once OPS_ADMIN is gone nobody can revoke it until
-        // it is re-granted. Incident response is: grant OPS_ADMIN to a fresh
-        // address, revoke INSURANCE_MANAGER/ORACLE/LIQUIDATOR from the old one,
-        // then revoke OPS_ADMIN.
+        // that will hold this role. Granting it directly here avoids a bootstrap
+        // transaction the deployer EOA could not send.
+        // NOTE (G2-2.1): this is a DIRECT grant. It is revocable by
+        // DEFAULT_ADMIN_ROLE because that is this role's admin (the Safe is not).
         _grantRole(INSURANCE_MANAGER_ROLE, opsAdmin_);
     }
 

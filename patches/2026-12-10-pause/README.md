@@ -204,14 +204,13 @@ not part of this set.)
 ## Open items this draft does not settle
 
 1. **PerpetualSettlement `OPS_ADMIN_ROLE` administers `INSURANCE_MANAGER_ROLE`.**
-   The audit asked for `ORACLE_ROLE` and `LIQUIDATOR_ROLE` only, arguing that
-   `withdrawInsurance` moves real collateral. The source does the opposite under
-   an explicit founder directive (2026-12-11): `OPS_ADMIN_ROLE` administers
-   `ORACLE_ROLE`, `LIQUIDATOR_ROLE` **and** `INSURANCE_MANAGER_ROLE`, and the ops
-   Safe also holds `INSURANCE_MANAGER_ROLE` directly from `initialize`. Reverting
-   to two roles is a one-line edit (delete the
-   `_setRoleAdmin(INSURANCE_MANAGER_ROLE, OPS_ADMIN_ROLE)` call) and frees ~68
-   bytes of the 14 this contract has; it does not by itself stop the ops Safe
-   from withdrawing insurance, because the direct grant stays. Founder's call.
-2. **PerpetualSettlement has 14 bytes of headroom** (24,562 of 24,576). Any
+   **RESOLVED 2026-12-11 (founder decision):** the founder approved keeping the
+   ops Safe as a direct `INSURANCE_MANAGER_ROLE` holder for easy withdrawals,
+   but moving the role's admin back to `DEFAULT_ADMIN_ROLE` (the timelock) so a
+   compromised Safe can have its withdrawal authority revoked in one governance
+   action. The `_setRoleAdmin(INSURANCE_MANAGER_ROLE, OPS_ADMIN_ROLE)` call is
+   deleted from `initialize`; the direct `_grantRole(INSURANCE_MANAGER_ROLE,
+   opsAdmin_)` stays. This frees 39 bytes: runtime is now 24,523 of 24,576
+   (53 bytes of headroom).
+2. **PerpetualSettlement has 53 bytes of headroom** (24,523 of 24,576). Any
    further change to that file needs logic moved into `PerpetualAccounting`.

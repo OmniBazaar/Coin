@@ -303,9 +303,13 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
         const DEFAULT_ADMIN = await ps.DEFAULT_ADMIN_ROLE();
 
         // initialize granted OPS_ADMIN and INSURANCE_MANAGER to the ops signer.
+        // INSURANCE_MANAGER's admin is DEFAULT_ADMIN (the timelock), not OPS,
+        // so a compromised ops Safe can have its withdrawal authority revoked
+        // in one governance action while still holding the role day to day.
         expect(await ps.hasRole(OPS, ops.address)).to.equal(true);
         expect(await ps.hasRole(OPS, admin.address)).to.equal(false);
         expect(await ps.hasRole(INSURANCE, ops.address)).to.equal(true);
+        expect(await ps.getRoleAdmin(INSURANCE)).to.equal(DEFAULT_ADMIN);
 
         // The deployer admin no longer administers the hot roles.
         await expect(
@@ -317,8 +321,15 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
         expect(await ps.hasRole(ORACLE, other.address)).to.equal(true);
         expect(await ps.hasRole(LIQUIDATOR, other.address)).to.equal(true);
 
+        // Ops is NOT the insurance role's admin; the timelock is.
+        await expect(
+            ps.connect(ops).grantRole(INSURANCE, other.address),
+        ).to.be.revertedWithCustomError(ps, 'AccessControlUnauthorizedAccount');
+        await ps.connect(admin).grantRole(INSURANCE, other.address);
+        expect(await ps.hasRole(INSURANCE, other.address)).to.equal(true);
+
         // Ops cannot touch the contract's own authority chain.
-        for (const role of [ADMIN, PAUSER, UNPAUSER, DEFAULT_ADMIN]) {
+        for (const role of [ADMIN, PAUSER, UNPAUSER, DEFAULT_ADMIN, INSURANCE]) {
             await expect(
                 ps.connect(ops).grantRole(role, other.address),
             ).to.be.revertedWithCustomError(ps, 'AccessControlUnauthorizedAccount');

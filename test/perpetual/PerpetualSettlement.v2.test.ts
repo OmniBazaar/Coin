@@ -323,7 +323,7 @@ describe('PerpetualSettlement v2 — account margin, partial liquidation, covera
 
     it('PERPS-INSURANCE-COVERAGE: the manager cannot withdraw below the open-interest floor', async function () {
         const { ps, collateral, admin, trader, ops } = await deployPerpsFixture();
-        await ps.connect(ops).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
         await submit(ps, admin, MARKET, ethers.parseEther('1'), 1);
         await depositMargin(collateral, ps, trader, ethers.parseEther('1'));
         await openPosition(ps, trader, { size: ethers.parseEther('1'), entryPrice: MAX, leverage: 10n });
@@ -455,7 +455,7 @@ describe('PerpetualSettlement v2 — stateful fuzz invariant', function () {
 
         // Drain the fund to the open-interest coverage floor (not below it) and
         // keep asserting. The dedicated cap test exercises the capped credit.
-        await ps.connect(ops).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
         const fund = (await ps.getInsuranceFund()).balance;
         const oi = await ps.totalOpenInterest();
         const floor = (oi * 1000n) / BPS;

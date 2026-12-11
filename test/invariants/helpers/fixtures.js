@@ -98,8 +98,10 @@ async function deployPerpsFixture() {
     );
     await ps.waitForDeployment();
 
-    // ORACLE/LIQUIDATOR/INSURANCE_MANAGER are administered by OPS_ADMIN_ROLE,
-    // so the fixture grants them from the ops signer, not the deployer.
+    // ORACLE/LIQUIDATOR are administered by OPS_ADMIN_ROLE, so the fixture
+    // grants them from the ops signer, not the deployer. INSURANCE_MANAGER's
+    // admin is DEFAULT_ADMIN (the deployer), so that role is granted by the
+    // admin where a test needs it.
     await ps.connect(ops).grantRole(await ps.ORACLE_ROLE(), admin.address);
     await ps.connect(ops).grantRole(await ps.LIQUIDATOR_ROLE(), liquidator.address);
     await ps.connect(admin).configureMarket(
