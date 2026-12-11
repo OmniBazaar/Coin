@@ -17,25 +17,28 @@ pragma solidity 0.8.24;
  * front-run a guardian's revoke. The window is the time a guardian who changes
  * their mind has to revoke before the restart lands.
  *
- * Why the window is measured from the third-newest counted approval (audit
- * finding N1): the ready time is the timestamp of the third-newest approval that
- * still counts, plus UNPAUSE_DELAY. That is the age of the quorum itself. The
- * earlier rule ("the newest counted approval") let one guardian hold up a
- * restart forever: revoke and re-approve once an hour, two transactions per
- * hour, and the anchor is pushed forward every time, so the
- * three-honest-guardian restart never lands. Under the third-newest anchor a
- * single guardian's refresh cannot move the anchor while three older approvals
- * are counted; the anchor only moves when all three counted approvals are fresh,
- * which is the threshold itself. The ready time is still derived on read rather
- * than stored, because approvals expire and guardians are removed, so a stored
- * copy would go stale.
+ * Why the window is measured from each counted guardian's first approval (audit
+ * finding N1): the anchor is the NEWEST "first approval in the current approval
+ * epoch" among the approvals that still count, and the ready time is that anchor
+ * plus UNPAUSE_DELAY. Every counted guardian has therefore held their approval
+ * for the whole window by the time execution becomes possible — the guarantee
+ * the original rule had — while a guardian who revokes and re-approves cannot
+ * push the anchor forward, because the re-approval keeps their original stamp.
+ * That combination is what closes N1's one-guardian veto; the intermediate
+ * third-newest rule also closed it, but by measuring the age of the quorum
+ * instead of the age of each approval, so a fresh approver could be executed on
+ * after only the remainder of somebody else's hour.
  *
- * The cost of the third-newest rule, stated plainly: it does not require every
- * counted approval to have aged a full hour, only the quorum. When two approvals
- * older than the window are counted and a third arrives fresh, execution becomes
- * possible as soon as the anchor clears, so that fresh approver gets less than a
- * full hour to change their mind. The trade was taken deliberately: the
- * alternative is a one-guardian veto on every restart, which is worse.
+ * The reachable cost, stated plainly: a guardian who is counted for the first
+ * time in this epoch moves the anchor to their own stamp, which can delay a
+ * restart that was already inside its window by up to one hour. It happens once
+ * per guardian per epoch, because the stamp never moves again, and a later stamp
+ * can only raise the anchor, never lower it, so no guardian can shorten another
+ * approver's window. Revoking is the deliberate exception: it drops the guardian
+ * from the count (that is their dissent) and re-approving restores them with the
+ * stamp they already had. The ready time is still derived on read rather than
+ * stored, because approvals expire and guardians are removed, so a stored copy
+ * would go stale.
  *
  * Why approvals are invalidated on every pause-state transition: an approval
  * collected while the target was running must not be usable to re-open it after
@@ -124,9 +127,9 @@ contract PauseController {
     /// @notice Distinct guardian approvals required to unpause a target.
     uint256 public constant UNPAUSE_THRESHOLD = 3;
 
-    /// @notice Wait between the third-newest counted approval and execution. Any
-    ///         guardian can revoke inside this window, so an execution cannot
-    ///         front-run it.
+    /// @notice Wait after the newest first-approval stamp among the counted
+    ///         approvals before execution. Any guardian can revoke inside this
+    ///         window, so an execution cannot front-run it.
     uint256 public constant UNPAUSE_DELAY = 1 hours;
 
     /// @notice Smallest guardian roster this controller will accept, at the
@@ -162,8 +165,9 @@ contract PauseController {
     //      derived on read by unpauseReadyAt(), because a stored copy would go
     //      stale the moment a guardian was removed from the set;
     //   3. per-(target, guardian) approval records: the controller epoch slot,
-    //      the guardian-set epoch, the guardian-pointer generation, and the
-    //      timestamp;
+    //      the guardian-set epoch, the guardian-pointer generation, the
+    //      timestamp, and the first-approval stamp plus the key it was written
+    //      under;
     //   4. the approver list and its index, which are always written together;
     //   5. the reentrancy lock, last, because it belongs to no group.
     // Nothing here is append-only-sensitive: this contract has never been
@@ -218,8 +222,30 @@ contract PauseController {
     mapping(address => mapping(address => uint256)) public approvedAtSetEpoch;
 
     /// @dev target => guardian => block timestamp of the approval. This is the
-    ///      only anchor for the challenge window.
+    ///      individual record; the challenge window is anchored on
+    ///      firstApprovedAt below, not on this field.
     mapping(address => mapping(address => uint256)) public approvedAt;
+
+    /// @dev target => guardian => block timestamp of that guardian's FIRST
+    ///      approval in the current approval epoch, under the current guardian
+    ///      set. This is the only anchor for the challenge window: the window is
+    ///      measured from the newest stamp among the approvals that still count,
+    ///      so every counted guardian has held their approval for the whole
+    ///      window at execution, and a revoke followed by a re-approve inside the
+    ///      same epoch does not move it.
+    mapping(address => mapping(address => uint256)) public firstApprovedAt;
+
+    /// @dev target => guardian => the (approval epoch, guardian epoch,
+    ///      guardian-set epoch) triple that firstApprovedAt was written under,
+    ///      hashed into one word. The stamp is reused only when this key still
+    ///      matches, which is what makes the stamp survive a revoke inside one
+    ///      epoch while a new epoch, a changed guardian set or a changed guardian
+    ///      roster writes a fresh one. Hashing the triple keeps it to one slot
+    ///      and one comparison, with no field-width truncation to get wrong. A
+    ///      stale stamp left behind by a guardian who had already revoked before
+    ///      the reset is unreachable: its key no longer matches, so the next
+    ///      approval overwrites it.
+    mapping(address => mapping(address => uint256)) private _firstApprovedKey;
 
     /// @dev Every address that approved in the current epoch, in order. Bounded
     ///      by the guardian set size because a second approval in the same epoch
@@ -237,12 +263,12 @@ contract PauseController {
     ///      every approval lifecycle event is joinable to the epoch that governs
     ///      it (audit finding F13).
     event PausedByGuardian(address indexed target, address indexed guardian, uint256 approvalEpoch);
-    /// @dev readyAt is the window as computed at approval time (the third-newest
-    ///      counted approval plus UNPAUSE_DELAY), or zero below the threshold. The
-    ///      authoritative current value is unpauseReadyAt(). approvals is the
-    ///      number that would actually count, not the stored count, so after a
-    ///      guardian-set change the event cannot report a quorum that is not one
-    ///      (audit finding N6).
+    /// @dev readyAt is the window as computed at approval time (the newest
+    ///      first-approval stamp among the counted approvals plus UNPAUSE_DELAY),
+    ///      or zero below the threshold. The authoritative current value is
+    ///      unpauseReadyAt(). approvals is the number that would actually count,
+    ///      not the stored count, so after a guardian-set change the event cannot
+    ///      report a quorum that is not one (audit finding N6).
     event UnpauseApproved(
         address indexed target,
         address indexed guardian,
@@ -401,7 +427,10 @@ contract PauseController {
     ///      whoever made it. (It does not bind the approval to that particular
     ///      stop; see the N4 note in the contract header.) Stamps the approval
     ///      with the timestamp, the guardian-set epoch and the guardian-pointer
-    ///      generation. The challenge window is derived from those stamps at
+    ///      generation. It also stamps, once per epoch, the guardian's FIRST
+    ///      approval: a repeat inside the same epoch leaves that first-approval
+    ///      stamp where it was, so refreshing cannot push the challenge window
+    ///      forward. The challenge window is derived from those stamps at
     ///      execution and on every unpauseReadyAt() read, so no timer needs
     ///      re-arming here.
     ///
@@ -418,6 +447,16 @@ contract PauseController {
         uint256 setEpochNow = guardianSetEpoch;
         // solhint-disable-next-line not-rely-on-time
         uint256 nowTimestamp = block.timestamp;
+
+        // First approval of this epoch for this guardian: stamp it once. A revoke
+        // and re-approve inside the same epoch leaves the key matching, so the
+        // original stamp stands; a new epoch, a changed guardian roster or a
+        // changed guardian set changes the key, so the stamp is written fresh.
+        uint256 stampKey = _firstApprovalKey(slot, guardianEpochNow, setEpochNow);
+        if (_firstApprovedKey[target][msg.sender] != stampKey) {
+            firstApprovedAt[target][msg.sender] = nowTimestamp;
+            _firstApprovedKey[target][msg.sender] = stampKey;
+        }
 
         if (approvedAtEpoch[target][msg.sender] == slot) {
             // Already approved in this controller epoch. A repeat is refused
@@ -469,16 +508,16 @@ contract PauseController {
         emit UnpauseApprovalRevoked(target, msg.sender, approvals, slot - 1);
     }
 
-    /// @notice Execute an unpause once the third-newest counted approval is at
-    ///         least the challenge window old and the target is still paused.
+    /// @notice Execute an unpause once every counted approval has been held for
+    ///         at least the challenge window and the target is still paused.
     /// @dev Callable by anyone: the approvals are the authority, not the caller.
     ///      Approvers are re-validated against the live guardian set and the
     ///      current guardian-set epochs here, so a signer removed after approving
-    ///      cannot contribute, and the window is measured from the third-newest
-    ///      approval that survives those checks (audit finding N1). The target
-    ///      must still report paused() == true: if another pause path was undone
-    ///      in the meantime there is nothing to restart, and consuming the
-    ///      approvals would only discard a quorum.
+    ///      cannot contribute, and the window is measured from the newest
+    ///      first-approval stamp among the approvals that survive those checks
+    ///      (audit finding N1). The target must still report paused() == true: if
+    ///      another pause path was undone in the meantime there is nothing to
+    ///      restart, and consuming the approvals would only discard a quorum.
     function executeUnpause(address target) external nonReentrant {
         _requireRegisteredContract(target);
         _requirePausedNow(target);
@@ -695,8 +734,9 @@ contract PauseController {
     /// @dev Recomputed from the live guardian set and the current guardian-set
     ///      epochs on every read, so a removed guardian cannot hold up a restart
     ///      and there is no stored copy to go stale. The timestamp returned is the
-    ///      third-newest counted approval plus UNPAUSE_DELAY (audit finding N1),
-    ///      which is the age of the quorum, not of one approval.
+    ///      newest first-approval stamp among the counted approvals plus
+    ///      UNPAUSE_DELAY (audit finding N1), so every counted guardian has held
+    ///      their approval for the whole window at that timestamp.
     function unpauseReadyAt(address target) external view returns (uint256) {
         (uint256 valid, uint256 anchor) = _countedApprovals(target);
         if (valid < UNPAUSE_THRESHOLD) return 0;
@@ -716,29 +756,27 @@ contract PauseController {
     /// @dev Count approvers that satisfy every condition for execution (recorded
     ///      in the current controller epoch, recorded under the current
     ///      guardian-set epoch and guardian-pointer generation, still a guardian)
-    ///      and return the third-newest of their approval timestamps, which is the
+    ///      and return the NEWEST first-approval stamp among them, which is the
     ///      anchor the challenge window is measured from (audit finding N1).
     ///
-    ///      The anchor is the smallest of the three largest timestamps. It is the
-    ///      age of the quorum, not of one approval: a single guardian refreshing
-    ///      its own approval cannot move it while three older approvals stand,
-    ///      so one signer cannot veto a restart by revoking and re-approving. It
-    ///      moves only when all three counted approvals are fresh, which is the
-    ///      threshold itself. Below the threshold the anchor is meaningless and
-    ///      callers check the count first.
+    ///      Every counted approver therefore holds an approval that is at least
+    ///      UNPAUSE_DELAY old at ready time: the anchor is the newest stamp in
+    ///      the counted set, so no stamp is later than it. A single guardian
+    ///      refreshing its own approval cannot move the anchor, because the
+    ///      refresh does not move that guardian's first-approval stamp; only a
+    ///      guardian counted for the first time in this epoch can raise it, and
+    ///      then only to their own stamp. Below the threshold the anchor is
+    ///      meaningless and callers check the count first.
     ///
-    ///      Three local slots hold the top three; a new timestamp falls through
-    ///      to the first slot it beats. Equal timestamps are handled by the strict
-    ///      comparisons: the second and third copies land in the second and third
-    ///      slots, a fourth is dropped, so a set of simultaneous approvals anchors
-    ///      on that shared timestamp.
+    ///      A stale stamp cannot leak in: the anchor is read only for approvers
+    ///      whose record matches the current approval epoch, guardian roster epoch
+    ///      and guardian-set epoch, and those same three values are the key the
+    ///      stamp is written under, so any change to them rewrites the stamp on
+    ///      that guardian's next approval.
     function _countedApprovals(address target) private view returns (uint256 valid, uint256 anchor) {
         uint256 slot = approvalEpoch[target] + 1;
         uint256 guardianEpochNow = GUARDIANS.guardianEpoch();
         uint256 setEpochNow = guardianSetEpoch;
-        uint256 newest;
-        uint256 secondNewest;
-        uint256 thirdNewest;
         address[] storage list = _approvers[target];
         for (uint256 i = 0; i < list.length; ++i) {
             address approver = list[i];
@@ -749,19 +787,9 @@ contract PauseController {
             unchecked {
                 ++valid;
             }
-            uint256 approvedAtThis = approvedAt[target][approver];
-            if (approvedAtThis > newest) {
-                thirdNewest = secondNewest;
-                secondNewest = newest;
-                newest = approvedAtThis;
-            } else if (approvedAtThis > secondNewest) {
-                thirdNewest = secondNewest;
-                secondNewest = approvedAtThis;
-            } else if (approvedAtThis > thirdNewest) {
-                thirdNewest = approvedAtThis;
-            }
+            uint256 stamp = firstApprovedAt[target][approver];
+            if (stamp > anchor) anchor = stamp;
         }
-        return (valid, thirdNewest);
     }
 
     /// @dev Swap-and-pop an approver so a later re-approval cannot leave a
@@ -790,17 +818,25 @@ contract PauseController {
         delete _approverIndex[target][approver];
     }
 
-    /// @dev Clear the current epoch's approvers, their index entries, and the
-    ///      stored count, then advance the epoch so stale approval slots can never
-    ///      match again. The per-guardian approval records are left in place: they
-    ///      are unreachable once the slot no longer matches. Clearing the index
-    ///      with the list means a later epoch cannot see an index into a list that
-    ///      no longer holds that guardian (audit finding F11).
+    /// @dev Clear the current epoch's approvers, their index entries, their
+    ///      first-approval stamps and the stored count, then advance the epoch so
+    ///      stale approval slots can never match again. The per-guardian approval
+    ///      records are left in place: they are unreachable once the slot no
+    ///      longer matches. Clearing the index with the list means a later epoch
+    ///      cannot see an index into a list that no longer holds that guardian
+    ///      (audit finding F11). Every guardian still counted at this point loses
+    ///      their stamp, so the next epoch starts with no inherited age; a stamp
+    ///      left behind by a guardian who had already revoked is unreachable
+    ///      because its key no longer matches, and is overwritten on their next
+    ///      approval.
     function _resetApprovals(address target) private {
         address[] storage list = _approvers[target];
         uint256 length = list.length;
         for (uint256 i = 0; i < length; ++i) {
-            delete _approverIndex[target][list[i]];
+            address approver = list[i];
+            delete _approverIndex[target][approver];
+            delete firstApprovedAt[target][approver];
+            delete _firstApprovedKey[target][approver];
         }
         delete _approvers[target];
         approvalCount[target] = 0;
@@ -913,5 +949,18 @@ contract PauseController {
         if (!countProbed || countData.length < 32) revert GuardianProbeFailed();
         uint256 count = abi.decode(countData, (uint256));
         if (count < MIN_GUARDIANS) revert GuardianSetTooSmall(count);
+    }
+
+    /// @dev The key a first-approval stamp is written under: the approval epoch,
+    ///      the guardian roster epoch and the guardian-pointer generation that
+    ///      were in force when it was written. Hashing the three keeps the check
+    ///      to one slot and one comparison without picking field widths that a
+    ///      future epoch value could silently overflow.
+    function _firstApprovalKey(
+        uint256 slot,
+        uint256 guardianEpochNow,
+        uint256 setEpochNow
+    ) private pure returns (uint256) {
+        return uint256(keccak256(abi.encode(slot, guardianEpochNow, setEpochNow)));
     }
 }

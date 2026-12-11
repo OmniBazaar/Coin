@@ -10,8 +10,10 @@ pragma solidity 0.8.24;
 // directions, non-timelock refused, clear-approvals invalidation, removed
 // guardian, plus one case per audit finding: F1 (approvals only arm against a
 // target that is already paused, and execution re-checks), F2 (window anchored
-// on the third-newest counted approval), F3 (approvals bound to the guardian-set
-// epoch), F4 (timelock allowlist enforced on all five target-calling paths), F6
+// on the newest first-approval stamp among the counted approvals, so every
+// counted approver has held for the full window at execution), F3 (approvals
+// bound to the guardian-set epoch), F4 (timelock allowlist enforced on all five
+// target-calling paths), F6
 // (guardian pointer is probed and a change kills in-flight approvals), F7 (target
 // without a working paused() refused to guardians), F8 (constructor decodes the
 // guardian probe), F9 (timelock must answer getMinDelay), F11 (clearing
@@ -333,22 +335,25 @@ contract PauseControllerTest {
         vm.warp(t0 + 20 minutes);
         vm.prank(g3); controller.approveUnpause(address(target));
 
-        // Three counted approvals, anchored on the oldest of the three.
-        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "window not armed on the quorum");
+        // Three counted approvals. The anchor is the newest first-approval stamp,
+        // t0+20m, so the window closes an hour after the LAST counted guardian
+        // gave their first approval.
+        uint256 readyAt = t0 + 1 hours + 20 minutes;
+        require(controller.unpauseReadyAt(address(target)) == readyAt, "window not armed on the newest stamp");
 
         vm.expectRevert(
-            abi.encodeWithSelector(PauseController.NotReady.selector, t0 + 1 hours, t0 + 20 minutes)
+            abi.encodeWithSelector(PauseController.NotReady.selector, readyAt, t0 + 20 minutes)
         );
         controller.executeUnpause(address(target));
         require(target.paused(), "must stay paused inside the window");
 
-        vm.warp(t0 + 1 hours - 1);
+        vm.warp(readyAt - 1);
         vm.expectRevert(
-            abi.encodeWithSelector(PauseController.NotReady.selector, t0 + 1 hours, t0 + 1 hours - 1)
+            abi.encodeWithSelector(PauseController.NotReady.selector, readyAt, readyAt - 1)
         );
         controller.executeUnpause(address(target));
 
-        vm.warp(t0 + 1 hours);
+        vm.warp(readyAt);
         controller.executeUnpause(address(target));
         require(!target.paused(), "not unpaused after the window");
     }
@@ -424,8 +429,9 @@ contract PauseControllerTest {
 
     // ─────────────────────────────── audit finding N1 ───────────────────────────────
     // One guardian must not be able to veto a restart by keeping its own approval
-    // fresh. The window is anchored on the third-newest counted approval, so a
-    // refresh by one signer cannot move it while three older approvals stand.
+    // fresh. The anchor is the newest FIRST-approval stamp among the counted
+    // approvals, and a revoke/re-approve inside one epoch does not move the
+    // guardian's own stamp, so a refresh cannot move the anchor at all.
     function testN1SingleGuardianCannotVetoByRefreshingEveryHour() public {
         uint256 t0 = block.timestamp;
         vm.prank(g1); controller.pause(address(target));
@@ -442,6 +448,7 @@ contract PauseControllerTest {
         // landed.
         vm.prank(g4); controller.approveUnpause(address(target));
         require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "the fourth approval moved the anchor");
+        require(controller.firstApprovedAt(address(target), g4) == t0, "the fourth stamp is not its approval time");
         for (uint256 i = 1; i <= 5; ++i) {
             vm.warp(t0 + i * 1 hours);
             vm.prank(g4); controller.revokeUnpause(address(target));
@@ -449,6 +456,10 @@ contract PauseControllerTest {
             require(
                 controller.unpauseReadyAt(address(target)) == t0 + 1 hours,
                 "one guardian moved the anchor by refreshing"
+            );
+            require(
+                controller.firstApprovedAt(address(target), g4) == t0,
+                "the refresh moved that guardian's first-approval stamp"
             );
         }
 
@@ -460,49 +471,195 @@ contract PauseControllerTest {
     }
 
     // ─────────────────────────────── audit finding F2 ───────────────────────────────
-    // The anchor is the third-newest counted approval, not the newest: it is the
-    // age of the quorum. A replaced member moves it (the quorum is different) but
-    // one member's refresh cannot (see the N1 test above).
-    function testF2WindowAnchorsOnTheThirdNewestCountedApproval() public {
+    // The window is anchored on the newest first-approval stamp among the counted
+    // approvals. Three staggered approvals therefore become ready one full hour
+    // after the LAST of them gave their first approval, at which point every
+    // counted approver has held their approval for at least an hour. The earlier
+    // third-newest rule made this set ready at t0+1h, which gave the third
+    // approver only forty minutes.
+    function testF2WindowAnchorsOnTheNewestFirstApproval() public {
         uint256 t0 = block.timestamp;
         vm.prank(g1); controller.pause(address(target));
 
         vm.prank(g1); controller.approveUnpause(address(target));
-        vm.warp(t0 + 10 minutes);
-        vm.prank(g2); controller.approveUnpause(address(target));
         vm.warp(t0 + 20 minutes);
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.warp(t0 + 40 minutes);
         vm.prank(g3); controller.approveUnpause(address(target));
 
-        // Third-newest of {t0, t0+10m, t0+20m} is t0: the oldest of the three.
-        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "anchor is not the third-newest");
+        uint256 readyAt = t0 + 1 hours + 40 minutes;
+        require(controller.unpauseReadyAt(address(target)) == readyAt, "anchor is not the newest first approval");
 
-        // A fourth guardian approves fifty minutes in. The counted set is now
-        // {t0, t0+10m, t0+20m, t0+50m}, whose third-newest is t0+10m, so the
-        // anchor moves to the second-oldest approval and never to the newest. A
-        // fresh approval therefore cannot be executed on instantly, and the rest
-        // of the quorum's window is what the freshly approving g4 gets: that trade
-        // is recorded in the contract header.
-        vm.warp(t0 + 50 minutes);
-        vm.prank(g4); controller.approveUnpause(address(target));
+        // Every counted approver has been in the set for the full hour at ready
+        // time: the two older approvals for longer, the newest for exactly an
+        // hour. That is the guarantee the third-newest rule gave up.
+        require(controller.firstApprovedAt(address(target), g1) == t0, "g1 stamp wrong");
+        require(controller.firstApprovedAt(address(target), g2) == t0 + 20 minutes, "g2 stamp wrong");
+        require(controller.firstApprovedAt(address(target), g3) == t0 + 40 minutes, "g3 stamp wrong");
+        require(readyAt - controller.firstApprovedAt(address(target), g1) >= 1 hours, "g1 had less than an hour");
+        require(readyAt - controller.firstApprovedAt(address(target), g2) >= 1 hours, "g2 had less than an hour");
+        require(readyAt - controller.firstApprovedAt(address(target), g3) >= 1 hours, "g3 had less than an hour");
+
+        // One second of the third approver's hour short: still refused.
+        vm.warp(readyAt - 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.NotReady.selector, readyAt, readyAt - 1)
+        );
+        controller.executeUnpause(address(target));
+        require(target.paused(), "must stay paused while the newest approver is inside the window");
+
+        vm.warp(readyAt);
+        controller.executeUnpause(address(target));
+        require(!target.paused(), "not unpaused once every approver had a full hour");
+    }
+
+    /// A guardian who revokes and re-approves inside the same epoch keeps their
+    /// original stamp, so the window does not restart for them. This is the
+    /// intentional half of N1: revoking is their dissent, and coming back does not
+    /// buy them a fresh hour.
+    function testF2ReApprovalKeepsTheFirstStamp() public {
+        uint256 t0 = block.timestamp;
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "setup wrong");
+
+        // g3 changes their mind and comes back half an hour later.
+        vm.warp(t0 + 30 minutes);
+        vm.prank(g3); controller.revokeUnpause(address(target));
+        require(controller.unpauseReadyAt(address(target)) == 0, "two approvals must not arm a window");
+        vm.prank(g3); controller.approveUnpause(address(target));
+
+        require(controller.firstApprovedAt(address(target), g3) == t0, "re-approval moved the stamp");
         require(
-            controller.unpauseReadyAt(address(target)) == t0 + 1 hours + 10 minutes,
-            "anchor not re-derived as the third-newest"
+            controller.unpauseReadyAt(address(target)) == t0 + 1 hours,
+            "a re-approval restarted the window"
+        );
+        vm.warp(t0 + 1 hours);
+        controller.executeUnpause(address(target));
+        require(!target.paused(), "the quorum could not restart the target");
+    }
+
+    /// A genuine new approver — one counted for the first time in this epoch — is
+    /// anchored on their own stamp and gets a full hour of their own. That is the
+    /// one way a single guardian can move the anchor: later, never earlier.
+    function testF2FreshApproverGetsAFullHourOfItsOwn() public {
+        uint256 t0 = block.timestamp;
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "setup wrong");
+
+        // g3 revokes, dropping the count below the threshold.
+        vm.warp(t0 + 30 minutes);
+        vm.prank(g3); controller.revokeUnpause(address(target));
+
+        // g4 has never approved in this epoch, so it is a genuine fourth approver.
+        vm.warp(t0 + 45 minutes);
+        vm.prank(g4); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g4) == t0 + 45 minutes, "fresh stamp wrong");
+        require(
+            controller.unpauseReadyAt(address(target)) == t0 + 1 hours + 45 minutes,
+            "a fresh approver was not anchored on its own stamp"
         );
 
+        // The restart that was one hour out now waits for g4's hour, and not a
+        // second of the earlier quorum's window is credited to them.
         vm.warp(t0 + 1 hours);
         vm.expectRevert(
             abi.encodeWithSelector(
                 PauseController.NotReady.selector,
-                t0 + 1 hours + 10 minutes,
+                t0 + 1 hours + 45 minutes,
                 t0 + 1 hours
             )
         );
         controller.executeUnpause(address(target));
-        require(target.paused(), "must stay paused while the quorum is young");
+        require(target.paused(), "a fresh approver was executed on early");
 
-        vm.warp(t0 + 1 hours + 10 minutes);
+        vm.warp(t0 + 1 hours + 45 minutes);
         controller.executeUnpause(address(target));
-        require(!target.paused(), "not unpaused once the quorum aged out");
+        require(!target.paused(), "not unpaused once the fresh approver had a full hour");
+    }
+
+    /// Every epoch-scoped clear drops the first-approval stamps with the
+    /// approvals, so a later round cannot inherit the previous round's age. The
+    /// guardian-set change is covered separately below because it invalidates by
+    /// stamp key rather than by a per-target loop.
+    ///
+    /// The pause() and forcePause() paths are not exercised here: an approval only
+    /// exists while the target is paused, and both refuse (or revert on) a target
+    /// that is already paused (finding N4), so neither can reach a live stamp.
+    /// The clears that can run while a quorum is in flight are clearApprovals,
+    /// forceUnpause, unregisterTarget and executeUnpause, and all four are below.
+    function testF2EveryEpochClearDropsTheFirstStamps() public {
+        // Governance clear.
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g1) != 0, "setup wrong");
+        vm.prank(address(timelock)); controller.clearApprovals(address(target));
+        require(controller.firstApprovedAt(address(target), g1) == 0, "clear left a stamp behind");
+
+        // Next round: a fresh stamp, so no credit from the cleared one.
+        uint256 t1 = block.timestamp;
+        vm.warp(t1 + 10 minutes);
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g1) == t1 + 10 minutes, "stamp inherited the old age");
+
+        // Governance unpause.
+        vm.prank(address(timelock)); controller.forceUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g1) == 0, "forceUnpause left a stamp behind");
+        require(controller.firstApprovedAt(address(target), g2) == 0, "forceUnpause left a stamp behind");
+
+        // Deregistration.
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g1) != 0, "setup wrong");
+        vm.prank(address(timelock)); controller.unregisterTarget(address(target));
+        require(controller.firstApprovedAt(address(target), g1) == 0, "deregistration left a stamp behind");
+
+        // Execution consumes them too.
+        vm.prank(address(timelock)); controller.registerTarget(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        vm.warp(block.timestamp + 1 hours);
+        controller.executeUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g1) == 0, "execution left a stamp behind");
+        require(controller.firstApprovedAt(address(target), g3) == 0, "execution left a stamp behind");
+    }
+
+    /// A guardian-set change invalidates the stamps the same way it invalidates
+    /// the approval records: by key, at the next approval. A signer under the new
+    /// set is a new signer and must serve the full hour again.
+    function testF2GuardianSetChangeInvalidatesTheFirstStamps() public {
+        uint256 t0 = block.timestamp;
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g1) == t0, "setup wrong");
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "setup wrong");
+
+        MockGuardians replacement = freshGuardianSet();
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(address(timelock)); controller.acceptGuardianSet();
+        require(controller.validApprovalsFor(address(target)) == 0, "old-set approvals still count");
+        require(controller.unpauseReadyAt(address(target)) == 0, "old-set stamps still arm a window");
+
+        // The same address, a new set: a fresh stamp, so the full hour applies.
+        address n1 = address(0x2001);
+        address n2 = address(0x2002);
+        address n3 = address(0x2003);
+        uint256 t1 = block.timestamp;
+        vm.prank(n1); controller.approveUnpause(address(target));
+        vm.prank(n2); controller.approveUnpause(address(target));
+        vm.prank(n3); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), n1) == t1, "new-set stamp wrong");
+        require(controller.unpauseReadyAt(address(target)) == t1 + 1 hours, "new set inherited an old window");
     }
 
     // ─────────────────────────────── audit finding F3 ───────────────────────────────
