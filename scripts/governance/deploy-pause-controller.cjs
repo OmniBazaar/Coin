@@ -156,9 +156,9 @@ async function main() {
         `${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  if (guardianCount < 3n) {
+  if (guardianCount < 5n) {
     throw new Error(
-      `guardianCount is ${guardianCount}; the unpause threshold is 3, so fewer than 3 guardians can never unpause`,
+      `guardianCount is ${guardianCount}; PauseController.MIN_GUARDIANS is 5 (it mirrors EmergencyGuardian.MIN_GUARDIANS), so the constructor would refuse this set`,
     );
   }
   if (zeroIsGuardian) {

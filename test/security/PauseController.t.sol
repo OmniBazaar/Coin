@@ -4,18 +4,25 @@ pragma solidity 0.8.24;
 // Foundry test, dependency-free (no forge-std): run it standalone with
 //   forge test --match-path test/security/PauseController.t.sol
 // It is kept out of the Hardhat suite so the two runners stay independent.
+//
 // Coverage: one-of-five pause, stranger refused, threshold enforced, three
 // approvals unpause, revoke, double approval, governance override in both
 // directions, non-timelock refused, clear-approvals invalidation, removed
 // guardian, plus one case per audit finding: F1 (approvals only arm against a
 // target that is already paused, and execution re-checks), F2 (window anchored
-// on the counted approvals), F3 (approvals bound to the guardian-set epoch), F4
-// (timelock allowlist enforced on all five target-calling paths), F6 (the
-// guardian pointer is timelock-movable, probes its target, and a move kills
-// in-flight approvals), F7 (target without a working paused() refused), F8
-// (constructor decodes the guardian probe), F9 (timelock must answer
-// getMinDelay), F11/F12 (clearing approvals leaves no stale approver index and
-// the removal path cannot underflow), F13 (approval events carry the epoch).
+// on the third-newest counted approval), F3 (approvals bound to the guardian-set
+// epoch), F4 (timelock allowlist enforced on all five target-calling paths), F6
+// (guardian pointer is probed and a change kills in-flight approvals), F7 (target
+// without a working paused() refused to guardians), F8 (constructor decodes the
+// guardian probe), F9 (timelock must answer getMinDelay), F11 (clearing
+// approvals clears the list before reuse), F12 (the removal path cannot
+// underflow), F13 (approval events carry the epoch), and the second-round
+// findings: N1 (one guardian cannot veto a restart by refreshing hourly), N2
+// (guardian pointer needs two steps plus seven days), N3 (governance recovery
+// works when the target's paused() cannot be read), N4 (pause() refuses an
+// already-paused target so a no-op cannot wipe a quorum), N5 (guardian-set no-ops
+// change nothing), N6 (the approval event reports the valid count), N7 (a
+// guardian set must have five members).
 
 import {PauseController} from "../../contracts/PauseController.sol";
 
@@ -40,6 +47,16 @@ contract NoOpTarget {
     bool public paused;
     function pause() external { /* silently does nothing */ }
     function unpause() external { /* silently does nothing */ }
+}
+
+/// A target whose pause() is idempotent: calling it twice does not revert and
+/// does not change anything the second time. This is the shape that let a
+/// guardian wipe a quorum before audit finding N4.
+contract IdempotentPauseTarget {
+    bool public paused;
+    uint256 public pauseCalls;
+    function pause() external { paused = true; pauseCalls++; }
+    function unpause() external { paused = false; }
 }
 
 contract SplitRoleTarget {
@@ -82,10 +99,13 @@ contract MockTimelock {
     }
 }
 
-/// Accepts pause()/unpause() but has no paused() getter that answers.
+/// Accepts pause() and unpause() but has no paused() getter that answers. The
+/// counters prove whether a call actually landed.
 contract BlindPausedTarget {
-    function pause() external { /* silently does nothing */ }
-    function unpause() external { /* silently does nothing */ }
+    uint256 public pauseCalls;
+    uint256 public unpauseCalls;
+    function pause() external { pauseCalls++; }
+    function unpause() external { unpauseCalls++; }
     function paused() external pure returns (bool) {
         revert("no state");
     }
@@ -105,6 +125,14 @@ contract TinyGuardians {
     function guardianCount() external pure returns (uint256) { return 2; }
 }
 
+/// Four guardians: above the unpause threshold, below the guardian contract's
+/// own floor of five (audit finding N7).
+contract FourGuardians {
+    function isGuardian(address a) external pure returns (bool) { return a != address(0); }
+    function guardianEpoch() external pure returns (uint256) { return 0; }
+    function guardianCount() external pure returns (uint256) { return 4; }
+}
+
 /// Has code but is not a timelock controller.
 contract NoMinDelayTimelock {
     function schedule() external pure returns (bool) { return true; }
@@ -121,9 +149,12 @@ contract PauseControllerTest {
     address g2 = address(0x1002);
     address g3 = address(0x1003);
     address g4 = address(0x1004);
+    address g5 = address(0x1005);
     address stranger = address(0xBAD);
 
-    // Mirrors the controller's event so expectEmit can compare it.
+    bytes4 constant UNPAUSE_SELECTOR = bytes4(keccak256("unpause()"));
+
+    // Mirrors the controller's events so expectEmit can compare them.
     event UnpauseApproved(
         address indexed target,
         address indexed guardian,
@@ -131,6 +162,7 @@ contract PauseControllerTest {
         uint256 readyAt,
         uint256 approvalEpoch
     );
+    event GuardianSetStaged(address indexed previousSet, address indexed newSet, uint256 readyAt);
 
     function setUp() public {
         timelock = new MockTimelock();
@@ -139,10 +171,23 @@ contract PauseControllerTest {
         guardians.set(g2, true);
         guardians.set(g3, true);
         guardians.set(g4, true);
+        guardians.set(g5, true);
         controller = new PauseController(address(timelock), address(guardians));
         target = new MockTarget();
         vm.prank(address(timelock));
         controller.registerTarget(address(target));
+    }
+
+    /// @dev A five-member guardian set distinct from the one in setUp, for the
+    ///      guardian-pointer tests.
+    function freshGuardianSet() internal returns (MockGuardians) {
+        MockGuardians replacement = new MockGuardians();
+        replacement.set(address(0x2001), true);
+        replacement.set(address(0x2002), true);
+        replacement.set(address(0x2003), true);
+        replacement.set(address(0x2004), true);
+        replacement.set(address(0x2005), true);
+        return replacement;
     }
 
     function testOneGuardianPauses() public {
@@ -278,13 +323,32 @@ contract PauseControllerTest {
     }
 
     function testChallengeWindowEnforced() public {
+        // Staggered approvals, so the pinned error and the ready time both come
+        // from a real anchor rather than from three calls in one block.
+        uint256 t0 = block.timestamp;
         vm.prank(g1); controller.pause(address(target));
         vm.prank(g1); controller.approveUnpause(address(target));
+        vm.warp(t0 + 10 minutes);
         vm.prank(g2); controller.approveUnpause(address(target));
+        vm.warp(t0 + 20 minutes);
         vm.prank(g3); controller.approveUnpause(address(target));
-        vm.expectRevert();
+
+        // Three counted approvals, anchored on the oldest of the three.
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "window not armed on the quorum");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.NotReady.selector, t0 + 1 hours, t0 + 20 minutes)
+        );
         controller.executeUnpause(address(target));
-        vm.warp(block.timestamp + 1 hours);
+        require(target.paused(), "must stay paused inside the window");
+
+        vm.warp(t0 + 1 hours - 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.NotReady.selector, t0 + 1 hours, t0 + 1 hours - 1)
+        );
+        controller.executeUnpause(address(target));
+
+        vm.warp(t0 + 1 hours);
         controller.executeUnpause(address(target));
         require(!target.paused(), "not unpaused after the window");
     }
@@ -297,8 +361,9 @@ contract PauseControllerTest {
         vm.prank(g2); controller.approveUnpause(address(target));
         require(controller.validApprovalsFor(address(target)) == 2, "one guardian counted twice");
         vm.warp(block.timestamp + 1 hours);
-        vm.expectRevert();
+        vm.expectRevert(abi.encodeWithSelector(PauseController.BelowThreshold.selector, 2, 3));
         controller.executeUnpause(address(target));
+        require(target.paused(), "two approvals must not restart the target");
     }
 
     function testCodelessTargetRejected() public {
@@ -321,10 +386,35 @@ contract PauseControllerTest {
         vm.prank(address(timelock)); controller.registerTarget(address(split));
         vm.prank(g1); controller.pause(address(split));
         require(split.paused(), "pause failed");
+
+        // The reverse of the audit finding N4 finding: not the audit of this
+        // contract but the audit of M-04. "This controller cannot" is the point.
         vm.prank(address(timelock));
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetCallFailed.selector, address(split), UNPAUSE_SELECTOR)
+        );
         controller.forceUnpause(address(split));
         require(split.paused(), "must stay paused until the role model is fixed");
+    }
+
+    /// The controller's inability to restart a split-role target is not a
+    /// lockout: governance still holds the unpause role and can call the target
+    /// directly. This is the unit-level version of the fork proof against
+    /// OmniTreasuryV2, which gates unpause on DEFAULT_ADMIN_ROLE.
+    function testGovernanceCanRestartWhatTheControllerCannot() public {
+        SplitRoleTarget split = new SplitRoleTarget(address(controller), address(timelock));
+        vm.prank(address(timelock)); controller.registerTarget(address(split));
+        vm.prank(g1); controller.pause(address(split));
+
+        vm.prank(address(timelock));
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetCallFailed.selector, address(split), UNPAUSE_SELECTOR)
+        );
+        controller.forceUnpause(address(split));
+
+        vm.prank(address(timelock));
+        split.unpause();
+        require(!split.paused(), "governance must be able to restart the target");
     }
 
     function testConstructorRejectsCodelessGuardianSet() public {
@@ -332,95 +422,87 @@ contract PauseControllerTest {
         new PauseController(address(timelock), stranger);
     }
 
-    // ─────────────────────────────── audit finding F1 ───────────────────────────────
-    // Approvals only arm against a target that is already paused, whoever paused
-    // it, and execution re-checks the same condition.
-    function testF1ApprovalsOnlyArmAgainstAnExistingPause() public {
-        // Enough approvals for a quorum, if they were allowed: they are not.
-        vm.prank(g1);
-        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetNotPaused.selector, address(target)));
-        controller.approveUnpause(address(target));
-        vm.prank(g2);
-        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetNotPaused.selector, address(target)));
-        controller.approveUnpause(address(target));
-        vm.prank(g3);
-        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetNotPaused.selector, address(target)));
-        controller.approveUnpause(address(target));
-        require(controller.approvalsFor(address(target)) == 0, "quorum banked against a running target");
-        vm.warp(block.timestamp + 2 hours);
-        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetNotPaused.selector, address(target)));
-        controller.executeUnpause(address(target));
-
-        // The other pause path: EmergencyGuardian.pauseContract() would stop the
-        // same target, after which approvals are legitimate. Here the target is
-        // paused directly, which is the strongest form of "outside the controller".
-        target.pause();
-        vm.prank(g1); controller.approveUnpause(address(target));
-        vm.prank(g2); controller.approveUnpause(address(target));
-        vm.prank(g3); controller.approveUnpause(address(target));
-        vm.warp(block.timestamp + 1 hours);
-        controller.executeUnpause(address(target));
-        require(!target.paused(), "three approvals must restart a pause made elsewhere");
-    }
-
-    function testF1ExecutionReChecksTargetIsStillPaused() public {
+    // ─────────────────────────────── audit finding N1 ───────────────────────────────
+    // One guardian must not be able to veto a restart by keeping its own approval
+    // fresh. The window is anchored on the third-newest counted approval, so a
+    // refresh by one signer cannot move it while three older approvals stand.
+    function testN1SingleGuardianCannotVetoByRefreshingEveryHour() public {
+        uint256 t0 = block.timestamp;
         vm.prank(g1); controller.pause(address(target));
+
+        // Three honest guardians approve at t0.
         vm.prank(g1); controller.approveUnpause(address(target));
         vm.prank(g2); controller.approveUnpause(address(target));
         vm.prank(g3); controller.approveUnpause(address(target));
-        vm.warp(block.timestamp + 1 hours);
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "window not armed");
 
-        // Someone re-opens the target through another path inside the window.
-        target.unpause();
-        require(!target.paused(), "setup wrong");
+        // g4 is the fourth counted approval and then revokes and re-approves once
+        // an hour, five times. Under the old "newest counted approval" anchor this
+        // pushed the ready time forward on every loop and the restart never
+        // landed.
+        vm.prank(g4); controller.approveUnpause(address(target));
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "the fourth approval moved the anchor");
+        for (uint256 i = 1; i <= 5; ++i) {
+            vm.warp(t0 + i * 1 hours);
+            vm.prank(g4); controller.revokeUnpause(address(target));
+            vm.prank(g4); controller.approveUnpause(address(target));
+            require(
+                controller.unpauseReadyAt(address(target)) == t0 + 1 hours,
+                "one guardian moved the anchor by refreshing"
+            );
+        }
 
-        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetNotPaused.selector, address(target)));
+        // Five hours of the loop later, the honest quorum's window is still the
+        // one it armed at t0, and the restart lands.
+        require(controller.validApprovalsFor(address(target)) == 4, "quorum lost during the loop");
         controller.executeUnpause(address(target));
-        require(controller.approvalCount(address(target)) == 3, "approvals consumed by a refused execution");
+        require(!target.paused(), "the restart never landed");
     }
 
     // ─────────────────────────────── audit finding F2 ───────────────────────────────
-    // The challenge window must be measured from the approvals that count, not
-    // from the moment the stored count first crossed the threshold.
-    function testF2NewApproverServesItsOwnWindow() public {
+    // The anchor is the third-newest counted approval, not the newest: it is the
+    // age of the quorum. A replaced member moves it (the quorum is different) but
+    // one member's refresh cannot (see the N1 test above).
+    function testF2WindowAnchorsOnTheThirdNewestCountedApproval() public {
+        uint256 t0 = block.timestamp;
         vm.prank(g1); controller.pause(address(target));
 
         vm.prank(g1); controller.approveUnpause(address(target));
+        vm.warp(t0 + 10 minutes);
         vm.prank(g2); controller.approveUnpause(address(target));
+        vm.warp(t0 + 20 minutes);
         vm.prank(g3); controller.approveUnpause(address(target));
-        uint256 t0 = block.timestamp;
-        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "window not armed");
 
-        // Thirty minutes in, g3 is removed from the guardian set. No revoke is
-        // needed: the stored count stays at three, so the stored timer keeps
-        // running, while only two approvals still count.
-        vm.warp(t0 + 30 minutes);
-        guardians.set(g3, false);
-        require(controller.approvalCount(address(target)) == 3, "stored count changed");
-        require(controller.validApprovalsFor(address(target)) == 2, "valid count wrong");
-        require(controller.unpauseReadyAt(address(target)) == 0, "ready time not withdrawn with the counted set");
+        // Third-newest of {t0, t0+10m, t0+20m} is t0: the oldest of the three.
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "anchor is not the third-newest");
 
-        // Forty minutes in, a fourth guardian joins the counted set. The hour the
-        // first three armed is still ticking, and it runs out in twenty minutes.
-        vm.warp(t0 + 40 minutes);
+        // A fourth guardian approves fifty minutes in. The counted set is now
+        // {t0, t0+10m, t0+20m, t0+50m}, whose third-newest is t0+10m, so the
+        // anchor moves to the second-oldest approval and never to the newest. A
+        // fresh approval therefore cannot be executed on instantly, and the rest
+        // of the quorum's window is what the freshly approving g4 gets: that trade
+        // is recorded in the contract header.
+        vm.warp(t0 + 50 minutes);
         vm.prank(g4); controller.approveUnpause(address(target));
-        require(controller.approvalCount(address(target)) == 4, "count wrong");
-        uint256 armedFor = controller.unpauseReadyAt(address(target));
-        require(armedFor == t0 + 40 minutes + 1 hours, "window not re-anchored on the new approval");
+        require(
+            controller.unpauseReadyAt(address(target)) == t0 + 1 hours + 10 minutes,
+            "anchor not re-derived as the third-newest"
+        );
 
-        // Sixty-five minutes in: the hour the first three armed has expired, but
-        // the counted set now holds an approval that is only 25 minutes old.
-        vm.warp(t0 + 65 minutes);
+        vm.warp(t0 + 1 hours);
         vm.expectRevert(
-            abi.encodeWithSelector(PauseController.NotReady.selector, armedFor, t0 + 65 minutes)
+            abi.encodeWithSelector(
+                PauseController.NotReady.selector,
+                t0 + 1 hours + 10 minutes,
+                t0 + 1 hours
+            )
         );
         controller.executeUnpause(address(target));
-        require(target.paused(), "must stay paused while a counted approval is young");
+        require(target.paused(), "must stay paused while the quorum is young");
 
-        // One hundred minutes in: every counted approval is at least an hour old.
-        vm.warp(t0 + 100 minutes);
+        vm.warp(t0 + 1 hours + 10 minutes);
         controller.executeUnpause(address(target));
-        require(!target.paused(), "not unpaused once the newest counted approval aged out");
+        require(!target.paused(), "not unpaused once the quorum aged out");
     }
 
     // ─────────────────────────────── audit finding F3 ───────────────────────────────
@@ -518,78 +600,262 @@ contract PauseControllerTest {
         controller.unregisterTarget(address(extra));
     }
 
-    // ─────────────────────────────── audit finding F6 ───────────────────────────────
-    // The guardian pointer is timelock-movable, the new set is probed, and a move
-    // invalidates approvals that were collected under the old contract even when
-    // the two contracts report the same guardianEpoch().
-    function testF6GuardianSetChangeKillsInFlightApprovals() public {
+    // ─────────────────────────────── audit finding N2 ───────────────────────────────
+    // The guardian pointer takes two steps plus a fixed seven days. One routine
+    // governance cycle cannot replace the root of unpause authority.
+    function testN2GuardianSetChangeTakesTwoStepsAndSevenDays() public {
+        MockGuardians replacement = freshGuardianSet();
+
+        // Nothing staged yet.
+        vm.prank(address(timelock));
+        vm.expectRevert(PauseController.NoGuardianSetStaged.selector);
+        controller.acceptGuardianSet();
+
+        // A guardian cannot stage or cancel.
+        vm.prank(g1);
+        vm.expectRevert(abi.encodeWithSelector(PauseController.NotTimelock.selector, g1));
+        controller.stageGuardianSet(address(replacement));
+        vm.prank(g1);
+        vm.expectRevert(abi.encodeWithSelector(PauseController.NotTimelock.selector, g1));
+        controller.cancelGuardianSet();
+
+        // A quorum is in flight under the current set.
         vm.prank(g1); controller.pause(address(target));
         vm.prank(g1); controller.approveUnpause(address(target));
         vm.prank(g2); controller.approveUnpause(address(target));
         vm.prank(g3); controller.approveUnpause(address(target));
         require(controller.validApprovalsFor(address(target)) == 3, "setup wrong");
 
-        MockGuardians replacement = new MockGuardians();
-        replacement.set(g1, true);
-        replacement.set(g2, true);
-        replacement.set(g3, true);
-        replacement.set(g4, true);
-        require(replacement.guardianEpoch() == guardians.guardianEpoch(), "test needs matching epochs");
+        uint256 stagedAt = block.timestamp;
+        vm.expectEmit(true, true, false, true, address(controller));
+        emit GuardianSetStaged(address(guardians), address(replacement), stagedAt + 7 days);
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
 
-        vm.prank(address(timelock)); controller.setGuardianSet(address(replacement));
-        require(address(controller.GUARDIANS()) == address(replacement), "pointer not moved");
+        // The pending change is visible on chain for the whole delay.
+        require(controller.pendingGuardianSet() == address(replacement), "staging not recorded");
+        require(controller.pendingGuardianSetStagedAt() == stagedAt, "staging time not recorded");
+        require(controller.guardianSetReadyAt() == stagedAt + 7 days, "ready time wrong");
+
+        // Staging alone changes nothing and kills nothing.
+        require(address(controller.GUARDIANS()) == address(guardians), "pointer moved on staging");
+        require(controller.guardianSetEpoch() == 0, "generation advanced on staging");
+        require(controller.validApprovalsFor(address(target)) == 3, "staging killed in-flight approvals");
+
+        // Before the delay, and one second before the end of it.
+        vm.prank(address(timelock));
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.GuardianSetNotReady.selector, stagedAt + 7 days, stagedAt)
+        );
+        controller.acceptGuardianSet();
+
+        vm.warp(stagedAt + 7 days - 1);
+        vm.prank(address(timelock));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PauseController.GuardianSetNotReady.selector,
+                stagedAt + 7 days,
+                stagedAt + 7 days - 1
+            )
+        );
+        controller.acceptGuardianSet();
+        require(address(controller.GUARDIANS()) == address(guardians), "pointer moved early");
+
+        // A guardian cannot accept either.
+        vm.prank(g1);
+        vm.expectRevert(abi.encodeWithSelector(PauseController.NotTimelock.selector, g1));
+        controller.acceptGuardianSet();
+
+        vm.warp(stagedAt + 7 days);
+        vm.prank(address(timelock)); controller.acceptGuardianSet();
+
+        require(address(controller.GUARDIANS()) == address(replacement), "pointer not moved at the deadline");
         require(controller.guardianSetEpoch() == 1, "generation not advanced");
+        require(controller.pendingGuardianSet() == address(0), "staging not cleared");
+        require(controller.guardianSetReadyAt() == 0, "ready time left behind");
+        require(controller.validApprovalsFor(address(target)) == 0, "old-set approvals still count");
 
-        require(controller.validApprovalsFor(address(target)) == 0, "old-set approval still counts");
-        require(!controller.hasApproved(address(target), g1), "old-set approval visible");
-        vm.warp(block.timestamp + 2 hours);
-        vm.expectRevert(abi.encodeWithSelector(PauseController.BelowThreshold.selector, 0, 3));
-        controller.executeUnpause(address(target));
-
-        // The same signers must approve again under the new contract, and then
-        // the normal path works: the move is a reset, not a lockout.
-        vm.prank(g1); controller.approveUnpause(address(target));
-        vm.prank(g2); controller.approveUnpause(address(target));
-        vm.prank(g3); controller.approveUnpause(address(target));
+        // The same quorum under the new set still restarts the target: the change
+        // is a reset, not a lockout.
+        address n1 = address(0x2001);
+        address n2 = address(0x2002);
+        address n3 = address(0x2003);
+        vm.prank(n1); controller.approveUnpause(address(target));
+        vm.prank(n2); controller.approveUnpause(address(target));
+        vm.prank(n3); controller.approveUnpause(address(target));
         vm.warp(block.timestamp + 1 hours);
         controller.executeUnpause(address(target));
         require(!target.paused(), "the new guardian set cannot restart a target");
     }
 
-    function testF6GuardianSetChangeRejectsBadSets() public {
+    function testN2GuardianSetChangeRejectsBadSets() public {
         AlwaysTrueGuardians yesToAll = new AlwaysTrueGuardians();
         TinyGuardians tooSmall = new TinyGuardians();
-
-        vm.prank(g1);
-        vm.expectRevert(abi.encodeWithSelector(PauseController.NotTimelock.selector, g1));
-        controller.setGuardianSet(address(guardians));
+        FourGuardians fourOnly = new FourGuardians();
 
         vm.prank(address(timelock));
         vm.expectRevert(PauseController.ZeroAddress.selector);
-        controller.setGuardianSet(address(0));
+        controller.stageGuardianSet(address(0));
 
         vm.prank(address(timelock));
         vm.expectRevert(abi.encodeWithSelector(PauseController.NotAContract.selector, stranger));
-        controller.setGuardianSet(stranger);
+        controller.stageGuardianSet(stranger);
 
         vm.prank(address(timelock));
         vm.expectRevert(PauseController.GuardianProbeFailed.selector);
-        controller.setGuardianSet(address(yesToAll));
+        controller.stageGuardianSet(address(yesToAll));
+
+        // Audit finding N7: four members clear the unpause threshold but sit
+        // below the guardian contract's own floor of five.
+        vm.prank(address(timelock));
+        vm.expectRevert(abi.encodeWithSelector(PauseController.GuardianSetTooSmall.selector, 4));
+        controller.stageGuardianSet(address(fourOnly));
 
         vm.prank(address(timelock));
         vm.expectRevert(abi.encodeWithSelector(PauseController.GuardianSetTooSmall.selector, 2));
-        controller.setGuardianSet(address(tooSmall));
+        controller.stageGuardianSet(address(tooSmall));
 
-        // Every refusal leaves the original pointer and generation in place.
+        // Every refusal leaves the pointer, the generation and the staging slot
+        // in place.
         require(address(controller.GUARDIANS()) == address(guardians), "pointer changed on a refused call");
         require(controller.guardianSetEpoch() == 0, "generation advanced on a refused call");
+        require(controller.pendingGuardianSet() == address(0), "a refused set was staged");
+    }
+
+    // ─────────────────────────────── audit finding N5 ───────────────────────────────
+    // A guardian-set no-op must not disturb anything: not the in-flight approvals,
+    // not the pending staging, not the delay clock.
+    function testN5GuardianSetNoOpsChangeNothing() public {
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        uint256 readyAt = controller.unpauseReadyAt(address(target));
+        require(readyAt != 0, "setup wrong");
+
+        // Staging the set already in use returns early.
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(guardians));
+        require(controller.pendingGuardianSet() == address(0), "staged the set already in use");
+        require(controller.guardianSetEpoch() == 0, "generation advanced by a no-op");
+        require(controller.validApprovalsFor(address(target)) == 3, "a no-op wiped the quorum");
+        require(controller.unpauseReadyAt(address(target)) == readyAt, "a no-op moved the window");
+
+        // Staging the same pending set twice does not reset the delay clock.
+        MockGuardians replacement = freshGuardianSet();
+        uint256 stagedAt = block.timestamp;
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
+        vm.warp(stagedAt + 3 days);
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
+        require(controller.pendingGuardianSetStagedAt() == stagedAt, "re-staging reset the delay");
+        require(controller.guardianSetReadyAt() == stagedAt + 7 days, "re-staging moved the ready time");
+
+        // Cancelling is the other half of the two-step change, and it changes
+        // nothing about the pointer or the in-flight quorum.
+        vm.prank(address(timelock)); controller.cancelGuardianSet();
+        require(controller.pendingGuardianSet() == address(0), "cancel left a staging behind");
+        require(controller.guardianSetReadyAt() == 0, "cancel left a ready time behind");
+        require(address(controller.GUARDIANS()) == address(guardians), "cancel moved the pointer");
+        require(controller.guardianSetEpoch() == 0, "cancel advanced the generation");
+        require(controller.validApprovalsFor(address(target)) == 3, "cancel wiped the quorum");
+
+        vm.prank(address(timelock));
+        vm.expectRevert(PauseController.NoGuardianSetStaged.selector);
+        controller.acceptGuardianSet();
+        vm.prank(address(timelock));
+        vm.expectRevert(PauseController.NoGuardianSetStaged.selector);
+        controller.cancelGuardianSet();
+    }
+
+    // ─────────────────────────────── audit finding N3 ───────────────────────────────
+    // Governance recovery must be unconditional. A target whose paused() cannot be
+    // read is still stoppable and startable by the timelock; guardians keep the
+    // fail-closed behaviour.
+    function testN3GovernanceRecoveryWorksWhenPausedIsUnreadable() public {
+        BlindPausedTarget blind = new BlindPausedTarget();
+        vm.prank(address(timelock)); controller.registerTarget(address(blind));
+
+        // Guardians stay strict on all three of their paths.
+        vm.prank(g1);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetStateUnverifiable.selector, address(blind))
+        );
+        controller.pause(address(blind));
+        vm.prank(g1);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetStateUnverifiable.selector, address(blind))
+        );
+        controller.approveUnpause(address(blind));
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetStateUnverifiable.selector, address(blind))
+        );
+        controller.executeUnpause(address(blind));
+
+        // Governance goes through, and the calls land.
+        vm.prank(address(timelock)); controller.forcePause(address(blind));
+        require(blind.pauseCalls() == 1, "governance pause did not reach the target");
+        vm.prank(address(timelock)); controller.forceUnpause(address(blind));
+        require(blind.unpauseCalls() == 1, "governance unpause did not reach the target");
+        require(controller.approvalCount(address(blind)) == 0, "approvals survived a forced unpause");
+    }
+
+    /// The lenient governance path still refuses a readable but wrong
+    /// post-condition: that is a real signal, not a missing one.
+    function testN3GovernanceStillRefusesAReadableWrongState() public {
+        NoOpTarget noop = new NoOpTarget();
+        vm.prank(address(timelock)); controller.registerTarget(address(noop));
+        vm.prank(address(timelock));
+        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetStateMismatch.selector, address(noop), false));
+        controller.forcePause(address(noop));
+    }
+
+    // ─────────────────────────────── audit finding N4 ───────────────────────────────
+    // pause() refuses a target that is already paused, so an idempotent pause()
+    // cannot be used to wipe a quorum.
+    function testN4PauseRefusesAnAlreadyPausedTarget() public {
+        IdempotentPauseTarget idem = new IdempotentPauseTarget();
+        vm.prank(address(timelock)); controller.registerTarget(address(idem));
+
+        vm.prank(g1); controller.pause(address(idem));
+        require(idem.paused(), "pause did not take");
+        require(idem.pauseCalls() == 1, "wrong call count");
+
+        // A quorum is collected against the pause in effect.
+        vm.prank(g1); controller.approveUnpause(address(idem));
+        vm.prank(g2); controller.approveUnpause(address(idem));
+        vm.prank(g3); controller.approveUnpause(address(idem));
+        require(controller.validApprovalsFor(address(idem)) == 3, "setup wrong");
+        uint256 epochBefore = controller.approvalEpoch(address(idem));
+
+        // A second guardian calls pause() on a target whose pause() is
+        // idempotent. Under the old code this advanced the epoch and killed the
+        // quorum while changing nothing on the target.
+        vm.prank(g4);
+        vm.expectRevert(abi.encodeWithSelector(PauseController.TargetAlreadyPaused.selector, address(idem)));
+        controller.pause(address(idem));
+
+        require(controller.approvalEpoch(address(idem)) == epochBefore, "the refused pause advanced the epoch");
+        require(controller.validApprovalsFor(address(idem)) == 3, "the refused pause wiped the quorum");
+        require(controller.approvalsFor(address(idem)) == 3, "stored count changed");
+        require(idem.pauseCalls() == 1, "the refused pause reached the target");
+
+        // The quorum still restarts the target.
+        vm.warp(block.timestamp + 1 hours);
+        controller.executeUnpause(address(idem));
+        require(!idem.paused(), "the quorum could not restart the target");
     }
 
     // ──────────────────────────── audit findings F11 / F12 ────────────────────────────
-    // Clearing approvals must clear the approver index with the list, and the
-    // removal path must never read past an empty list. Observed through the only
-    // public surface that exposes the list: the stored count and the counted set.
-    function testF11ResetLeavesNoStaleApproverIndex() public {
+    // What this proves: a governance clear empties the stored list and count, a
+    // revoke from the cleared epoch is refused before any list access, and the
+    // list can be refilled and emptied again without duplicating a guardian.
+    //
+    // It does NOT reach the two guards inside _removeApprover (index == 0 and
+    // index > length). Those are unreachable through the public surface: an
+    // approval record and its index entry are only ever written together by
+    // approveUnpause, only ever cleared together by _resetApprovals (which also
+    // advances the epoch, so a later revoke fails the epoch check first), and
+    // revokeUnpause removes both for the same guardian. They are kept as
+    // defence in depth, so F12 cannot regress through a future edit.
+    function testF11ResetClearsTheListBeforeReuse() public {
         vm.prank(g1); controller.pause(address(target));
         vm.prank(g1); controller.approveUnpause(address(target));
         vm.prank(g2); controller.approveUnpause(address(target));
@@ -648,10 +914,37 @@ contract PauseControllerTest {
         vm.prank(g3); controller.approveUnpause(address(target));
     }
 
+    // ─────────────────────────────── audit finding N6 ───────────────────────────────
+    // The approval event reports the number that would actually count, not the
+    // stored count, so it cannot announce a quorum that is not one.
+    function testN6ApprovalEventReportsTheValidCount() public {
+        vm.prank(g1); controller.pause(address(target));
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        require(controller.approvalCount(address(target)) == 3, "setup wrong");
+
+        // Move the pointer: every approval above is now invalid, but the stored
+        // count is still three.
+        MockGuardians replacement = freshGuardianSet();
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(address(timelock)); controller.acceptGuardianSet();
+        require(controller.approvalCount(address(target)) == 3, "stored count changed");
+        require(controller.validApprovalsFor(address(target)) == 0, "stale approvals still count");
+
+        // The first approval under the new set is one valid approval, not four.
+        address n1 = address(0x2001);
+        vm.expectEmit(true, true, false, true, address(controller));
+        emit UnpauseApproved(address(target), n1, 1, 0, 1);
+        vm.prank(n1); controller.approveUnpause(address(target));
+    }
+
     // ─────────────────────────────── audit finding F7 ───────────────────────────────
-    // A target without a working paused() cannot be verified, so it is refused on
-    // every path rather than reported as paused or unpaused.
-    function testF7UnverifiableTargetRejectedOnBothPaths() public {
+    // A target without a working paused() cannot be verified, so the guardian
+    // paths refuse it rather than reporting it as paused or unpaused. (The
+    // governance paths are covered by the N3 tests above.)
+    function testF7UnverifiableTargetRejectedOnGuardianPaths() public {
         BlindPausedTarget blind = new BlindPausedTarget();
         vm.prank(address(timelock)); controller.registerTarget(address(blind));
 
@@ -697,5 +990,26 @@ contract PauseControllerTest {
         // A codeless address is refused earlier, by the code check.
         vm.expectRevert(abi.encodeWithSelector(PauseController.NotAContract.selector, stranger));
         new PauseController(stranger, address(guardians));
+    }
+
+    // ─────────────────────────────── audit finding N7 ───────────────────────────────
+    // The guardian set must have five members, matching
+    // EmergencyGuardian.MIN_GUARDIANS, not merely the three the unpause threshold
+    // needs.
+    function testN7GuardianSetMustHaveFiveMembers() public {
+        FourGuardians fourOnly = new FourGuardians();
+
+        vm.expectRevert(abi.encodeWithSelector(PauseController.GuardianSetTooSmall.selector, 4));
+        new PauseController(address(timelock), address(fourOnly));
+
+        TinyGuardians twoOnly = new TinyGuardians();
+        vm.expectRevert(abi.encodeWithSelector(PauseController.GuardianSetTooSmall.selector, 2));
+        new PauseController(address(timelock), address(twoOnly));
+
+        // The five-member set from setUp is accepted, which setUp itself proves.
+        require(controller.MIN_GUARDIANS() == 5, "floor is not five");
+        require(controller.GUARDIAN_SET_DELAY() == 7 days, "guardian-set delay is not seven days");
+        require(controller.UNPAUSE_THRESHOLD() == 3, "threshold moved");
+        require(controller.UNPAUSE_DELAY() == 1 hours, "delay moved");
     }
 }

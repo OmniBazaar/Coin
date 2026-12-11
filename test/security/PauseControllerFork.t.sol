@@ -4,17 +4,18 @@ pragma solidity 0.8.24;
 // Fork rehearsal against live OmniCoin state. Run from this directory:
 //   forge test --fork-url https://rpc.omnicoin.net
 // Proves on real contracts, not mocks: one guardian pauses the reward manager,
-// three approvals plus the one-hour window restore it, and the treasury stops but
-// cannot be restarted because its unpause requires the default admin. Every
-// target is registered on the controller's allowlist first, because that is the
-// only way it can act on one.
+// three approvals plus the one-hour window restore it, the treasury stops through
+// the controller but cannot be restarted by it because its unpause requires the
+// default admin — and governance holding that admin can still restart it
+// directly, which is the recovery path that matters. Every target is registered
+// on the controller's allowlist first, because that is the only way it can act on
+// one.
 
 import {PauseController} from "../../contracts/PauseController.sol";
 
 interface Vm {
     function prank(address) external;
     function warp(uint256) external;
-    function expectRevert() external;
     function expectRevert(bytes calldata) external;
 }
 
@@ -38,6 +39,8 @@ contract ForkRehearsal {
     bytes32 constant PAUSER = keccak256("PAUSER_ROLE");
     bytes32 constant GUARD = keccak256("GUARDIAN_ROLE");
 
+    bytes4 constant UNPAUSE_SELECTOR = bytes4(keccak256("unpause()"));
+
     PauseController controller;
 
     function setUp() public {
@@ -52,6 +55,15 @@ contract ForkRehearsal {
         vm.prank(TIMELOCK);
         (bool ok, ) = target.call(abi.encodeWithSignature("grantRole(bytes32,address)", role, who));
         require(ok, "grant failed");
+    }
+
+    /// The timelock's own call on a target, not through the controller. This is
+    /// the recovery path for targets whose unpause role the controller does not
+    /// and should not hold.
+    function unpauseDirect(address target) internal {
+        vm.prank(TIMELOCK);
+        (bool ok, ) = target.call(abi.encodeWithSignature("unpause()"));
+        require(ok, "direct unpause failed");
     }
 
     /// Reward manager gates pause AND unpause on the pauser role.
@@ -71,7 +83,10 @@ contract ForkRehearsal {
         require(!IPaused(REPOINTED_REWARD_MANAGER).paused(), "unpause did not take");
     }
 
-    /// Treasury V2 gates unpause on DEFAULT_ADMIN, which the controller must not hold.
+    /// Treasury V2 gates unpause on DEFAULT_ADMIN, which the controller must not
+    /// hold. The controller's own restart fails with the target's revert wrapped
+    /// as TargetCallFailed; governance, which does hold the admin role, restarts
+    /// the treasury by calling it directly.
     function testTreasuryPausesButCannotRestart() public {
         grant(TREASURY_V2, GUARD, address(controller));
 
@@ -82,24 +97,59 @@ contract ForkRehearsal {
         vm.prank(MARKETING); controller.approveUnpause(TREASURY_V2);
         vm.prank(PRESIDENT); controller.approveUnpause(TREASURY_V2);
         vm.prank(RICK); controller.approveUnpause(TREASURY_V2);
+        require(controller.validApprovalsFor(TREASURY_V2) == 3, "quorum not counted");
         vm.warp(block.timestamp + 1 hours);
-        vm.expectRevert();
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PauseController.TargetCallFailed.selector,
+                TREASURY_V2,
+                UNPAUSE_SELECTOR
+            )
+        );
         controller.executeUnpause(TREASURY_V2);
         require(IPaused(TREASURY_V2).paused(), "must stay paused without the unpause role");
+        require(controller.validApprovalsFor(TREASURY_V2) == 3, "the refused execution ate the quorum");
+
+        // The recovery path: governance holds DEFAULT_ADMIN on the treasury and
+        // does not need this controller to restart it.
+        unpauseDirect(TREASURY_V2);
+        require(!IPaused(TREASURY_V2).paused(), "governance could not restart the treasury");
     }
 
-    /// POL manager has the same role split as the treasury.
+    /// POL manager has the same role split as the treasury: the controller can
+    /// stop it, and governance restarts it directly.
     function testPolManagerSameSplit() public {
         grant(POL_MANAGER, GUARD, address(controller));
         vm.prank(RICK);
         controller.pause(POL_MANAGER);
         require(IPaused(POL_MANAGER).paused(), "pause did not take");
+
+        vm.prank(MARKETING); controller.approveUnpause(POL_MANAGER);
+        vm.prank(PRESIDENT); controller.approveUnpause(POL_MANAGER);
+        vm.prank(RICK); controller.approveUnpause(POL_MANAGER);
+        vm.warp(block.timestamp + 1 hours);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PauseController.TargetCallFailed.selector,
+                POL_MANAGER,
+                UNPAUSE_SELECTOR
+            )
+        );
+        controller.executeUnpause(POL_MANAGER);
+        require(IPaused(POL_MANAGER).paused(), "must stay paused without the unpause role");
+
+        unpauseDirect(POL_MANAGER);
+        require(!IPaused(POL_MANAGER).paused(), "governance could not restart the POL manager");
     }
 
     /// A non-guardian cannot stop anything on the real contracts.
     function testStrangerCannotPauseOnFork() public {
-        vm.prank(address(0xBAD));
-        vm.expectRevert();
+        address stranger = address(0xBAD);
+        vm.prank(stranger);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.NotGuardian.selector, stranger)
+        );
         controller.pause(REPOINTED_REWARD_MANAGER);
     }
 
