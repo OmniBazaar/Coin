@@ -1,8 +1,8 @@
 diff --git a/contracts/OmniValidatorRewards.sol b/contracts/OmniValidatorRewards.sol
-index dbc3f08..06aa5a0 100644
+index dbc3f08..ec5c5b6 100644
 --- a/contracts/OmniValidatorRewards.sol
 +++ b/contracts/OmniValidatorRewards.sol
-@@ -220,8 +220,8 @@
+@@ -220,8 +220,8 @@ interface IICTTSender {
   * - Pausable by admin for emergency scenarios
   * - Sequential epoch enforcement prevents reward destruction
   * - Retired validators can still claim earned rewards
@@ -13,7 +13,7 @@ index dbc3f08..06aa5a0 100644
   * - Flash-stake protection via lock expiry check
   * - Validator iteration capped at 200 per epoch
   * - Transaction recording capped at 1000 per call
-@@ -326,6 +326,23 @@
+@@ -326,6 +326,26 @@ interface IICTTSender {
   * - Solvency: the pending bucket is excluded from `availableForRewards`
   *   and `totalDistributed` bumps at commit (local leg on push,
   *   cross-chain leg on ICTT send).
@@ -29,15 +29,18 @@ index dbc3f08..06aa5a0 100644
 + *   governance proposals (13 "step 1 of 2" — propose, 14 "step 2 of 2" —
 + *   apply). The propose/apply pair is kept as the external interface; the
 + *   timelock now supplies the wait.
-+ * - `OPS_ADMIN_ROLE` administers `BLOCKCHAIN_ROLE`, `PENALTY_ROLE` and
-+ *   `ROLE_MANAGER_ROLE`, so a 2-of-3 operations safe can rotate validator
-+ *   operators and apply bounded penalties / role multipliers without a
-+ *   governance vote. It administers nothing else — not
-+ *   DEFAULT_ADMIN_ROLE, not PAUSER_ROLE, not itself.
++ * - `OPS_ADMIN_ROLE` administers `BLOCKCHAIN_ROLE` only, so a 2-of-3
++ *   operations safe can seat or retire a transaction-recording operator
++ *   without a governance vote. `PENALTY_ROLE` (rewards down to 1% for up
++ *   to 30 days) and `ROLE_MANAGER_ROLE` (the 1.5x role multiplier) change
++ *   how much money a validator receives, so both stay with
++ *   DEFAULT_ADMIN_ROLE behind the timelock's critical delay. It
++ *   administers nothing else — not DEFAULT_ADMIN_ROLE, not PAUSER_ROLE,
++ *   not itself.
   */
  // solhint-disable max-states-count
  contract OmniValidatorRewards is
-@@ -374,6 +391,32 @@
+@@ -374,6 +394,36 @@ contract OmniValidatorRewards is
      bytes32 public constant ROLE_MANAGER_ROLE =
          keccak256("ROLE_MANAGER_ROLE");
  
@@ -53,24 +56,28 @@ index dbc3f08..06aa5a0 100644
 +    bytes32 public constant PAUSER_ROLE =
 +        keccak256("PAUSER_ROLE");
 +
-+    /// @notice Administers the operational roles (BLOCKCHAIN_ROLE,
-+    ///         PENALTY_ROLE, ROLE_MANAGER_ROLE)
++    /// @notice Administers {BLOCKCHAIN_ROLE} and nothing else
 +    /// @dev Keeps routine operator rotation off the upgrade key: an ops
-+    ///      multisig can seat or retire a transaction-recording operator, apply
-+    ///      a bounded reward penalty (1-100%, auto-expiring after
-+    ///      {MAX_PENALTY_DURATION}) or set a gateway/service-node multiplier
-+    ///      (1.0x-{MAX_ROLE_MULTIPLIER}) without holding DEFAULT_ADMIN_ROLE.
-+    ///      Deliberately narrow: it administers nothing else — not
-+    ///      DEFAULT_ADMIN_ROLE, not PAUSER_ROLE, not itself (see
-+    ///      {reinitializeV6}). Declared `constant`, so it consumes no storage
-+    ///      slot.
++    ///      multisig can seat or retire a transaction-recording operator
++    ///      without holding DEFAULT_ADMIN_ROLE.
++    ///
++    ///      {PENALTY_ROLE} and {ROLE_MANAGER_ROLE} deliberately stay with
++    ///      DEFAULT_ADMIN_ROLE. {setRewardMultiplier} can cut one validator to
++    ///      1% of its rewards for up to {MAX_PENALTY_DURATION} (30 days), and
++    ///      {setRoleMultiplier} sets the 1.0x-{MAX_ROLE_MULTIPLIER} payout
++    ///      weight. Both change how much money a validator receives, so both
++    ///      keep the timelock's critical delay instead of a 2-of-3 hot safe.
++    ///
++    ///      It administers nothing else — not DEFAULT_ADMIN_ROLE, not
++    ///      PAUSER_ROLE, not itself (see {reinitializeV6}). Declared
++    ///      `constant`, so it consumes no storage slot.
 +    bytes32 public constant OPS_ADMIN_ROLE =
 +        keccak256("OPS_ADMIN_ROLE");
 +
      /// @notice Maximum role multiplier in basis points (1.5x cap)
      /// @dev Audit H-01 Round 4: Prevents ROLE_MANAGER from
      ///      concentrating rewards via unbounded multipliers.
-@@ -468,14 +511,23 @@
+@@ -468,14 +518,23 @@ contract OmniValidatorRewards is
      uint256 public constant MAX_BATCH_EPOCHS = 50;
  
      /// @notice Timelock delay for contract reference updates
@@ -100,7 +107,7 @@ index dbc3f08..06aa5a0 100644
  
      /// @notice Timelock delay for admin role transfer
      /// @dev V2: Two-step admin transfer requires 48h wait to prevent
-@@ -563,8 +615,8 @@
+@@ -563,8 +622,8 @@ contract OmniValidatorRewards is
      uint256 public totalOutstandingRewards;
  
      /// @notice Pending upgrade awaiting timelock
@@ -111,7 +118,7 @@ index dbc3f08..06aa5a0 100644
      PendingUpgrade public pendingUpgrade;
  
      /// @notice Reward multiplier per validator (0-100 percentage)
-@@ -1432,6 +1484,47 @@
+@@ -1432,6 +1491,47 @@ contract OmniValidatorRewards is
          emit MinOverflowTransferUpdated(oldMin, _minOverflowTransfer);
      }
  
@@ -131,15 +138,17 @@ index dbc3f08..06aa5a0 100644
 +     *         still stop the contract. Nothing is orphaned; the same governance
 +     *         batch then grants both roles to their real holders (PauseController
 +     *         and the ops safe) as separate actions.
-+     *      2. Routes BLOCKCHAIN_ROLE, PENALTY_ROLE and ROLE_MANAGER_ROLE to
-+     *         {OPS_ADMIN_ROLE} as their admin. BLOCKCHAIN_ROLE could also have
-+     *         been moved with the existing {setBlockchainRoleAdmin} call, but
-+     *         PENALTY_ROLE and ROLE_MANAGER_ROLE have no setter of their own,
-+     *         so a reinitializer is needed for them regardless; folding all
-+     *         three in here keeps the routing atomic.
++     *      2. Routes BLOCKCHAIN_ROLE, and only BLOCKCHAIN_ROLE, to
++     *         {OPS_ADMIN_ROLE} as its admin. PENALTY_ROLE and ROLE_MANAGER_ROLE
++     *         keep DEFAULT_ADMIN_ROLE because they cut or weight rewards (see
++     *         {OPS_ADMIN_ROLE}), so they stay behind the timelock's critical
++     *         delay. {setBlockchainRoleAdmin} can make the same change in a
++     *         later governance batch; doing it here keeps the wiring atomic
++     *         with the role's creation.
 +     *
 +     *      What it deliberately does NOT do: {OPS_ADMIN_ROLE} never becomes
-+     *      admin of DEFAULT_ADMIN_ROLE, PAUSER_ROLE or itself, so an ops key
++     *      admin of PENALTY_ROLE, ROLE_MANAGER_ROLE, DEFAULT_ADMIN_ROLE,
++     *      PAUSER_ROLE or itself, so an ops key cannot cut or re-weight rewards,
 +     *      cannot escalate to upgrade authority, cannot mint pause keys, and
 +     *      cannot widen its own remit.
 +     */
@@ -152,14 +161,12 @@ index dbc3f08..06aa5a0 100644
 +        _grantRole(PAUSER_ROLE, _msgSender());
 +
 +        _setRoleAdmin(BLOCKCHAIN_ROLE, OPS_ADMIN_ROLE);
-+        _setRoleAdmin(PENALTY_ROLE, OPS_ADMIN_ROLE);
-+        _setRoleAdmin(ROLE_MANAGER_ROLE, OPS_ADMIN_ROLE);
 +    }
 +
      // ══════════════════════════════════════════════════════════════════
      //                       EXTERNAL FUNCTIONS
      // ══════════════════════════════════════════════════════════════════
-@@ -1747,9 +1840,11 @@
+@@ -1747,9 +1847,11 @@ contract OmniValidatorRewards is
      // ══════════════════════════════════════════════════════════════════
  
      /**
@@ -174,7 +181,7 @@ index dbc3f08..06aa5a0 100644
       *      V5 fix: also rejects an address with no code — all three
       *      are same-chain (L1) contract references, so `code.length`
       *      is a real, checkable guarantee here (unlike the C-Chain
-@@ -1852,11 +1947,11 @@
+@@ -1852,11 +1954,11 @@ contract OmniValidatorRewards is
      }
  
      /**
@@ -191,7 +198,7 @@ index dbc3f08..06aa5a0 100644
       *      function verifies that the proposed implementation
       *      matches and the timelock has elapsed.
       *      MUST be combined with a multisig wallet for production.
-@@ -2012,20 +2107,28 @@
+@@ -2012,20 +2114,28 @@ contract OmniValidatorRewards is
  
      /**
       * @notice Pause all operations
@@ -225,7 +232,7 @@ index dbc3f08..06aa5a0 100644
       *
       *      V5: reverts if more than {MAX_UNSKIPPED_PENDING_EPOCHS}
       *      epochs are pending and un-skipped. Without this, an admin
-@@ -2043,7 +2146,7 @@
+@@ -2043,7 +2153,7 @@ contract OmniValidatorRewards is
       */
      function unpause()
          external
@@ -234,7 +241,7 @@ index dbc3f08..06aa5a0 100644
      {
          if (!_ossified) {
              uint256 currentEpoch = getCurrentEpoch();
-@@ -2806,9 +2909,10 @@
+@@ -2806,9 +2916,10 @@ contract OmniValidatorRewards is
  
      /**
       * @notice Authorize contract upgrade

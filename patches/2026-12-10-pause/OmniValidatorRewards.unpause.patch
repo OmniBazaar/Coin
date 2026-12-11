@@ -1,5 +1,5 @@
 diff --git a/contracts/OmniValidatorRewards.sol b/contracts/OmniValidatorRewards.sol
-index 06aa5a0..1b3645b 100644
+index ec5c5b6..71e70f0 100644
 --- a/contracts/OmniValidatorRewards.sol
 +++ b/contracts/OmniValidatorRewards.sol
 @@ -331,6 +331,11 @@ interface IICTTSender {
@@ -14,7 +14,7 @@ index 06aa5a0..1b3645b 100644
   * - `UPGRADE_DELAY` and `CONTRACT_UPDATE_DELAY` are now zero. The proxy
   *   has been owned by OmniTimelockController (7-day critical delay) since
   *   the 2026-09-01 handover, so the in-contract 48-hour queue was a second
-@@ -1286,10 +1291,12 @@ contract OmniValidatorRewards is
+@@ -1293,10 +1298,12 @@ contract OmniValidatorRewards is
      ///         forward.
      error CannotSkipBackward();
  
@@ -31,7 +31,7 @@ index 06aa5a0..1b3645b 100644
      error PendingBacklogTooLarge(
          uint256 pending, uint256 maxAllowed
      );
-@@ -2130,39 +2137,76 @@ contract OmniValidatorRewards is
+@@ -2137,39 +2144,76 @@ contract OmniValidatorRewards is
       *      for want of a second role. Resumes normal contract operation after
       *      an emergency.
       *
@@ -132,7 +132,7 @@ index 06aa5a0..1b3645b 100644
      /**
       * @notice V5: Fast-forward `lastProcessedEpoch`, computing and
       *         paying NO reward for any epoch in the skipped range
-@@ -2205,13 +2249,7 @@ contract OmniValidatorRewards is
+@@ -2212,13 +2256,7 @@ contract OmniValidatorRewards is
              revert FutureEpoch();
          }
  
@@ -147,7 +147,7 @@ index 06aa5a0..1b3645b 100644
      }
  
      /**
-@@ -2944,6 +2982,30 @@ contract OmniValidatorRewards is
+@@ -2951,6 +2989,30 @@ contract OmniValidatorRewards is
          delete pendingUpgrade;
      }
  

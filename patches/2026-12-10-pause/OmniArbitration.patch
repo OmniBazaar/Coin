@@ -1,5 +1,5 @@
 diff --git a/contracts/arbitration/OmniArbitration.sol b/contracts/arbitration/OmniArbitration.sol
-index 9db244c..1f7c098 100644
+index 9db244c..ec4d877 100644
 --- a/contracts/arbitration/OmniArbitration.sol
 +++ b/contracts/arbitration/OmniArbitration.sol
 @@ -339,6 +339,16 @@ contract OmniArbitration is
@@ -74,7 +74,7 @@ index 9db244c..1f7c098 100644
 +     */
 +    function initializeV3(
 +        address pauser
-+    ) external reinitializer(3) onlyRole(DEFAULT_ADMIN_ROLE) {
++    ) external onlyRole(DEFAULT_ADMIN_ROLE) reinitializer(3) {
 +        if (pauser == address(0)) revert ZeroAddress();
 +        _grantRole(PAUSER_ROLE, pauser);
 +    }

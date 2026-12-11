@@ -1,5 +1,5 @@
 diff --git a/contracts/OmniBridge.sol b/contracts/OmniBridge.sol
-index 74fdfad..4fecba2 100644
+index 74fdfad..aa49ce2 100644
 --- a/contracts/OmniBridge.sol
 +++ b/contracts/OmniBridge.sol
 @@ -200,6 +200,17 @@ contract OmniBridge is
@@ -51,7 +51,7 @@ index 74fdfad..4fecba2 100644
 +     */
 +    function initializeV2(
 +        address pauser
-+    ) external reinitializer(2) onlyRole(DEFAULT_ADMIN_ROLE) {
++    ) external onlyRole(DEFAULT_ADMIN_ROLE) reinitializer(2) {
 +        if (pauser == address(0)) revert InvalidAddress();
 +        _grantRole(PAUSER_ROLE, pauser);
 +    }

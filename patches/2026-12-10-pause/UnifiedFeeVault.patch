@@ -1,8 +1,8 @@
 diff --git a/contracts/UnifiedFeeVault.sol b/contracts/UnifiedFeeVault.sol
-index e5684ff..ac6dd17 100644
+index e5684ff..2d60613 100644
 --- a/contracts/UnifiedFeeVault.sol
 +++ b/contracts/UnifiedFeeVault.sol
-@@ -247,6 +247,25 @@ contract UnifiedFeeVault is
+@@ -247,6 +247,33 @@ contract UnifiedFeeVault is
      bytes32 public constant ADMIN_ROLE =
          keccak256("ADMIN_ROLE");
  
@@ -15,20 +15,49 @@ index e5684ff..ac6dd17 100644
 +    ///      approvals (a 3-of-N Safe, for example). Declared `constant`, so it
 +    ///      consumes no storage slot and shifts no existing variable.
 +    ///
-+    ///      No initializer grants it: this vault runs within ~150 bytes of the
-+    ///      24,576-byte EIP-170 limit, and seeding the role cost more than the
-+    ///      remaining headroom. Grant it explicitly, in the same batch as the
-+    ///      upgrade that introduces this role (batch `upgradeToAndCall` with
-+    ///      `grantRole(PAUSER_ROLE, guardian)`), so there is no window in which
-+    ///      the vault cannot be paused. DEFAULT_ADMIN_ROLE administers
-+    ///      PAUSER_ROLE and is unchanged.
++    ///      How it gets held — the two paths differ, and this vault has no
++    ///      post-upgrade reinitializer (the role split plus the seed below fit
++    ///      only because the same patch drops a duplicate `__EIP712_init` from
++    ///      {initializeV2}, leaving 524 bytes under the 24,576-byte limit):
++    ///      - a FRESH deployment seeds it in {initialize} on the deploy admin,
++    ///        so the vault is pausable from block one;
++    ///      - the LIVE proxy is UPGRADED, so {initialize} never runs again.
++    ///        The grant must therefore be the calldata of the upgrade itself:
++    ///        `upgradeToAndCall(impl, abi.encodeCall(AccessControlUpgradeable
++    ///        .grantRole, (PAUSER_ROLE, controller)))`. That executes in proxy
++    ///        context with the proxy's roles, and the caller is the timelock,
++    ///        which holds DEFAULT_ADMIN_ROLE, so the grant succeeds in the same
++    ///        transaction that installs the code. There is then no block in
++    ///        which the new implementation is live and nobody can pause it.
++    ///      DEFAULT_ADMIN_ROLE administers PAUSER_ROLE and is unchanged.
 +    bytes32 public constant PAUSER_ROLE =
 +        keccak256("PAUSER_ROLE");
 +
      /// @notice Delay between proposing and applying a configuration change.
      /// @dev Zero during the Pioneer phase: the DEPLOYER EOA is the sole admin
      ///      and must be able to propose + apply a recipient / router / bridge /
-@@ -2273,17 +2292,20 @@ contract UnifiedFeeVault is
+@@ -1334,6 +1361,11 @@ contract UnifiedFeeVault is
+         _grantRole(DEFAULT_ADMIN_ROLE, admin);
+         _grantRole(ADMIN_ROLE, admin);
+         _grantRole(BRIDGE_ROLE, admin);
++        // Seed the pause guardian on the deploy admin so a fresh deployment can
++        // be halted from block one. An upgraded proxy never runs this function:
++        // there the role is granted by the `grantRole` calldata carried by
++        // `upgradeToAndCall` (see {PAUSER_ROLE}).
++        _grantRole(PAUSER_ROLE, admin);
+ 
+         stakingPool = _stakingPool;
+         protocolTreasury = _protocolTreasury;
+@@ -1393,8 +1425,6 @@ contract UnifiedFeeVault is
+         if (_nftSwapRouter == address(0)) revert ZeroAddress();
+         if (_xomToken == address(0)) revert ZeroAddress();
+ 
+-        __EIP712_init("OmniBazaar", "1");
+-
+         nftSwapRouter = _nftSwapRouter;
+         xomToken = _xomToken;
+         supportedPaymentTokens[_xomToken] = true;
+@@ -2273,17 +2303,20 @@ contract UnifiedFeeVault is
      /**
       * @notice Pause the contract in case of emergency
       * @dev Blocks deposit, distribute, and bridgeToTreasury.

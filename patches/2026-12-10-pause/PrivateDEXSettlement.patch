@@ -1,5 +1,5 @@
 diff --git a/contracts/privacy/PrivateDEXSettlement.sol b/contracts/privacy/PrivateDEXSettlement.sol
-index 2e5727e..cb95e41 100644
+index 2e5727e..348f295 100644
 --- a/contracts/privacy/PrivateDEXSettlement.sol
 +++ b/contracts/privacy/PrivateDEXSettlement.sol
 @@ -189,6 +189,17 @@ contract PrivateDEXSettlement is
@@ -54,7 +54,7 @@ index 2e5727e..cb95e41 100644
 +     */
 +    function initializeV3(
 +        address pauser
-+    ) external reinitializer(3) onlyRole(DEFAULT_ADMIN_ROLE) {
++    ) external onlyRole(DEFAULT_ADMIN_ROLE) reinitializer(3) {
 +        if (pauser == address(0)) revert InvalidAddress();
 +        _grantRole(PAUSER_ROLE, pauser);
 +    }

@@ -2,7 +2,7 @@ diff --git a/contracts/liquidity/LiquidityOverflowPool.sol b/contracts/liquidity
 index 9584d11..0071a8a 100644
 --- a/contracts/liquidity/LiquidityOverflowPool.sol
 +++ b/contracts/liquidity/LiquidityOverflowPool.sol
-@@ -74,6 +74,15 @@
+@@ -74,6 +74,15 @@ interface IRewardSource {
   * - CEI pattern throughout
   * - Emergency withdrawal available even when paused
   * - AccessControl for admin operations
@@ -18,7 +18,7 @@ index 9584d11..0071a8a 100644
   */
  contract LiquidityOverflowPool is
      AccessControlUpgradeable,
-@@ -132,6 +141,29 @@
+@@ -132,6 +141,29 @@ contract LiquidityOverflowPool is
      bytes32 public constant POOL_MANAGER_ROLE =
          keccak256("POOL_MANAGER_ROLE");
  
@@ -48,7 +48,7 @@ index 9584d11..0071a8a 100644
      /// @notice Precision factor for accRewardPerShare (1e18)
      uint256 public constant PRECISION = 1e18;
  
-@@ -407,6 +439,39 @@
+@@ -407,6 +439,39 @@ contract LiquidityOverflowPool is
          protocolTreasury = treasury;
      }
  
@@ -88,7 +88,7 @@ index 9584d11..0071a8a 100644
      // ══════════════════════════════════════════════════════════════════
      //                       OVERFLOW DISTRIBUTION
      // ══════════════════════════════════════════════════════════════════
-@@ -842,22 +907,31 @@
+@@ -842,22 +907,31 @@ contract LiquidityOverflowPool is
  
      /**
       * @notice Pause the contract

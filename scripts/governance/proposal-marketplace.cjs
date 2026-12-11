@@ -15,22 +15,32 @@
  *                                      Leaves no guardian-pause capability and leaves
  *                                      the redundant 48-hour internal upgrade delay.
  *
- *   --impl 0x<implementation>          2 actions. Swaps in the patched implementation
- *                                      (pause split onto PAUSER_ROLE, 48-hour internal
- *                                      upgrade delay removed), seeds the pause role on
- *                                      the timelock, and unpauses — one cycle. Requires
- *                                      the new implementation deployed first.
+ *   --impl 0x<implementation>          4 actions, in this order and no other:
+ *                                       1. upgradeToAndCall(impl, initializeV2(timelock))
+ *                                       2. unpause()                 — reopen listings
+ *                                       3. grantRole(PAUSER_ROLE, --controller)
+ *                                       4. revokeRole(PAUSER_ROLE, timelock)
+ *                                      The implementation must be deployed first.
+ *                                      Requires --controller.
  *
- * The unpause is deliberately SECOND, not last: `initializeV2(pauser)` seeds
- * PAUSER_ROLE on the timelock, so the timelock itself can unpause in the same batch.
- * Handing the role to the PauseController first would push reopening out by three
- * guardian approvals plus the one-hour challenge.
+ * WHY THE UNPAUSE IS ACTION 2 AND NOT ACTION 4. `unpause()` is a hardcoded CRITICAL
+ * selector on the timelock, and the contract is paused on chain right now. Only a
+ * PAUSER_ROLE holder can unpause after the upgrade, and `initializeV2(pauser)` seeds
+ * that role on the timelock — so the timelock can reopen in the same batch. If the
+ * role were handed to PauseController first (or the timelock's copy revoked before
+ * reopening), the reopen would have to be PauseController's own proposal: three
+ * guardian approvals plus the one-hour challenge, on top of a second governance
+ * cycle. Reopen first, then move the role.
+ *
+ * Revoking PAUSER_ROLE from the timelock does not lock anyone out: the timelock holds
+ * DEFAULT_ADMIN_ROLE, which administers PAUSER_ROLE, so it can grant the role again
+ * in any later batch.
  *
  * USAGE (from the folder that holds your .pk files):
  *   node proposal-marketplace.cjs --unpause-only --key-dir .
  *   node proposal-marketplace.cjs --unpause-only --key-dir . --execute
- *   node proposal-marketplace.cjs --impl 0xNewImpl --key-dir .
- *   node proposal-marketplace.cjs --impl 0xNewImpl --key-dir . --execute
+ *   node proposal-marketplace.cjs --impl 0xNewImpl --controller 0xPauseController --key-dir .
+ *   node proposal-marketplace.cjs --impl 0xNewImpl --controller 0xPauseController --key-dir . --execute
  *
  * Read-only without --execute. The key is selected BY DERIVED ADDRESS and never printed.
  */
@@ -62,6 +72,10 @@ const marketAbi = [
   "function UPGRADE_DELAY() view returns (uint256)",
   "function pendingImplementation() view returns (address)",
   "function upgradeToAndCall(address newImplementation, bytes data) payable",
+  "function PAUSER_ROLE() view returns (bytes32)",
+  "function grantRole(bytes32 role, address account)",
+  "function revokeRole(bytes32 role, address account)",
+  "function hasRole(bytes32 role, address account) view returns (bool)",
 ];
 const timelockAbi = [
   "function CRITICAL_DELAY() view returns (uint256)",
@@ -72,6 +86,7 @@ function parseArgs() {
   const argv = process.argv.slice(2);
   let keyDir = "C:\\Users\\rickc\\ob-keys";
   let impl = null;
+  let controller = null;
   let unpauseOnly = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -83,6 +98,11 @@ function parseArgs() {
       i += 1;
     } else if (arg.startsWith("--key-dir=")) {
       keyDir = arg.slice("--key-dir=".length);
+    } else if (arg === "--controller") {
+      controller = argv[i + 1] ?? null;
+      i += 1;
+    } else if (arg.startsWith("--controller=")) {
+      controller = arg.slice("--controller=".length);
     } else if (arg === "--impl") {
       impl = argv[i + 1] ?? null;
       i += 1;
@@ -90,7 +110,7 @@ function parseArgs() {
       impl = arg.slice("--impl=".length);
     } else {
       throw new Error(
-        `unknown argument: ${arg} (use --unpause-only | --impl 0x… , with --key-dir <path> [--execute])`,
+        `unknown argument: ${arg} (use --unpause-only | --impl 0x… [--controller 0x…] , with --key-dir <path> [--execute])`,
       );
     }
   }
@@ -100,7 +120,16 @@ function parseArgs() {
   if (unpauseOnly && impl) {
     throw new Error("--unpause-only and --impl are mutually exclusive");
   }
-  return { keyDir, impl, unpauseOnly, execute: argv.includes("--execute") };
+  if (impl && !controller) {
+    throw new Error(
+      "--impl needs --controller 0x<address>: the batch grants PAUSER_ROLE to the guardian " +
+        "controller after reopening. Use PauseController once it is deployed.",
+    );
+  }
+  if (unpauseOnly && controller) {
+    throw new Error("--unpause-only does not touch roles (the live implementation has no PAUSER_ROLE)");
+  }
+  return { keyDir, impl, controller, unpauseOnly, execute: argv.includes("--execute") };
 }
 
 function resolveKeyByAddress(keyDir, wanted) {
@@ -132,7 +161,7 @@ const human = (s) => {
 };
 
 async function main() {
-  const { keyDir, impl, unpauseOnly, execute } = parseArgs();
+  const { keyDir, impl, controller, unpauseOnly, execute } = parseArgs();
   const provider = new ethers.JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true });
   const gov = new ethers.Contract(GOVERNOR, govAbi, provider);
   const market = new ethers.Contract(MARKETPLACE, marketAbi, provider);
@@ -190,6 +219,33 @@ async function main() {
     data: marketIface.encodeFunctionData("unpause"),
   });
 
+  if (!unpauseOnly) {
+    // Only after the reopen: the timelock holds PAUSER_ROLE from
+    // initializeV2, and DEFAULT_ADMIN_ROLE administers it, so it can hand the
+    // role over and drop its own copy in the same batch.
+    if (!ethers.isAddress(controller) || controller === ethers.ZeroAddress) {
+      throw new Error(`invalid --controller address: ${controller}`);
+    }
+    if (controller.toLowerCase() === TIMELOCK.toLowerCase()) {
+      throw new Error("--controller is the timelock; the point is to hand the role to a guardian");
+    }
+    // keccak256("PAUSER_ROLE") — the exact value of the contract's
+    // `bytes32 public constant PAUSER_ROLE`. Computed here rather than read,
+    // because the live proxy has no such getter yet (that is what this
+    // upgrade adds) and a grant to the wrong id would be a silent no-op.
+    const pauserRole = ethers.id("PAUSER_ROLE");
+    calls.push({
+      label: `grantRole(PAUSER_ROLE, ${controller}) — guardian pause authority`,
+      target: MARKETPLACE,
+      data: marketIface.encodeFunctionData("grantRole", [pauserRole, controller]),
+    });
+    calls.push({
+      label: "revokeRole(PAUSER_ROLE, timelock) — one holder, rotating the guardian is one action",
+      target: MARKETPLACE,
+      data: marketIface.encodeFunctionData("revokeRole", [pauserRole, TIMELOCK]),
+    });
+  }
+
   const [delay, period, threshold, blockNumber] = await Promise.all([
     gov.votingDelay(),
     gov.votingPeriod(),
@@ -232,7 +288,7 @@ async function main() {
 
   const DESCRIPTION = unpauseOnly
     ? "Marketplace: unpause. The live marketplace proxy has been paused since block 432544 (2026-05-24), paused by the retired deployer key; every listing path reverts with EnforcedPause and listing creation in the WebApp is dead. This proposal calls unpause() and changes nothing else."
-    : `Marketplace: upgrade to ${impl} and unpause in one batch. Installs the patched implementation (pause split onto PAUSER_ROLE so a guardian can stop it and three can restart it, redundant 48-hour internal upgrade delay removed), seeds PAUSER_ROLE on the timelock via initializeV2, then reopens listings. The contract has been paused since block 432544 (2026-05-24).`;
+    : `Marketplace: upgrade to ${impl}, reopen, and hand the pause role to the guardian, in one batch. (1) upgradeToAndCall installs the patched implementation (pause split onto PAUSER_ROLE so a guardian can stop it and three can restart it, redundant 48-hour internal upgrade delay removed) and seeds PAUSER_ROLE on the timelock via initializeV2; (2) unpause() reopens listings — it must run before the role moves, because unpause() is a critical selector and the only PAUSER_ROLE holder is the timelock itself; (3) PAUSER_ROLE is granted to the guardian controller ${controller}; (4) the timelock's own PAUSER_ROLE is revoked. The contract has been paused since block 432544 (2026-05-24).`;
 
   if (!execute) {
     console.log("\nDRY RUN — nothing sent. Re-run with --execute to submit.");
