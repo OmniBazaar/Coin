@@ -16,14 +16,22 @@
  *     (they are storage, not deploy arguments, and deployments/mainnet.json
  *     does not record them);
  *   - OmniForwarder + PerpsCommitteeVerifier: Validator/src/config/omnicoin-integration.ts;
- *   - admin: `--admin <address>`, default the canonical deployer (Pioneer phase:
- *     the deployer EOA is the sole admin, so unpause and market configuration
- *     need no governance round trip); `--admin <timelock>` still works;
- *   - pauser: `--pauser <address>` (required) — the EmergencyGuardian
- *     (0x60752E5762C4eC606730bad3806a1139825BC2e6), instant pause only;
- *   - unpauser: `--unpauser <address>` (required) — the 3-of-5 Safe. Deploy
- *     grants UNPAUSER_ROLE right after the proxy is created; that account may
- *     only requestUnpause(), then unpause() after the 1-hour default delay.
+ *   - admin: `--admin <address>`, default the successor deployer
+ *     (0x68d002Bb…). The signing key MUST equal the admin: initialize makes the
+ *     admin the only role grantor, so any other signer reverts after the proxy
+ *     is already mined. `--admin <timelock>` is refused for that reason;
+ *   - pauser: `--pauser <address>` (required) — instant pause only. Do NOT use
+ *     0x60752E57…: its pauseContract() requires the target to be registered and
+ *     that registration is onlyTimelock on a dead timelock. Use the guardian
+ *     0xe33c9718767fe77C610Ad4F7DA29dA58Ca0a85Ee (registration is a routine
+ *     48-hour governance action) or the PauseController;
+ *   - unpauser: `--unpauser <address>` (required) — the ops Safe (2-of-3).
+ *     Deploy grants UNPAUSER_ROLE right after the proxy is created; that account
+ *     may only requestUnpause(), then unpause() after the 1-hour default delay;
+ *   - ops admin: `--ops-admin <address>`, default the unpauser Safe. initialize
+ *     grants it OPS_ADMIN_ROLE (admin of ORACLE/LIQUIDATOR/INSURANCE_MANAGER)
+ *     and INSURANCE_MANAGER_ROLE, so hot-key rotation is a routine ops action
+ *     rather than a ~12-day timelock proposal, and the fund has an exit.
  *
  * SAFETY
  *   - dry run by default: prints the plan and every value, sends nothing;
@@ -38,12 +46,12 @@
  *
  *   # dry run — reads only, needs no key
  *   node scripts/deploy-perps-v2.cjs --network mainnet \
- *     --pauser 0x<guardian> --unpauser 0x<safe> [--initial-price 0x<median>]
+ *     --pauser 0xe33c9718…85Ee --unpauser 0x<ops-safe> [--initial-price 0x<median>]
  *
  *   # broadcast (the script discovers the successor key by derived address;
  *   # --key-folder defaults to C:\Users\rickc\ob-keys on Windows)
  *   node scripts/deploy-perps-v2.cjs --network mainnet \
- *     --pauser 0x<guardian> --unpauser 0x<safe> --broadcast
+ *     --pauser 0xe33c9718…85Ee --unpauser 0x<ops-safe> --broadcast
  *
  * The fork rehearsal uses `npx hardhat run scripts/rehearse-perps-v2-fork.cjs`.
  */
@@ -55,7 +63,7 @@ const path = require("node:path");
 const hre = require("hardhat");
 const {
   EIP170_LIMIT,
-  EXPECTED_DEPLOYER,
+  COMPROMISED_LEGACY_DEPLOYER,
   MAINNET_CHAIN_ID,
   SUCCESSOR_ADMIN,
   buildPlan,
@@ -136,6 +144,7 @@ async function main() {
   const pauserArg = arg("--pauser");
   const unpauserArg = arg("--unpauser");
   const adminArg = arg("--admin");
+  const opsAdminArg = arg("--ops-admin");
   const oracleArg = arg("--oracle");
   const liquidatorArg = arg("--liquidator");
   const initialPriceArg = arg("--initial-price");
@@ -193,6 +202,7 @@ async function main() {
     pauser: pauserArg || (proxyArg && "0x0000000000000000000000000000000000000001"),
     unpauser: unpauserArg || (proxyArg && "0x0000000000000000000000000000000000000002"),
     admin: adminArg,
+    opsAdmin: opsAdminArg,
     initialPrice: initialPriceArg,
     artifact,
   });
@@ -225,8 +235,9 @@ async function main() {
   console.log(`  committeeVerifier    : ${plan.initArgs[7]}`);
   console.log(`  challengeWindow      : ${plan.initArgs[8]}`);
   console.log(`  bondBps              : ${plan.initArgs[9]}`);
+  console.log(`  opsAdmin (OPS_ADMIN_ROLE: administers ORACLE/LIQUIDATOR/INSURANCE_MANAGER): ${plan.initArgs[10]}`);
   console.log("\n-- granted right after proxy creation --");
-  console.log(`  unpauser (UNPAUSER_ROLE, delayed: requestUnpause + 1h): ${plan.unpauser}`);
+  console.log(`  unpauser (UNPAUSER_ROLE, granted after creation): ${plan.unpauser}`);
   console.log("\n-- copied from the live contract (post-init wiring) --");
   console.log(`  committeeVerifier    : ${plan.live.committeeVerifier}`);
   console.log(`  challengeWindow      : ${plan.live.liquidationChallengeWindow}`);
@@ -252,7 +263,7 @@ async function main() {
   if (chainId === MAINNET_CHAIN_ID && signer.address.toLowerCase() !== SUCCESSOR_ADMIN.toLowerCase()) {
     fail(
       `refusing to broadcast on mainnet: signer ${signer.address} is not the successor ` +
-        `${SUCCESSOR_ADMIN}. The old deployer ${EXPECTED_DEPLOYER} is compromised.`,
+        `${SUCCESSOR_ADMIN}. The old deployer ${COMPROMISED_LEGACY_DEPLOYER} is compromised.`,
     );
   }
 

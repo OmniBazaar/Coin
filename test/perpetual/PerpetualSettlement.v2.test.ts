@@ -322,8 +322,8 @@ describe('PerpetualSettlement v2 — account margin, partial liquidation, covera
     });
 
     it('PERPS-INSURANCE-COVERAGE: the manager cannot withdraw below the open-interest floor', async function () {
-        const { ps, collateral, admin, trader } = await deployPerpsFixture();
-        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        const { ps, collateral, admin, trader, ops } = await deployPerpsFixture();
+        await ps.connect(ops).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
         await submit(ps, admin, MARKET, ethers.parseEther('1'), 1);
         await depositMargin(collateral, ps, trader, ethers.parseEther('1'));
         await openPosition(ps, trader, { size: ethers.parseEther('1'), entryPrice: MAX, leverage: 10n });
@@ -354,7 +354,7 @@ describe('PerpetualSettlement v2 — account margin, partial liquidation, covera
 describe('PerpetualSettlement v2 — stateful fuzz invariant', function () {
     it('FUZZ-SOLVENCY: the liability ledger holds after every random action', async function () {
         this.timeout(120000);
-        const { ps, collateral, admin, liquidator, trader, other } = await deployPerpsFixture();
+        const { ps, collateral, admin, liquidator, trader, other, ops } = await deployPerpsFixture();
         await ps.connect(admin).setLiquidationParams(10n, 10n);
         await submit(ps, admin, MARKET, ethers.parseEther('1'), 1);
 
@@ -455,7 +455,7 @@ describe('PerpetualSettlement v2 — stateful fuzz invariant', function () {
 
         // Drain the fund to the open-interest coverage floor (not below it) and
         // keep asserting. The dedicated cap test exercises the capped credit.
-        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        await ps.connect(ops).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
         const fund = (await ps.getInsuranceFund()).balance;
         const oi = await ps.totalOpenInterest();
         const floor = (oi * 1000n) / BPS;

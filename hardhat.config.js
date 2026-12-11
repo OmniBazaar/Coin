@@ -165,6 +165,23 @@ module.exports = {
           }
         }
       },
+      // PERPS-COMPILER-PIN — the perps build tuple is decided here and only
+      // here. Do not change it without re-recording provenance:
+      //   solc 0.8.24 · optimizer enabled runs 1 · viaIR true ·
+      //   evmVersion paris · metadata.bytecodeHash none
+      // The OLD live perps binary (24,206 bytes, keccak
+      // 0x3237b99236a9a973c3c10b08e6359fd49ec6c8ad5410581ca27721186f86ea13)
+      // was NOT built with this tuple. It was built at optimizer runs 200 with
+      // the default ipfs metadata hash, from source commit 66dacde, and it does
+      // NOT reproduce from HEAD — the source has since changed, and the metadata
+      // hash covers every imported source, so no setting reproduces it. A byte
+      // mismatch against that binary is expected, not a build failure.
+      // The replacement deploy is self-describing: scripts/lib/perps-v2-deploy.cjs
+      // writes PerpetualSettlementV2Provenance into deployments/mainnet.json
+      // (sourceCommit, solc, optimizerRuns, viaIR, evmVersion, bytecodeHash,
+      // implementationBytecodeKeccak), so the new binary's keccak is recorded at
+      // deploy time instead of being reconstructed afterwards.
+      //
       // PerpetualSettlement is the largest money-path contract and its
       // remediation added the stale-PnL re-check, the per-account position cap
       // and pause-aware challenge deadlines. At runs: 200 it lands at 24,030

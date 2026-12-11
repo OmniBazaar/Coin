@@ -12,14 +12,22 @@
  * The Safe contracts are vendored unmodified from
  * safe-global/safe-smart-account v1.4.1 under `Coin/contracts-safe/` and built
  * with `hardhat.safe.config.js` (solc 0.7.6, optimizer 200, evm target berlin).
- * Build them once with:
- *   npx hardhat --config hardhat.safe.config.js compile
+ *
+ * TWO WAYS TO RUN:
+ *   (a) The founder's desktop: `deploy-safe.cjs` sits next to
+ *       `safe-artifacts.json` (ABI + creation bytecode, with a keccak of each
+ *       bytecode). Only Node 18+ and the `ethers` package are required — no
+ *       Hardhat, no repo checkout, no compile step. The bundle is integrity
+ *       checked on load.
+ *   (b) In the repo: build the vendored sources once with
+ *       `npx hardhat --config hardhat.safe.config.js compile`; this script falls
+ *       back to `artifacts-safe/` when the bundle is absent.
  *
  * USAGE
  *   # local self-test (five Hardhat accounts, threshold 3)
  *   SAFE_LOCAL=1 npx hardhat run scripts/deploy-safe.cjs --network hardhat
  *
- *   # dry run on mainnet (reads only, no key)
+ *   # dry run on mainnet (reads only, no key; prints the predicted addresses)
  *   node scripts/deploy-safe.cjs --owners 0xA,0xB,0xC,0xD,0xE --threshold 3
  *
  *   # broadcast (the script discovers the successor key by address)
@@ -33,7 +41,47 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { ethers } = require("ethers");
+
+/**
+ * Find the `ethers` package without assuming the script sits inside a repo. The
+ * founder's copy lives on the Desktop while `ethers` is installed next to his
+ * key folder (`C:\Users\rickc\ob-keys`), and Node resolves modules relative to
+ * the script, not the working directory. Try every plausible root, then the
+ * normal resolution.
+ */
+function loadEthers() {
+  const tried = [];
+  const kfFlag = (() => {
+    const i = process.argv.indexOf("--key-folder");
+    return i === -1 ? null : process.argv[i + 1];
+  })();
+  const candidates = [__dirname, process.cwd(), path.join(__dirname, "..")];
+  if (kfFlag) candidates.push(kfFlag);
+  if (process.env.OB_KEY_FOLDER) candidates.push(process.env.OB_KEY_FOLDER);
+  const home = process.env.USERPROFILE || process.env.HOME;
+  if (home) candidates.push(path.join(home, "ob-keys"));
+  for (const c of candidates) {
+    try {
+      return require(require.resolve("ethers", { paths: [c] }));
+    } catch {
+      tried.push(c);
+    }
+  }
+  try {
+    return require("ethers");
+  } catch {
+    /* fall through to the message */
+  }
+  throw new Error(
+    "cannot find the ethers package. Install it once, in PowerShell:\n" +
+      "  cd $env:USERPROFILE\\ob-keys\n" +
+      "  npm init -y\n" +
+      "  npm install ethers@6\n" +
+      `Searched: ${tried.join(", ")}`,
+  );
+}
+
+const { ethers } = loadEthers();
 
 const ARTIFACTS = path.join(__dirname, "..", "artifacts-safe", "contracts-safe");
 const MANIFEST = path.join(__dirname, "..", "deployments", "mainnet.json");
@@ -61,7 +109,45 @@ const ARTIFACT_PATHS = {
   MultiSendCallOnly: "libraries/MultiSendCallOnly.sol/MultiSendCallOnly.json",
 };
 
+/**
+ * The self-contained bundle for a machine that has no Hardhat build. Looked up
+ * next to the script (the founder's download folder) and in the repo's
+ * `scripts/founder/` directory. Each bytecode carries its own keccak so a
+ * truncated or edited bundle is refused rather than deployed.
+ */
+function loadBundle() {
+  const candidates = [
+    path.join(__dirname, "safe-artifacts.json"),
+    path.join(__dirname, "founder", "safe-artifacts.json"),
+    path.join(__dirname, "..", "scripts", "founder", "safe-artifacts.json"),
+  ];
+  for (const p of candidates) {
+    if (!fs.existsSync(p)) continue;
+    try {
+      return { path: p, data: JSON.parse(fs.readFileSync(p, "utf8")) };
+    } catch (error) {
+      fail(`artifact bundle ${p} is not valid JSON: ${error.message}`);
+    }
+  }
+  return null;
+}
+
+const BUNDLE = loadBundle();
+
 function artifact(name) {
+  if (BUNDLE && BUNDLE.data.contracts && BUNDLE.data.contracts[name]) {
+    const a = BUNDLE.data.contracts[name];
+    if (!a.abi || !a.bytecode || !a.bytecode.startsWith("0x")) {
+      fail(`artifact bundle ${BUNDLE.path} has an incomplete ${name} entry`);
+    }
+    if (a.creationKeccak) {
+      const got = ethers.keccak256(a.bytecode);
+      if (got.toLowerCase() !== String(a.creationKeccak).toLowerCase()) {
+        fail(`artifact bundle is corrupt: ${name} creation bytecode is ${got}, bundle says ${a.creationKeccak}`);
+      }
+    }
+    return a;
+  }
   const rel = ARTIFACT_PATHS[name];
   if (!rel) fail(`unknown artifact ${name}`);
   const p = path.join(ARTIFACTS, rel);
@@ -138,7 +224,7 @@ async function main() {
   } catch {
     /* plain node invocation: no Hardhat runtime */
   }
-  const networkName = runtimeNetwork || arg("--network") || "mainnet";
+  const networkName = process.env.SAFE_LOCAL === "1" ? runtimeNetwork || "hardhat" : arg("--network") || "mainnet";
   // Local mode must be explicit: plain `node` also loads the Hardhat runtime
   // with its default in-process network, and the founder's run must target
   // OmniCoin, not a throwaway chain. Hardhat rejects task-specific flags, so
@@ -146,7 +232,6 @@ async function main() {
   const local = process.env.SAFE_LOCAL === "1";
   const broadcast = has("--broadcast");
   const threshold = Number(arg("--threshold") || "3");
-  const saltNonce = BigInt(arg("--salt-nonce") || String(Date.now()));
   const keyFolder = arg("--key-folder") || DEFAULT_KEY_FOLDER;
   const signerExpected = arg("--signer") || DEFAULT_SIGNER;
 
@@ -174,6 +259,13 @@ async function main() {
   }
   if (threshold < 1 || threshold > owners.length) fail("threshold must be between 1 and the owner count");
 
+  // Deterministic salt: the same owner set and threshold always produce the
+  // same salt, so the dry run can predict the exact proxy address the broadcast
+  // will create. An explicit --salt-nonce still wins.
+  const saltNonce = BigInt(
+    arg("--salt-nonce") || BigInt(ethers.id(`omni-safe:${owners.join(",").toLowerCase()}:${threshold}`).slice(0, 18)),
+  );
+
   console.log("=== Safe v1.4.1 deployment ===");
   console.log(`mode        : ${local ? "LOCAL SELF-TEST" : broadcast ? "BROADCAST" : "DRY RUN (no transaction)"}`);
   console.log(`network     : ${networkName} (chain id ${(await provider.getNetwork()).chainId})`);
@@ -183,6 +275,65 @@ async function main() {
   console.log(`salt nonce  : ${saltNonce}`);
   console.log(`key folder  : ${local ? "(local Hardhat signer)" : keyFolder}`);
   console.log(`signer      : ${local ? signer.address : `${signerExpected} (discovered by address)`}`);
+
+  // Read-only key discovery check. Never deploys, never prints the key.
+  if (has("--key-check") && !local) {
+    console.log(`\nChecking ${keyFolder} for a file that derives ${signerExpected} ...`);
+    const hex = discoverKey(keyFolder, signerExpected);
+    console.log(`OK: the key file above derives ${ethers.computeAddress("0x" + hex)}. Nothing was sent.`);
+    return;
+  }
+
+  // One canonical setup payload, used for the prediction and the broadcast.
+  const safeArtifact = artifact("Safe");
+  const safeInterface = new ethers.Interface(safeArtifact.abi);
+  const setupData = safeInterface.encodeFunctionData("setup", [
+    owners,
+    threshold,
+    ethers.ZeroAddress, // no delegatecall at setup
+    "0x",
+    ethers.ZeroAddress, // no fallback handler
+    ethers.ZeroAddress, // no payment token
+    0,
+    ethers.ZeroAddress, // no payment receiver
+  ]);
+
+  // Predict the four addresses this run will create. The three contracts are
+  // CREATE from the signer's current nonce; the proxy is CREATE2 from the
+  // factory with salt keccak256(abi.encodePacked(keccak256(setupData), nonce)).
+  // A dry run therefore shows the exact Safe address, and the broadcast checks
+  // the prediction against what actually landed.
+  const deployFrom = local ? signer.address : signerExpected;
+  let predicted = null;
+  try {
+    const nonce = await provider.getTransactionCount(deployFrom);
+    const singletonPred = ethers.getCreateAddress({ from: deployFrom, nonce });
+    const factoryPred = ethers.getCreateAddress({ from: deployFrom, nonce: nonce + 1 });
+    const multiSendPred = ethers.getCreateAddress({ from: deployFrom, nonce: nonce + 2 });
+    const deploymentData = ethers.concat([
+      artifact("SafeProxy").bytecode,
+      ethers.zeroPadValue(singletonPred, 32),
+    ]);
+    const salt = ethers.keccak256(
+      ethers.solidityPacked(["bytes32", "uint256"], [ethers.keccak256(setupData), saltNonce]),
+    );
+    predicted = {
+      nonce,
+      singleton: singletonPred,
+      factory: factoryPred,
+      multiSend: multiSendPred,
+      proxy: ethers.getCreate2Address(factoryPred, salt, ethers.keccak256(deploymentData)),
+    };
+    console.log(`signer nonce: ${predicted.nonce} (predicts the addresses below)`);
+    console.log("predicted addresses:");
+    console.log(`  Safe singleton     ${predicted.singleton}`);
+    console.log(`  Safe proxy factory ${predicted.factory}`);
+    console.log(`  MultiSendCallOnly  ${predicted.multiSend}`);
+    console.log(`  Safe proxy         ${predicted.proxy}   <-- the treasury Safe`);
+  } catch (error) {
+    console.log(`(address prediction unavailable: ${error.message})`);
+  }
+  if (BUNDLE) console.log(`artifacts   : ${BUNDLE.data.upstream}, ${BUNDLE.data.solc} (bundle ${BUNDLE.path})`);
 
   if (!local && !broadcast) {
     console.log("\nDRY RUN — nothing deployed. Re-run with --broadcast to send.");
@@ -199,32 +350,26 @@ async function main() {
     }
   }
 
-  const deploy = async (name, args) => {
+  const deploy = async (name, args, predictedAddress) => {
     const a = artifact(name);
     const factory = new ethers.ContractFactory(a.abi, a.bytecode, signer);
     const c = await factory.deploy(...args);
     await c.waitForDeployment();
     const address = await c.getAddress();
     const receipt = await c.deploymentTransaction().wait();
-    console.log(`${name.padEnd(20)} ${address}  (tx ${receipt.hash})`);
+    const predictedNote =
+      predictedAddress && predictedAddress.toLowerCase() !== address.toLowerCase()
+        ? `  [WARNING: predicted ${predictedAddress}]`
+        : predictedAddress
+          ? "  [matches the dry-run prediction]"
+          : "";
+    console.log(`${name.padEnd(20)} ${address}  (tx ${receipt.hash})${predictedNote}`);
     return { address, abi: a.abi };
   };
 
-  const singleton = await deploy("Safe", []);
-  const factory = await deploy("SafeProxyFactory", []);
-  const multiSend = await deploy("MultiSendCallOnly", []);
-
-  const safe = new ethers.Contract(singleton.address, singleton.abi, signer);
-  const setupData = safe.interface.encodeFunctionData("setup", [
-    owners,
-    threshold,
-    ethers.ZeroAddress, // no delegatecall at setup
-    "0x",
-    ethers.ZeroAddress, // no fallback handler
-    ethers.ZeroAddress, // no payment token
-    0,
-    ethers.ZeroAddress, // no payment receiver
-  ]);
+  const singleton = await deploy("Safe", [], predicted && predicted.singleton);
+  const factory = await deploy("SafeProxyFactory", [], predicted && predicted.factory);
+  const multiSend = await deploy("MultiSendCallOnly", [], predicted && predicted.multiSend);
 
   const factoryContract = new ethers.Contract(factory.address, factory.abi, signer);
   const tx = await factoryContract.createProxyWithNonce(singleton.address, setupData, saltNonce);
@@ -241,6 +386,12 @@ async function main() {
   if (!creation) fail("ProxyCreation event not found in the factory receipt");
   const proxyAddress = creation.args[0];
   console.log(`Safe proxy          ${proxyAddress}  (tx ${receipt.hash})`);
+  if (predicted && predicted.proxy.toLowerCase() !== proxyAddress.toLowerCase()) {
+    console.log(`WARNING: the dry run predicted ${predicted.proxy}; the deployed proxy is ${proxyAddress}.`);
+    console.log("         Use the deployed address printed above, and the read-back below as the proof.");
+  } else if (predicted) {
+    console.log("Safe proxy          matches the dry-run prediction");
+  }
 
   // The factory's ProxyCreation event carries the singleton address; the
   // proxy delegates getOwners/getThreshold to it.
@@ -270,7 +421,23 @@ async function main() {
     return;
   }
 
-  // Persist the addresses. Source commit is the Coin repo HEAD at run time.
+  // Persist the addresses when this copy sits inside the repo. The founder's
+  // desktop copy has no manifest; the printed addresses and read-back are the
+  // record there, and the server-side sync writes the manifest after he sends
+  // them back.
+  if (!fs.existsSync(MANIFEST)) {
+    console.log("\nNo deployments/mainnet.json next to this script (founder desktop copy).");
+    console.log("Addresses to record on the server:");
+    console.log(`  Safe: ${proxyAddress}`);
+    console.log(`  SafeSingleton: ${singleton.address}`);
+    console.log(`  SafeProxyFactory: ${factory.address}`);
+    console.log(`  SafeMultiSendCallOnly: ${multiSend.address}`);
+    console.log(`  owners: ${owners.join(",")}`);
+    console.log(`  threshold: ${threshold}`);
+    return;
+  }
+
+  // Source commit is the Coin repo HEAD at run time.
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   let sourceCommit = "unknown";
   try {
@@ -293,8 +460,14 @@ async function main() {
     upstream: "safe-global/safe-smart-account v1.4.1",
     solc: "0.7.6",
     optimizerRuns: 200,
+    viaIR: false,
     evmVersion: "berlin",
+    // 0.7.6 has no `bytecodeHash: none`; the Safe build uses default ipfs
+    // metadata from hardhat.safe.config.js.
+    bytecodeHash: "ipfs",
+    implementationBytecodeKeccak: ethers.keccak256(await provider.getCode(singleton.address)),
     singletonBytecodeKeccak: ethers.keccak256(await provider.getCode(singleton.address)),
+    deployedAt: new Date().toISOString(),
   };
   fs.writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(`\nmanifest: Safe addresses written to ${MANIFEST}`);

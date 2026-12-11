@@ -26,7 +26,7 @@
 const hre = require("hardhat");
 const { ethers, network } = hre;
 const {
-  EXPECTED_DEPLOYER,
+  COMPROMISED_LEGACY_DEPLOYER,
   PROXY_FQN,
   buildPlan,
   deploy,
@@ -359,7 +359,7 @@ async function main() {
   assert(realProxyCode === "0x" && realImplCode === "0x", "a rehearsal address has code on the real chain");
   console.log(`\n  production-path proxy ${proxyAddress}, impl ${implAddress}, library ${libraryAddress}`);
   console.log(`  real chain block: ${await real.getBlockNumber()}`);
-  console.log(`  canonical deployer ${EXPECTED_DEPLOYER} was never used`);
+  console.log(`  canonical deployer ${COMPROMISED_LEGACY_DEPLOYER} was never used`);
 
   console.log("\nREHEARSAL OK: first mark/open/close, stale window, provisional liquidation,");
   console.log("              recovery cancel, grace cancel, shortfall, insurance cap,");

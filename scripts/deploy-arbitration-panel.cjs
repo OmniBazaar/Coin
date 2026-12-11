@@ -24,10 +24,14 @@
  * Usage:
  *   MAINNET_DEPLOYER_PRIVATE_KEY=$(cat ~/.avalanche-cli/key/deployer.pk) \
  *     npx hardhat run scripts/deploy-arbitration-panel.cjs --network mainnet
+ *
+ * Dry run (no key, no transaction, nothing written):
+ *   DRY_RUN=1 npx hardhat run scripts/deploy-arbitration-panel.cjs --network mainnet --no-compile
  */
 const fs = require("fs");
 const path = require("path");
 const hre = require("hardhat");
+const { buildProvenance, formatProvenance } = require("./lib/provenance.cjs");
 
 /** The only key permitted to sign a mainnet deploy (Pioneer-phase admin). */
 const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
@@ -37,18 +41,66 @@ const EIP170_LIMIT = 24576;
 
 const MANIFEST = path.join(__dirname, "..", "deployments", "mainnet.json");
 
-async function main() {
-  const { ethers } = hre;
-  const [deployer] = await ethers.getSigners();
+/**
+ * True when the script only prints: no key, no transaction, no manifest write.
+ * `DRY_RUN=1` is the switch that works — hardhat's `run` task rejects unknown
+ * CLI flags (HH305).
+ */
+const DRY_RUN = process.env.DRY_RUN === "1" || process.argv.includes("--dry-run");
 
-  console.log("=== OmniArbitration fresh panel deployment ===");
-  console.log("deployer:", deployer.address);
-  if (deployer.address.toLowerCase() !== EXPECTED_DEPLOYER.toLowerCase()) {
+/** Wait between eth_getCode attempts while a fresh deploy propagates. */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Provenance for a just-deployed contract, hashed over the RUNNING code.
+ * Throws (never records) when the build cannot be named or the code is absent.
+ * @param {string} name Contract name as Hardhat knows it.
+ * @param {string} address Deployed address.
+ * @returns {Promise<object>}
+ */
+async function provenanceFor(name, address) {
+  const { ethers } = hre;
+  const artifact = await hre.artifacts.readArtifact(name);
+  let code = "0x";
+  for (let attempt = 0; attempt < 20 && code === "0x"; attempt += 1) {
+    code = await ethers.provider.getCode(address);
+    if (code === "0x") await sleep(2000);
+  }
+  if (code === "0x") {
     throw new Error(
-      `Refusing to deploy: signer ${deployer.address} is not the canonical deployer ${EXPECTED_DEPLOYER}`,
+      `no code at ${address} after 40s — refusing to record ${name} without its build. ` +
+        `The address is deployed; once the code is visible, record it (with provenance) by hand.`,
     );
   }
-  const network = await ethers.provider.getNetwork();
+  try {
+    return await buildProvenance({ artifact, deployedCode: code, provider: ethers.provider });
+  } catch (err) {
+    throw new Error(
+      `${err.message}\n  NOT RECORDED: ${name} is deployed at ${address} — the manifest was ` +
+        `left untouched; record it by hand once the build is available.`,
+    );
+  }
+}
+
+async function main() {
+  const { ethers } = hre;
+
+  console.log("=== OmniArbitration fresh panel deployment ===");
+  let deployer = null;
+  if (DRY_RUN) {
+    console.log("DRY RUN — no signer is loaded, nothing is signed, nothing is written");
+  } else {
+    [deployer] = await ethers.getSigners();
+    console.log("deployer:", deployer.address);
+    if (deployer.address.toLowerCase() !== EXPECTED_DEPLOYER.toLowerCase()) {
+      throw new Error(
+        `Refusing to deploy: signer ${deployer.address} is not the canonical deployer ${EXPECTED_DEPLOYER}`,
+      );
+    }
+  }
+  const network = DRY_RUN
+    ? { chainId: BigInt(hre.network.config.chainId ?? 88008) }
+    : await ethers.provider.getNetwork();
   if (network.chainId !== 88008n) {
     throw new Error(`Wrong chain: ${network.chainId}, expected 88008`);
   }
@@ -67,6 +119,7 @@ async function main() {
     feeVault,
   })) {
     if (!addr || !ethers.isAddress(addr)) throw new Error(`manifest missing ${name}`);
+    if (DRY_RUN) continue; // no provider read in a dry run (nothing is deployed)
     if ((await ethers.provider.getCode(addr)) === "0x") {
       throw new Error(`${name} has no code at ${addr}`);
     }
@@ -78,14 +131,35 @@ async function main() {
   console.log("feeVault     :", feeVault);
   console.log("forwarder    :", forwarder || "(none)");
 
+  // ── Dry run: print the provenance the deploy WOULD record, then stop ────
+  // Same call the real deploy makes after the implementation lands, so a missing
+  // build-info refuses HERE (non-zero exit) instead of on a gas-spending run.
+  if (DRY_RUN) {
+    const artifact = await hre.artifacts.readArtifact("OmniArbitration");
+    const provenance = await buildProvenance({ artifact });
+    console.log("\n-- provenance (would be recorded with OmniArbitrationImplementation) --");
+    console.log(formatProvenance(provenance));
+    console.log(
+      "\n  The real run hashes eth_getCode of the implementation and records the same\n" +
+        "  block under OmniArbitrationProvenance with the proxy address attached.",
+    );
+    console.log(`\nDRY RUN complete — nothing signed, nothing written. Target: ${MANIFEST}`);
+    return;
+  }
+
   // ── Implementation ─────────────────────────────────────────────────────
   const Arbitration = await ethers.getContractFactory("OmniArbitration");
   const impl = await Arbitration.deploy(forwarder || ethers.ZeroAddress);
   await impl.waitForDeployment();
   const implAddress = await impl.getAddress();
   console.log("\nimplementation:", implAddress, "tx:", impl.deploymentTransaction()?.hash);
+  // Provenance BEFORE the record (CSW 7): an address is never written without
+  // the build it came from, and a missing build-info leaves the manifest intact.
+  const implProvenance = await provenanceFor("OmniArbitration", implAddress);
+  console.log(`OmniArbitrationImplementation provenance:\n${formatProvenance(implProvenance)}`);
   manifest.contracts.OmniArbitrationImplementation = implAddress;
-  manifest.contracts.OmniArbitrationImplementationDeployedAt = new Date().toISOString();
+  manifest.contracts.OmniArbitrationImplementationDeployedAt = implProvenance.deployedAt;
+  manifest.contracts.OmniArbitrationImplementationProvenance = implProvenance;
   fs.writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
 
   const implCode = await ethers.provider.getCode(implAddress);
@@ -149,12 +223,30 @@ async function main() {
   if (reads.pausedAt !== "0") throw new Error("fresh panel is paused");
 
   // ── Record ─────────────────────────────────────────────────────────────
+  // The block describes the IMPLEMENTATION build behind the proxy, because that
+  // is the code with the panel's logic; the proxy's own runtime is the standard
+  // ERC1967 forwarder, so its hash is recorded alongside for completeness.
+  // Field names avoid a bare `proxy`/`implementation` on purpose:
+  // scripts/sync-contract-addresses.js treats `{ proxy: "0x…" }` as an address
+  // entry, and a provenance block must never look like one.
+  const proxyCode = await ethers.provider.getCode(proxyAddress);
+  if (proxyCode === "0x") throw new Error(`no code at proxy ${proxyAddress}`);
+  const panelProvenance = {
+    ...implProvenance,
+    deployedAt: new Date().toISOString(),
+    implementationAddress: implAddress,
+    proxyAddress,
+    proxyBytecodeKeccak: ethers.keccak256(proxyCode).toLowerCase(),
+  };
+  console.log(`OmniArbitration (proxy) provenance:\n${formatProvenance(panelProvenance)}`);
+
   if (c.OmniArbitration && c.OmniArbitration.toLowerCase() !== proxyAddress.toLowerCase()) {
     manifest.contracts.OmniArbitrationLegacy = c.OmniArbitration;
   }
   manifest.contracts.OmniArbitration = proxyAddress;
-  manifest.contracts.OmniArbitrationDeployedAt = new Date().toISOString();
+  manifest.contracts.OmniArbitrationDeployedAt = panelProvenance.deployedAt;
   manifest.contracts.OmniArbitrationDeployTx = proxy.deploymentTransaction()?.hash ?? "";
+  manifest.contracts.OmniArbitrationProvenance = panelProvenance;
   fs.writeFileSync(MANIFEST, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log("\nmanifest updated:", MANIFEST);
 

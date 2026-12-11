@@ -45,10 +45,15 @@
  *   ESCROW_ODDAO=0x… ESCROW_STAKING_POOL=0x… ESCROW_TREASURY=0x… \
  *     npx hardhat run scripts/deploy-escrowv2.cjs --network mainnet-c-chain
  *   (OmniCoin L1: --network mainnet, chain 88008)
+ *
+ *   Add DRY_RUN=1 before the command to print the constructor arguments and the
+ *   provenance block WITHOUT a key and without writing anything. It still
+ *   refuses when the build cannot be named (no artifacts/build-info).
  */
 const fs = require("fs");
 const path = require("path");
 const hre = require("hardhat");
+const { buildProvenance, formatProvenance } = require("./lib/provenance.cjs");
 
 /** The only key permitted to sign a mainnet deploy (Pioneer-phase admin). */
 const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
@@ -130,6 +135,55 @@ function saveManifest(manifest) {
 }
 
 /**
+ * True when the script only prints: no key, no transaction, no manifest write.
+ * `DRY_RUN=1 npx hardhat run …` is the switch that works — hardhat's `run` task
+ * rejects unknown CLI flags ("HH305: Unrecognized param"), so a bare
+ * `--dry-run` never reaches the script. The flag is still honoured for callers
+ * that wrap the script in their own runner.
+ */
+const DRY_RUN = process.env.DRY_RUN === "1" || process.argv.includes("--dry-run");
+
+/** Wait between eth_getCode attempts while a fresh deploy propagates. */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Provenance for a contract that has just been deployed.
+ *
+ * The keccak is taken over the RUNNING code (eth_getCode), never over the
+ * artifact: a library-linked contract's artifact still carries `__$…$__`
+ * placeholders, so its hash is the hash of nothing. `buildProvenance` throws
+ * when the build cannot be named (CSW 7), and this function throws rather than
+ * let the caller record an address with no build.
+ *
+ * @param {string} name Contract name as Hardhat knows it.
+ * @param {string} address Deployed address.
+ * @returns {Promise<object>} The provenance block for the manifest.
+ */
+async function provenanceFor(name, address) {
+  const { ethers } = hre;
+  const artifact = await hre.artifacts.readArtifact(name);
+  let code = "0x";
+  for (let attempt = 0; attempt < 20 && code === "0x"; attempt += 1) {
+    code = await ethers.provider.getCode(address);
+    if (code === "0x") await sleep(2000);
+  }
+  if (code === "0x") {
+    throw new Error(
+      `no code at ${address} after 40s — refusing to record ${name} without its build. ` +
+        `The address is deployed; once the code is visible, record it (with provenance) by hand.`,
+    );
+  }
+  try {
+    return await buildProvenance({ artifact, deployedCode: code, provider: ethers.provider });
+  } catch (err) {
+    throw new Error(
+      `${err.message}\n  NOT RECORDED: ${name} is deployed at ${address} — the manifest was ` +
+        `left untouched; record it by hand once the build is available.`,
+    );
+  }
+}
+
+/**
  * Parse an optional address from the environment.
  * @param {string} key - Environment variable name.
  * @param {string|undefined} fallback - Value to use when the variable is unset.
@@ -147,22 +201,36 @@ function resolveAddress(key, fallback, label) {
 
 async function main() {
   const { ethers } = hre;
-  const [deployer] = await ethers.getSigners();
 
   console.log("=== EscrowV2 (per-chain) deployment ===");
-  console.log("deployer:", deployer.address);
-  if (deployer.address.toLowerCase() !== EXPECTED_DEPLOYER.toLowerCase()) {
-    throw new Error(
-      `Refusing to deploy: signer ${deployer.address} is not the canonical deployer ${EXPECTED_DEPLOYER}`,
-    );
+  if (DRY_RUN) {
+    console.log("DRY RUN — no signer is loaded, nothing is signed, nothing is written");
   }
-  const network = await ethers.provider.getNetwork();
-  console.log("chain:", network.chainId.toString());
-  console.log(
-    "gas balance:",
-    ethers.formatEther(await ethers.provider.getBalance(deployer.address)),
-    "native",
-  );
+
+  // The chain id comes from the hardhat network config in a dry run so the
+  // script needs no RPC and no key at all.
+  const network = DRY_RUN
+    ? { chainId: BigInt(hre.network.config.chainId ?? 88008) }
+    : await ethers.provider.getNetwork();
+
+  let deployer = null;
+  if (!DRY_RUN) {
+    [deployer] = await ethers.getSigners();
+    console.log("deployer:", deployer.address);
+    if (deployer.address.toLowerCase() !== EXPECTED_DEPLOYER.toLowerCase()) {
+      throw new Error(
+        `Refusing to deploy: signer ${deployer.address} is not the canonical deployer ${EXPECTED_DEPLOYER}`,
+      );
+    }
+    console.log("chain:", network.chainId.toString());
+    console.log(
+      "gas balance:",
+      ethers.formatEther(await ethers.provider.getBalance(deployer.address)),
+      "native",
+    );
+  } else {
+    console.log("chain:", network.chainId.toString(), "(from the hardhat network config)");
+  }
 
   const manifest = loadManifest(network.chainId);
   const c = manifest.json.contracts;
@@ -185,10 +253,16 @@ async function main() {
       EscrowSignatureLib: c.EscrowSignatureLib ?? null,
       replacedAt: new Date().toISOString(),
     };
-    saveManifest(manifest);
-    console.log(
-      `previous escrow ${c.EscrowV2} recorded under contracts.escrowV2Superseded`,
-    );
+    if (DRY_RUN) {
+      console.log(
+        `(dry run) previous escrow ${c.EscrowV2} would be recorded under contracts.escrowV2Superseded`,
+      );
+    } else {
+      saveManifest(manifest);
+      console.log(
+        `previous escrow ${c.EscrowV2} recorded under contracts.escrowV2Superseded`,
+      );
+    }
   }
 
   const omniCoin = resolveAddress("ESCROW_OMNI_COIN", c.OmniCoin, "ESCROW_OMNI_COIN");
@@ -241,11 +315,14 @@ async function main() {
   }
   // Founder directive 2026-10-20: protocol money must not land in the deployer
   // account. These fields are immutable, so this is the last moment to catch it.
-  for (const [label, sink] of Object.entries({ oddao, stakingPool, treasury })) {
-    if (sink.toLowerCase() === deployer.address.toLowerCase()) {
-      throw new Error(
-        `${label} is the deployer account — protocol fee sinks must not be the deployer`,
-      );
+  // A dry run has no signing account (`deployer` is null) and deploys nothing.
+  if (deployer) {
+    for (const [label, sink] of Object.entries({ oddao, stakingPool, treasury })) {
+      if (sink.toLowerCase() === deployer.address.toLowerCase()) {
+        throw new Error(
+          `${label} is the deployer account — protocol fee sinks must not be the deployer`,
+        );
+      }
     }
   }
   // The contract only knows its own address after construction, so the "sink
@@ -262,16 +339,43 @@ async function main() {
   console.log("forwarder       :", forwarder);
 
   // Every constructor input must be a contract (or zero) BEFORE spending gas:
-  // a mistyped sink would route protocol fees into a hole forever.
-  for (const [label, addr] of Object.entries({
-    omniCoin,
-    privateOmniCoin,
-    registry,
-    forwarder,
-  })) {
-    if (addr === ethers.ZeroAddress) continue;
-    const code = await ethers.provider.getCode(addr);
-    if (code === "0x") throw new Error(`${label} has no code at ${addr}`);
+  // a mistyped sink would route protocol fees into a hole forever. Needs a
+  // provider, so the dry run skips it and says so.
+  if (DRY_RUN) {
+    console.log(
+      "\n(dry run: the on-chain code of these inputs is not read — the real run checks each one)",
+    );
+  } else {
+    for (const [label, addr] of Object.entries({
+      omniCoin,
+      privateOmniCoin,
+      registry,
+      forwarder,
+    })) {
+      if (addr === ethers.ZeroAddress) continue;
+      const code = await ethers.provider.getCode(addr);
+      if (code === "0x") throw new Error(`${label} has no code at ${addr}`);
+    }
+  }
+
+  // ── Dry run: print the provenance the deploy WOULD record, then stop ────
+  // This is the same call the real deploy makes after the contract lands, so a
+  // missing build-info refuses HERE too (non-zero exit) instead of only on the
+  // deploy that spends gas.
+  if (DRY_RUN) {
+    const artifact = await hre.artifacts.readArtifact("EscrowV2");
+    const provenance = await buildProvenance({ artifact, allowUnlinkedArtifact: true });
+    console.log("\n-- provenance (would be recorded with the EscrowV2 address) --");
+    console.log(formatProvenance(provenance));
+    if (provenance.bytecodeSource !== "chain") {
+      console.log(
+        "  NOTE: the keccak above is over the artifact's unlinked bytecode (library\n" +
+          "        placeholders, hence bytecodeSource=artifact-unlinked). The real run\n" +
+          "        hashes eth_getCode of the deployed address.",
+      );
+    }
+    console.log(`\nDRY RUN complete — nothing signed, nothing written. Target: ${manifest.path}`);
+    return;
   }
 
   // ── Deploy ─────────────────────────────────────────────────────────────
@@ -282,8 +386,13 @@ async function main() {
     await lib.waitForDeployment();
     libs[name] = await lib.getAddress();
     console.log(`\n${name}:`, libs[name]);
-    // Record each library as it lands — a later failure must not lose it.
+    // Record each library as it lands — a later failure must not lose it — and
+    // refuse to record one whose build cannot be named (CSW 7). The provenance
+    // is written in the same save as the address, so no entry is ever born bare.
+    const provenance = await provenanceFor(name, libs[name]);
+    console.log(`${name} provenance:\n${formatProvenance(provenance)}`);
     manifest.json.contracts[name] = libs[name];
+    manifest.json.contracts[`${name}Provenance`] = provenance;
     saveManifest(manifest);
   }
 
@@ -304,10 +413,18 @@ async function main() {
   const address = await escrow.getAddress();
   console.log("EscrowV2:", address);
 
+  // Provenance BEFORE the record: on a library-linked contract the artifact
+  // bytecode still carries `__$…$__` placeholders, so the only honest hash is
+  // eth_getCode of the deployed address. A missing build-info refuses here and
+  // the manifest keeps its previous state.
+  const escrowProvenance = await provenanceFor("EscrowV2", address);
+  console.log(`EscrowV2 provenance:\n${formatProvenance(escrowProvenance)}`);
+
   // Record before verifying: a verification failure must not lose the address.
   manifest.json.contracts.EscrowV2 = address;
-  manifest.json.contracts.EscrowV2DeployedAt = new Date().toISOString();
+  manifest.json.contracts.EscrowV2DeployedAt = escrowProvenance.deployedAt;
   manifest.json.contracts.EscrowV2DeployTx = deployTx ? deployTx.hash : "";
+  manifest.json.contracts.EscrowV2Provenance = escrowProvenance;
   saveManifest(manifest);
   // Read the file back rather than trusting the write: a deploy whose record
   // silently failed to persist leaves an unrecorded live contract.
@@ -317,15 +434,18 @@ async function main() {
       `deployment record failed to persist: ${manifest.path} does not name ${address}`,
     );
   }
-  console.log("addresses recorded in", manifest.path);
+  if (recorded?.contracts?.EscrowV2Provenance?.implementationBytecodeKeccak !==
+      escrowProvenance.implementationBytecodeKeccak) {
+    throw new Error(
+      `deployment provenance failed to persist: ${manifest.path} does not carry the build hash for ${address}`,
+    );
+  }
+  console.log("addresses and provenance recorded in", manifest.path);
 
   // ── Verify ─────────────────────────────────────────────────────────────
-  let code = "0x";
-  for (let attempt = 0; attempt < 10 && code === "0x"; attempt += 1) {
-    code = await ethers.provider.getCode(address);
-    if (code === "0x") await new Promise((r) => setTimeout(r, 1500));
-  }
-  if (code === "0x") throw new Error(`no code at ${address} after 15s`);
+  // provenanceFor already waited for the code to be visible.
+  const code = await ethers.provider.getCode(address);
+  if (code === "0x") throw new Error(`no code at ${address}`);
   const size = (code.length - 2) / 2;
   if (size > EIP170_LIMIT) {
     throw new Error(`EscrowV2 is ${size} bytes — over the ${EIP170_LIMIT} EIP-170 limit`);

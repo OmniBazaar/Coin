@@ -61,7 +61,7 @@ function invariant(condition, message) {
 
 async function deployPerpsFixture() {
     await pinTime();
-    const [admin, liquidator, challenger, treasury, trader, other, pauser] =
+    const [admin, liquidator, challenger, treasury, trader, other, pauser, ops] =
         await ethers.getSigners();
 
     const Collateral = await ethers.getContractFactory('MockERC20');
@@ -92,13 +92,16 @@ async function deployPerpsFixture() {
             await verifier.getAddress(),
             HOUR,
             1000n,
+            ops.address,
         ],
         { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [ethers.ZeroAddress], initializer: 'initialize' },
     );
     await ps.waitForDeployment();
 
-    await ps.connect(admin).grantRole(await ps.ORACLE_ROLE(), admin.address);
-    await ps.connect(admin).grantRole(await ps.LIQUIDATOR_ROLE(), liquidator.address);
+    // ORACLE/LIQUIDATOR/INSURANCE_MANAGER are administered by OPS_ADMIN_ROLE,
+    // so the fixture grants them from the ops signer, not the deployer.
+    await ps.connect(ops).grantRole(await ps.ORACLE_ROLE(), admin.address);
+    await ps.connect(ops).grantRole(await ps.LIQUIDATOR_ROLE(), liquidator.address);
     await ps.connect(admin).configureMarket(
         MARKET,
         MAINT_BPS,
@@ -115,7 +118,7 @@ async function deployPerpsFixture() {
     await collateral.connect(admin).approve(await ps.getAddress(), INSURANCE_SEED);
     await ps.connect(admin).depositInsurance(INSURANCE_SEED);
 
-    return { ps, collateral, verifier, admin, liquidator, challenger, treasury, trader, other, pauser };
+    return { ps, collateral, verifier, admin, liquidator, challenger, treasury, trader, other, pauser, ops };
 }
 
 async function perpsDomain(ps) {

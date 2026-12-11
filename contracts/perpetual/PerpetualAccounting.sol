@@ -31,6 +31,11 @@ library PerpetualAccounting {
     event ProfitCapped(bytes32 indexed positionId, uint256 requested, uint256 credited);
     event TradingFeeCharged(address indexed trader, bytes32 indexed positionId, uint256 fee, bool isOpen);
 
+    /// @dev Declared here so the freshness check can run inside the existing
+    ///      recalculate loop without a second pass in the settlement. The
+    ///      selector is identical to the settlement's error.
+    error PriceStale(bytes32 market, uint256 timestamp);
+
     /**
      * @notice Recompute an account's margin, PnL, equity and health from the
      *         live marks.
@@ -40,7 +45,9 @@ library PerpetualAccounting {
         mapping(address => bytes32[]) storage userPositions,
         mapping(bytes32 => PerpetualTypes.Position) storage positions,
         mapping(bytes32 => PerpetualTypes.MarkPrice) storage markPrices,
-        address trader
+        address trader,
+        uint256 maxPriceAge,
+        bool requireFresh
     ) public {
         PerpetualTypes.Account storage account = accounts[trader];
         if (account.lastUpdated == 0) return;
@@ -56,6 +63,9 @@ library PerpetualAccounting {
             if (pos.size == 0) continue;
 
             PerpetualTypes.MarkPrice storage mp = markPrices[pos.market];
+            if (requireFresh && block.timestamp > mp.timestamp + maxPriceAge) {
+                revert PriceStale(pos.market, mp.timestamp);
+            }
             uint256 markPrice = mp.price > 0 ? mp.price : pos.entryPrice;
 
             int256 pnl = calculatePnL(pos.side, pos.size, pos.entryPrice, markPrice);
@@ -125,8 +135,19 @@ library PerpetualAccounting {
     }
 
     /**
-     * @notice Credit a realised profit, capped by the insurance fund.
-     * @return credited The amount actually credited (0 when the fund is empty).
+     * @notice Credit a realised profit, capped by the insurance fund AND by
+     *         the collateral the trader actually posted.
+     * @dev The second cap is what makes the book safe against a hedge: a
+     *      trader can hold a long and a short (in one account or two) and the
+     *      loser's debit is capped at its own collateral. Without capping the
+     *      winner's credit at the winner's collateral, a balanced book pays
+     *      `N*d` out of the fund while collecting only `C < N*d` from the
+     *      loser, so an unprivileged risk-free straddle drains the fund in
+     *      either direction. With the cap, the two legs net to zero when their
+     *      collateral matches and to a fair directional bet when it does not.
+     *      A trader can still be paid more than a single position's margin —
+     *      the cap is their whole posted balance, not the position's.
+     * @return credited The amount actually credited.
      */
     function creditProfit(
         PerpetualTypes.Account storage account,
@@ -136,8 +157,10 @@ library PerpetualAccounting {
     ) public returns (uint256 credited) {
         credited = requested;
         uint256 available = fund.balance;
-        if (credited > available) {
-            credited = available;
+        uint256 posted = account.totalCollateral;
+        uint256 cap = available < posted ? available : posted;
+        if (credited > cap) {
+            credited = cap;
             fund.totalProfitCapped += requested - credited;
             emit ProfitCapped(positionId, requested, credited);
         }
@@ -246,6 +269,21 @@ library PerpetualAccounting {
             debited = debitLoss(account, fund, positionId, uint256(-liq.realizedPnl));
         }
 
+        // Pay the liquidator BEFORE the insurance fee. The residual collateral
+        // at the liquidation trigger is a fraction of the insurance fee, so
+        // charging the fee first always consumed it and paid the keeper zero
+        // (red-team F-2.8 / F-7.4). Reward first gives the keeper whatever
+        // equity is left; the fund takes the remainder.
+        uint256 reward = liq.reward;
+        if (reward > 0) {
+            uint256 paid = reward > account.totalCollateral ? account.totalCollateral : reward;
+            if (paid > 0) {
+                account.totalCollateral -= paid;
+                debited += paid;
+                collateralToken.safeTransfer(liq.liquidator, paid);
+            }
+        }
+
         uint256 fee = liq.insuranceFee;
         if (fee > 0) {
             uint256 paid = fee > account.totalCollateral ? account.totalCollateral : fee;
@@ -258,17 +296,7 @@ library PerpetualAccounting {
             }
         }
 
-        uint256 reward = liq.reward;
-        if (reward > 0) {
-            uint256 paid = reward > account.totalCollateral ? account.totalCollateral : reward;
-            if (paid > 0) {
-                account.totalCollateral -= paid;
-                debited += paid;
-                collateralToken.safeTransfer(liq.liquidator, paid);
-            }
-        }
-
-        recalculate(accounts, userPositions, positions, markPrices, trader);
+        recalculate(accounts, userPositions, positions, markPrices, trader, 0, false);
     }
 
     /// @dev Pure PnL, kept here so the recalculate loop and the settlement

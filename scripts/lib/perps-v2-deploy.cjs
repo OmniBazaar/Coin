@@ -7,7 +7,7 @@
  * deployer (Pioneer phase), `pauser` = the EmergencyGuardian (pause-only),
  * `unpauser` = the 3-of-5 Safe (delayed unpause). Both are passed on the
  * command line; UNPAUSER_ROLE is granted right after the proxy is created
- * because `initialize` is fixed at 10 arguments.
+ * because `initialize` is fixed at 11 arguments.
  *
  * The implementation links `PerpetualAccounting` (an external library) so the
  * contract stays under EIP-170. `deployAccountingLibrary()` and the linked
@@ -20,13 +20,17 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { execSync } = require("node:child_process");
+const { buildProvenance } = require("./provenance.cjs");
 
 /** EIP-170 deployed-code ceiling (the chain's genesis sets no override). */
 const EIP170_LIMIT = 24576;
 
-/** The only key permitted to sign a mainnet deploy (Pioneer-phase deployer). */
-const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
+/**
+ * The COMPROMISED legacy deployer. It must never sign anything. Kept named so
+ * a reader cannot mistake old scripts for guidance; the deploy guard below
+ * requires the successor.
+ */
+const COMPROMISED_LEGACY_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
 
 /**
  * The successor deployer (founder-held key, `PLATFORM_ADMIN_ADDRESS` in the
@@ -86,9 +90,11 @@ const NEW_ABI = [
   "function setInitialMarkPrice(bytes32,uint256)",
   "function setOracleParams(uint256,uint256)",
   "function grantRole(bytes32,address)",
+  "function hasRole(bytes32,address) view returns (bool)",
   "function ORACLE_ROLE() view returns (bytes32)",
   "function LIQUIDATOR_ROLE() view returns (bytes32)",
   "function INSURANCE_MANAGER_ROLE() view returns (bytes32)",
+  "function OPS_ADMIN_ROLE() view returns (bytes32)",
   "function totalTraderCollateral() view returns (uint256)",
   "function totalBondEscrowed() view returns (uint256)",
   "function totalOpenInterest() view returns (uint256)",
@@ -173,7 +179,7 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
 /**
  * Assemble everything a deploy needs. Pure reads; no transaction is built.
  */
-async function buildPlan(ethers, { provider, pauser, unpauser, admin, initialPrice, artifact }) {
+async function buildPlan(ethers, { provider, pauser, unpauser, admin, opsAdmin, initialPrice, artifact }) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
 
@@ -183,6 +189,25 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, initialPri
     ),
     forwarder: checkAddress(ethers, "OmniForwarder", readIntegrationAddress(integrationSource, "OmniForwarder")),
   };
+
+  // The ERC-2771 trusted forwarder is a permanent constructor immutable with no
+  // setter: whoever holds it can impersonate any address, including the admin
+  // and the upgrade authority. Validate it against the recorded manifest and
+  // against live bytecode before anything is signed (red-team F-4.6).
+  const manifestForwarder = manifest.contracts.OmniForwarder;
+  if (typeof manifestForwarder !== "string" || !ethers.isAddress(manifestForwarder)) {
+    fail("deployments/mainnet.json has no OmniForwarder address to validate the trusted forwarder against");
+  }
+  if (integration.forwarder.toLowerCase() !== manifestForwarder.toLowerCase()) {
+    fail(
+      `trusted forwarder mismatch: integration says ${integration.forwarder}, ` +
+        `manifest says ${manifestForwarder}. Refusing to deploy a takeover-capable forwarder.`,
+    );
+  }
+  const forwarderCode = await provider.getCode(integration.forwarder);
+  if (forwarderCode === "0x" || forwarderCode === "0x0") {
+    fail(`trusted forwarder ${integration.forwarder} has no code on chain ${MAINNET_CHAIN_ID}`);
+  }
 
   const c = manifest.contracts;
   const adminAddress = admin === undefined || admin === null
@@ -194,7 +219,39 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, initialPri
   const unpauserAddress = checkAddress(ethers, "unpauser", unpauser);
   if (unpauserAddress === ethers.ZeroAddress) fail("unpauser must not be the zero address");
 
+  // OPS_ADMIN_ROLE administers ORACLE/LIQUIDATOR/INSURANCE_MANAGER so those
+  // keys rotate in a routine 48-hour action, not a ~12-day timelock proposal.
+  // Default holder is the unpauser Safe (the ops multisig).
+  const opsAdminAddress = opsAdmin === undefined || opsAdmin === null || opsAdmin === ""
+    ? unpauserAddress
+    : checkAddress(ethers, "ops admin", opsAdmin);
+  if (opsAdminAddress === ethers.ZeroAddress) fail("ops admin must not be the zero address");
+
   const live = await readLiveParams(ethers, provider, liveProxy, integration);
+
+  // initialize() enforces these bounds; checking them here avoids burning the
+  // library + implementation deployments before the proxy tx reverts.
+  if (live.maintenanceMarginBps < 50n || live.maintenanceMarginBps >= live.initialMarginBps) {
+    fail(`live maintenanceMarginBps ${live.maintenanceMarginBps} is outside the initializer bounds`);
+  }
+  if (live.initialMarginBps < 100n || live.initialMarginBps > 10000n) {
+    fail(`live initialMarginBps ${live.initialMarginBps} is outside the initializer bounds`);
+  }
+  if (live.maxLeverage === 0n || live.maxLeverage > 100n) {
+    fail(`live maxLeverage ${live.maxLeverage} is outside the initializer bounds`);
+  }
+  if (live.liquidationChallengeWindow === 0n || live.liquidationChallengeWindow > 86400n) {
+    fail(`live liquidationChallengeWindow ${live.liquidationChallengeWindow} is outside the initializer bounds`);
+  }
+  if (live.liquidatorBondBps === 0n || live.liquidatorBondBps > 2000n) {
+    fail(`live liquidatorBondBps ${live.liquidatorBondBps} is outside the initializer bounds`);
+  }
+  if (opsAdminAddress.toLowerCase() === adminAddress.toLowerCase()) {
+    console.warn(
+      "WARNING: --ops-admin is the deployer admin. OPS_ADMIN_ROLE is meant for the ops Safe; " +
+        "using the same key collapses the rotation/upgrade separation.",
+    );
+  }
 
   const size = (artifact.deployedBytecode.length - 2) / 2;
   if (size > EIP170_LIMIT) {
@@ -212,6 +269,7 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, initialPri
     live.committeeVerifier,
     live.liquidationChallengeWindow,
     live.liquidatorBondBps,
+    opsAdminAddress,
   ];
 
   let anchor = 0n;
@@ -223,6 +281,7 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, initialPri
   return {
     manifest, integration, live, liveProxy,
     admin: adminAddress, pauser: pauserAddress, unpauser: unpauserAddress,
+    opsAdmin: opsAdminAddress,
     initArgs, size, artifact, initialPrice: anchor,
   };
 }
@@ -254,6 +313,27 @@ async function linkedFactory({ ethers, signer, libraryAddress }) {
 async function deploy({ ethers, provider, signer }, plan, { record }) {
   if (!signer) fail("broadcast needs a signing account");
 
+  // initialize() grants every role to plan.admin. A different signer cannot
+  // grant UNPAUSER_ROLE and the deploy would revert AFTER the library,
+  // implementation and proxy are already mined (red-team F-4.16 / F-7.7).
+  const signerAddress = await signer.getAddress();
+  if ((await provider.getNetwork()).chainId === MAINNET_CHAIN_ID) {
+    const opsCode = await provider.getCode(plan.opsAdmin);
+    if (opsCode === "0x" || opsCode === "0x0") {
+      fail(
+        `ops admin ${plan.opsAdmin} has no code on chain ${MAINNET_CHAIN_ID}. ` +
+          "Deploy the ops Safe first (its address is the --unpauser/--ops-admin), then re-run.",
+      );
+    }
+  }
+  if (signerAddress.toLowerCase() !== plan.admin.toLowerCase()) {
+    fail(
+      `the signing key ${signerAddress} is not the configured admin ${plan.admin}.\n` +
+        `initialize() makes the admin the only role grantor, so this key cannot finish the wiring.\n` +
+        `Re-run with --admin ${signerAddress} (the founder-run deploy does this by default).`,
+    );
+  }
+
   const lib = await deployAccountingLibrary({ ethers, signer });
   const factory = await linkedFactory({ ethers, signer, libraryAddress: lib.address });
 
@@ -279,6 +359,7 @@ async function deploy({ ethers, provider, signer }, plan, { record }) {
   const unpauserTx = await writable.grantRole(await writable.UNPAUSER_ROLE(), plan.unpauser);
   const unpauserReceipt = await unpauserTx.wait(1);
   console.log(`unpauser:       ${plan.unpauser} granted UNPAUSER_ROLE (tx ${unpauserReceipt.hash})`);
+
   console.log(`unpause delay:  ${await attached.unpauseDelay()} seconds`);
 
   const reads = {
@@ -286,6 +367,8 @@ async function deploy({ ethers, provider, signer }, plan, { record }) {
     adminRole: await attached.hasRole(await attached.ADMIN_ROLE(), plan.admin),
     pauserRole: await attached.hasRole(await attached.PAUSER_ROLE(), plan.pauser),
     unpauserRole: await attached.hasRole(await attached.UNPAUSER_ROLE(), plan.unpauser),
+    opsAdminRole: await attached.hasRole(await attached.OPS_ADMIN_ROLE(), plan.opsAdmin),
+    insuranceManagerRole: await attached.hasRole(await attached.INSURANCE_MANAGER_ROLE(), plan.opsAdmin),
     collateralToken: await attached.collateralToken(),
     insuranceTreasury: await attached.insuranceTreasury(),
     committeeVerifier: await attached.committeeVerifier(),
@@ -301,31 +384,20 @@ async function deploy({ ethers, provider, signer }, plan, { record }) {
   if (!reads.defaultAdmin || !reads.adminRole) fail("the configured admin does not hold DEFAULT_ADMIN_ROLE/ADMIN_ROLE");
   if (!reads.pauserRole) fail("the pauser does not hold PAUSER_ROLE");
   if (!reads.unpauserRole) fail("the unpauser does not hold UNPAUSER_ROLE");
+  if (!reads.opsAdminRole) fail("the ops admin does not hold OPS_ADMIN_ROLE");
+  if (!reads.insuranceManagerRole) fail("the ops admin does not hold INSURANCE_MANAGER_ROLE");
   if (reads.collateralToken.toLowerCase() !== plan.live.collateralToken.toLowerCase()) {
     fail("collateralToken read-back mismatch");
   }
   if (reads.paused) fail("fresh proxy reports paused");
 
   // Provenance from the deployed artifact and the running code, not from the
-  // source tree (T5.7). Source commit is the Coin repo's HEAD at build time.
-  let sourceCommit = "unknown";
-  try {
-    sourceCommit = execSync("git rev-parse HEAD", { cwd: path.join(__dirname, "..", "..") })
-      .toString().trim();
-  } catch {
-    /* leave "unknown" when git is unavailable */
-  }
+  // source tree (CSW 7). The shared helper refuses rather than recording
+  // "unknown"; settings come from the build-info job whose bytecode matches.
   const deployedCode = await provider.getCode(implAddress);
   const provenance = {
-    sourceCommit,
-    solc: "0.8.24",
-    optimizerRuns: 1,
-    viaIR: true,
-    evmVersion: "paris",
-    bytecodeHash: "none",
-    implementationBytecodeKeccak: ethers.keccak256(deployedCode),
+    ...(await buildProvenance({ artifact: plan.artifact, deployedCode })),
     library: lib.address,
-    builtAt: new Date().toISOString(),
   };
 
   if (record) {
@@ -370,12 +442,13 @@ function printFollowUps(plan) {
         (plan.initialPrice > 0n ? `  [--initial-price ${plan.initialPrice}]` : ""),
     );
   }
-  console.log("   3. grantRole(ORACLE_ROLE, <oracle aggregator>)");
-  console.log("   4. grantRole(LIQUIDATOR_ROLE, <liquidation keeper>)");
+  console.log("   3. grantRole(ORACLE_ROLE, <oracle aggregator>)   -- from the OPS ADMIN (the Safe), not the deployer EOA");
+  console.log("   4. grantRole(LIQUIDATOR_ROLE, <liquidation keeper>) -- from the OPS ADMIN");
   console.log("   5. fund the book: depositInsurance(<amount>) before opening the market.");
   console.log("      The insurance fund is the counterparty; with a zero fund every");
   console.log("      winner is capped to zero. coverageRatioBps is 1000 (10% of OI).");
-  console.log(`   UNPAUSER_ROLE is already granted to ${plan.unpauser} by this script.`);
+  console.log(`   UNPAUSER_ROLE is granted to ${plan.unpauser} by this script;`);
+  console.log("   OPS_ADMIN_ROLE + INSURANCE_MANAGER_ROLE were granted in initialize().");
   console.log("   until 1 and 2 land, openPosition reverts InitialPriceNotSet / PriceZero.");
   console.log("   run the same script with --configure to send 1 and 2 (and any");
   console.log("   --oracle/--liquidator grants) from the admin key.");
@@ -419,9 +492,19 @@ async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidato
       );
     }
   }
-  if (oracle) await send(`grantRole(ORACLE_ROLE, ${oracle})`, c.grantRole(await c.ORACLE_ROLE(), oracle));
-  if (liquidator) {
-    await send(`grantRole(LIQUIDATOR_ROLE, ${liquidator})`, c.grantRole(await c.LIQUIDATOR_ROLE(), liquidator));
+  // ORACLE_ROLE and LIQUIDATOR_ROLE are administered by OPS_ADMIN_ROLE (the
+  // ops Safe), not by ADMIN_ROLE. A deployer-EOA run cannot grant them; print
+  // the Safe transactions instead of sending a reverting call.
+  const isOpsAdmin = await c.hasRole(await c.OPS_ADMIN_ROLE(), await signer.getAddress());
+  if (!isOpsAdmin && (oracle || liquidator)) {
+    console.log("\n  signer is not OPS_ADMIN_ROLE; these grants must come from the ops Safe:");
+    if (oracle) console.log(`    grantRole(ORACLE_ROLE, ${oracle})`);
+    if (liquidator) console.log(`    grantRole(LIQUIDATOR_ROLE, ${liquidator})`);
+  } else {
+    if (oracle) await send(`grantRole(ORACLE_ROLE, ${oracle})`, c.grantRole(await c.ORACLE_ROLE(), oracle));
+    if (liquidator) {
+      await send(`grantRole(LIQUIDATOR_ROLE, ${liquidator})`, c.grantRole(await c.LIQUIDATOR_ROLE(), liquidator));
+    }
   }
   if (unpauser) {
     await send(
@@ -435,7 +518,7 @@ async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidato
 module.exports = {
   EIP170_LIMIT,
   SUCCESSOR_ADMIN,
-  EXPECTED_DEPLOYER,
+  COMPROMISED_LEGACY_DEPLOYER,
   MAINNET_CHAIN_ID,
   MANIFEST,
   INTEGRATION,

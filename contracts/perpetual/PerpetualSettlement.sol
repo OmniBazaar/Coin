@@ -120,6 +120,13 @@ contract PerpetualSettlement is
     bytes32 public constant ORACLE_ROLE = keccak256("ORACLE_ROLE");
     bytes32 public constant LIQUIDATOR_ROLE = keccak256("LIQUIDATOR_ROLE");
     bytes32 public constant INSURANCE_MANAGER_ROLE = keccak256("INSURANCE_MANAGER_ROLE");
+    /// @notice Operational role rotation. Holds the admin of ORACLE_ROLE,
+    ///         LIQUIDATOR_ROLE and INSURANCE_MANAGER_ROLE, so the ops Safe can
+    ///         rotate those three keys in a routine action instead of a ~12-day
+    ///         timelock governance proposal. It is NOT the admin of
+    ///         DEFAULT_ADMIN_ROLE, ADMIN_ROLE, PAUSER_ROLE, UNPAUSER_ROLE or
+    ///         itself: those stay with the timelock/DEFAULT_ADMIN path.
+    bytes32 public constant OPS_ADMIN_ROLE = keccak256("OPS_ADMIN_ROLE");
 
     /// @notice Domain tag bound into every mark-price digest.
     bytes32 public constant ORACLE_PRICE_DOMAIN = keccak256(
@@ -344,12 +351,14 @@ contract PerpetualSettlement is
         address pauser_,
         address committeeVerifier_,
         uint256 challengeWindow_,
-        uint256 bondBps_
+        uint256 bondBps_,
+        address opsAdmin_
     ) external initializer {
         if (collateralToken_ == address(0)) revert ZeroAddress();
         if (admin_ == address(0)) revert ZeroAddress();
         if (insuranceTreasury_ == address(0)) revert ZeroAddress();
         if (pauser_ == address(0)) revert ZeroAddress();
+        if (opsAdmin_ == address(0)) revert ZeroAddress();
         if (maintenanceMarginBps_ < 50 || maintenanceMarginBps_ >= initialMarginBps_) revert ZeroAmount();
         if (initialMarginBps_ < 100 || initialMarginBps_ > BPS_DENOMINATOR) revert ZeroAmount();
         if (maxLeverage_ == 0 || maxLeverage_ > MAX_LEVERAGE) revert ZeroAmount();
@@ -383,6 +392,24 @@ contract PerpetualSettlement is
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
         _grantRole(ADMIN_ROLE, admin_);
         _grantRole(PAUSER_ROLE, pauser_);
+
+        // Operational rotation: the ops Safe administers the three hot roles.
+        // Rotating an oracle/liquidator/insurance key is then a routine ops
+        // action, not a timelock proposal. The contract's own admin chain is
+        // untouched (OPS_ADMIN_ROLE's admin stays DEFAULT_ADMIN_ROLE).
+        _setRoleAdmin(ORACLE_ROLE, OPS_ADMIN_ROLE);
+        _setRoleAdmin(LIQUIDATOR_ROLE, OPS_ADMIN_ROLE);
+        _setRoleAdmin(INSURANCE_MANAGER_ROLE, OPS_ADMIN_ROLE);
+        _grantRole(OPS_ADMIN_ROLE, opsAdmin_);
+        // The fund needs an exit from day one; the ops Safe is the multisig
+        // that already holds the role's admin. Granting the role directly here
+        // avoids a bootstrap transaction the deployer EOA could not send.
+        // NOTE (G2-2.1): this is a DIRECT grant. Revoking OPS_ADMIN_ROLE does
+        // NOT remove it, and once OPS_ADMIN is gone nobody can revoke it until
+        // it is re-granted. Incident response is: grant OPS_ADMIN to a fresh
+        // address, revoke INSURANCE_MANAGER/ORACLE/LIQUIDATOR from the old one,
+        // then revoke OPS_ADMIN.
+        _grantRole(INSURANCE_MANAGER_ROLE, opsAdmin_);
     }
 
     // -----------------------------------------------------------------------
@@ -471,14 +498,11 @@ contract PerpetualSettlement is
         emit MarketConfigured(marketId, maxLeverage_, maxPositionSize_);
     }
 
-    function deactivateMarket(bytes32 marketId) external onlyRole(ADMIN_ROLE) {
+    /// @notice Open or close a market to new positions. Existing positions
+    ///         can always be closed and liquidated.
+    function setMarketActive(bytes32 marketId, bool active_) external onlyRole(ADMIN_ROLE) {
         if (!marketExists[marketId]) revert MarketDoesNotExist(marketId);
-        markets[marketId].active = false;
-    }
-
-    function activateMarket(bytes32 marketId) external onlyRole(ADMIN_ROLE) {
-        if (!marketExists[marketId]) revert MarketDoesNotExist(marketId);
-        markets[marketId].active = true;
+        markets[marketId].active = active_;
     }
 
     /// @notice Change a market's taker fee and risk caps (bounded).
@@ -545,7 +569,9 @@ contract PerpetualSettlement is
     function setInitialMarkPrice(bytes32 marketId, uint256 price) external onlyRole(ADMIN_ROLE) {
         if (!marketExists[marketId]) revert MarketDoesNotExist(marketId);
         if (price == 0) revert PriceZero(marketId);
-        if (_lastPrice[marketId] != 0) revert InitialPriceAlreadySet(marketId);
+        // One-shot: the anchor is the first-mark bound, so it must not be
+        // re-settable while no mark has been submitted yet (red-team F-2.3).
+        if (initialMarkPrice[marketId] != 0) revert InitialPriceAlreadySet(marketId);
         initialMarkPrice[marketId] = price;
     }
 
@@ -647,7 +673,7 @@ contract PerpetualSettlement is
 
         account.totalCollateral += amount;
         totalTraderCollateral += amount;
-        _recalculateAccount(_msgSender());
+        _recalculateAccount(_msgSender(), false);
         _assertSolvent();
 
         emit MarginDeposited(_msgSender(), amount, account.totalCollateral);
@@ -661,8 +687,13 @@ contract PerpetualSettlement is
         if (_liquidationLockCount[_msgSender()] > 0) revert AccountLiquidationLocked(_msgSender());
 
         // Refresh BEFORE the solvency check: stored PnL is stale after a mark
-        // move (audit HIGH-1).
-        _recalculateAccount(_msgSender());
+        // move (audit HIGH-1). requireFresh=true rejects a stale mark.
+        _recalculateAccount(_msgSender(), true);
+
+        // The recalculate above ran with requireFresh=true, so a stale mark
+        // already reverted here. Without that, a trader could withdraw excess
+        // collateral against a frozen price and leave the fund to absorb the
+        // mark-down (red-team F-1.9).
 
         uint256 minRequired = _calculateMinimumCollateral(_msgSender());
         if (account.totalCollateral < amount) revert InsufficientCollateral(amount, account.totalCollateral);
@@ -675,7 +706,7 @@ contract PerpetualSettlement is
 
         account.totalCollateral = remainingCollateral;
         totalTraderCollateral -= amount;
-        _recalculateAccount(_msgSender());
+        _recalculateAccount(_msgSender(), false);
 
         collateralToken.safeTransfer(_msgSender(), amount);
         _assertSolvent();
@@ -786,7 +817,7 @@ contract PerpetualSettlement is
         PerpetualTypes.Account storage account = accounts[trader];
         account.totalCollateral += amount;
         totalTraderCollateral += amount;
-        _recalculateAccount(trader);
+        _recalculateAccount(trader, false);
         _assertSolvent();
 
         emit MarginDeposited(trader, amount, account.totalCollateral);
@@ -815,7 +846,7 @@ contract PerpetualSettlement is
         PerpetualTypes.Account storage account = accounts[position.trader];
         if (account.lastUpdated == 0) revert AccountNotFound(position.trader);
 
-        _recalculateAccount(position.trader);
+        _recalculateAccount(position.trader, false);
 
         if (account.healthFactor >= HEALTH_PRECISION) {
             revert PositionNotLiquidatable(positionId, account.healthFactor);
@@ -833,7 +864,7 @@ contract PerpetualSettlement is
         uint256 remainingSize;
 
         if (usePartial) {
-            uint256 ratio = _calculatePartialLiquidationRatio(account.healthFactor);
+            uint256 ratio = PerpetualAccounting.partialLiquidationRatio(account.healthFactor);
             liquidatedSize = (position.size * ratio) / BPS_DENOMINATOR;
             if (liquidatedSize == 0) liquidatedSize = position.size / 5;
             if (liquidatedSize > position.size) liquidatedSize = position.size;
@@ -843,7 +874,7 @@ contract PerpetualSettlement is
             remainingSize = 0;
         }
 
-        int256 realizedPnl = _calculatePnL(
+        int256 realizedPnl = PerpetualAccounting.calculatePnL(
             position.side,
             liquidatedSize,
             position.entryPrice,
@@ -910,7 +941,7 @@ contract PerpetualSettlement is
         if (positions[positionId].size == 0) revert PositionNotFound(positionId);
 
         address trader = positions[positionId].trader;
-        _recalculateAccount(trader);
+        _recalculateAccount(trader, false);
 
         if (accounts[trader].healthFactor >= HEALTH_PRECISION) {
             _cancelLiquidation(liq, positionId, trader, true);
@@ -1134,7 +1165,13 @@ contract PerpetualSettlement is
     }
 
     function requestUnpause() external onlyRole(UNPAUSER_ROLE) {
-        unpauseEligibleAt = block.timestamp + unpauseDelay;
+        // Never overwrite a standing request. With more than one UNPAUSER, a
+        // holder could otherwise re-request the instant the window became
+        // eligible and hold the contract paused forever (F-4.9 / G2-2.2).
+        // pause() clears the request, so each pause still gets a fresh delay.
+        if (unpauseEligibleAt == 0) {
+            unpauseEligibleAt = block.timestamp + unpauseDelay;
+        }
         emit UnpauseRequested(_msgSender(), unpauseEligibleAt);
     }
 
@@ -1151,16 +1188,14 @@ contract PerpetualSettlement is
     }
 
     function unpause() external {
-        if (hasRole(ADMIN_ROLE, _msgSender())) {
-            delete unpauseEligibleAt;
-            _recordUnpaused();
-            _unpause();
-            return;
+        // ADMIN may resume immediately; a UNPAUSER must have requested it and
+        // waited out the delay. Both paths share the final three statements.
+        if (!hasRole(ADMIN_ROLE, _msgSender())) {
+            _checkRole(UNPAUSER_ROLE);
+            uint256 eligibleAt = unpauseEligibleAt;
+            if (eligibleAt == 0) revert UnpauseNotRequested();
+            if (block.timestamp < eligibleAt) revert UnpauseNotEligible(eligibleAt);
         }
-        _checkRole(UNPAUSER_ROLE);
-        uint256 eligibleAt = unpauseEligibleAt;
-        if (eligibleAt == 0) revert UnpauseNotRequested();
-        if (block.timestamp < eligibleAt) revert UnpauseNotEligible(eligibleAt);
         delete unpauseEligibleAt;
         _recordUnpaused();
         _unpause();
@@ -1233,7 +1268,7 @@ contract PerpetualSettlement is
         if (entryPrice == 0) revert PriceZero(market);
         if (block.timestamp > mp.timestamp + maxPriceAge) revert PriceStale(market, mp.timestamp);
         if (side != 0 && side != 1) revert InvalidSide(side);
-        if (size == 0) revert ZeroAmount();
+        // minPositionSize is > 0, so this also rejects size == 0.
         if (size < minPositionSize) revert PositionSizeTooSmall(size, minPositionSize);
         if (leverage == 0 || leverage > marketCfg.maxLeverage) revert LeverageExceedsMax(leverage, marketCfg.maxLeverage);
         if (size > marketCfg.maxPositionSize) revert PositionSizeExceedsMax(size, marketCfg.maxPositionSize);
@@ -1264,7 +1299,7 @@ contract PerpetualSettlement is
         // equity. Without this, one deposit backs many positions each at the
         // per-position margin limit, and an already-underwater account can
         // keep opening.
-        _recalculateAccount(trader);
+        _recalculateAccount(trader, false);
         if (account.positionCount > 0 && account.healthFactor < HEALTH_PRECISION) {
             revert AccountUnhealthy(trader, account.healthFactor);
         }
@@ -1285,7 +1320,12 @@ contract PerpetualSettlement is
             revert OpenInterestCapExceeded(market, wouldBeOpenInterest, marketCfg.maxOpenInterest);
         }
         if (coverageRatioBps > 0) {
-            uint256 requiredCoverage = (wouldBeOpenInterest * coverageRatioBps) / BPS_DENOMINATOR;
+            // The fund is shared by every market, so the coverage floor must
+            // be measured against the WHOLE book. Checking only this market
+            // let N markets each pass at 10x the fund and over-commit it N
+            // times (red-team F-8.3).
+            uint256 wouldBeTotalOpenInterest = totalOpenInterest + notionalValue;
+            uint256 requiredCoverage = (wouldBeTotalOpenInterest * coverageRatioBps) / BPS_DENOMINATOR;
             if (requiredCoverage > insuranceFund.balance) {
                 revert InsufficientInsuranceCoverage(requiredCoverage, insuranceFund.balance);
             }
@@ -1321,7 +1361,7 @@ contract PerpetualSettlement is
             _chargeFee(trader, positionId, fee, true);
         }
 
-        _recalculateAccount(trader);
+        _recalculateAccount(trader, false);
         _assertSolvent();
 
         emit PositionOpened(positionId, trader, market, side, size, entryPrice, leverage);
@@ -1358,7 +1398,7 @@ contract PerpetualSettlement is
         }
 
         _removePosition(positionId, trader);
-        _recalculateAccount(trader);
+        _recalculateAccount(trader, false);
         _assertSolvent();
 
         emit PositionClosed(positionId, trader, realizedPnl, exitPrice);
@@ -1409,10 +1449,27 @@ contract PerpetualSettlement is
         if (liabilities > assets) revert SolvencyViolation(liabilities, assets);
     }
 
-    function _recalculateAccount(address trader) internal {
-        PerpetualAccounting.recalculate(accounts, userPositions, positions, markPrices, trader);
+    /// @dev Recompute the account. `requireFresh` makes the shared loop revert
+    ///      on a mark older than {maxPriceAge}; only the margin path sets it, so
+    ///      a withdrawal cannot be settled at a price the P&L paths reject
+    ///      (red-team F-1.9) while liquidation keeps its stale-settlement mode.
+    function _recalculateAccount(address trader, bool requireFresh) internal {
+        PerpetualAccounting.recalculate(
+            accounts,
+            userPositions,
+            positions,
+            markPrices,
+            trader,
+            requireFresh ? maxPriceAge : 0,
+            requireFresh
+        );
     }
 
+    /// @dev The withdrawal floor. Two requirements must hold after a
+    ///      withdrawal: the maintenance floor (maintenance margin plus any
+    ///      unrealised loss) and the INITIAL-margin floor, so a trader cannot
+    ///      withdraw the margin that backs their positions and turn a 100x
+    ///      position into a 196x one (red-team F-8.1).
     function _calculatePnL(uint8 side, uint256 size, uint256 entryPrice, uint256 exitPrice)
         internal
         pure
@@ -1423,17 +1480,13 @@ contract PerpetualSettlement is
 
     function _calculateMinimumCollateral(address trader) internal view returns (uint256) {
         PerpetualTypes.Account storage account = accounts[trader];
-        if (account.maintenanceMarginRequired == 0) return 0;
-
-        uint256 minCollateral = account.maintenanceMarginRequired;
+        uint256 minCollateral = account.usedMargin;
+        uint256 maintenanceFloor = account.maintenanceMarginRequired;
         if (account.unrealizedPnL < 0) {
-            minCollateral += uint256(-account.unrealizedPnL);
+            maintenanceFloor += uint256(-account.unrealizedPnL);
         }
+        if (maintenanceFloor > minCollateral) minCollateral = maintenanceFloor;
         return minCollateral;
-    }
-
-    function _calculatePartialLiquidationRatio(uint256 healthFactor) internal pure returns (uint256) {
-        return PerpetualAccounting.partialLiquidationRatio(healthFactor);
     }
 
     // -----------------------------------------------------------------------

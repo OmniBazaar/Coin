@@ -71,6 +71,7 @@ async function deployFixture() {
             await verifier.getAddress(),
             HOUR,
             1000n,
+            admin.address,
         ],
         { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [FORWARDER], initializer: 'initialize' },
     )) as any;
@@ -230,6 +231,7 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
                 await verifier.getAddress(),
                 HOUR,
                 1000n,
+                admin.address,
             ),
         ).to.be.reverted;
     });
@@ -491,7 +493,7 @@ describe('PerpetualSettlement VT-16 (real committee verifier, end-to-end)', func
             [
                 await collateral.getAddress(), admin.address, admin.address,
                 MAINT_BPS, INIT_BPS, MAX_LEVERAGE, admin.address,
-                await verifier.getAddress(), HOUR, 1000n,
+                await verifier.getAddress(), HOUR, 1000n, admin.address,
             ],
             { kind: 'uups', unsafeAllowLinkedLibraries: true, constructorArgs: [FORWARDER], initializer: 'initialize' },
         )) as any;

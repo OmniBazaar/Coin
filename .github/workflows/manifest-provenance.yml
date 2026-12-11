@@ -1,0 +1,83 @@
+name: Manifest provenance
+
+# Fails a pull request that records an address in a deployment manifest without
+# the build it came from (CSW 7, approved 2026-12-10): source commit, solc
+# version, optimizer runs, via-IR, EVM version, metadata bytecodeHash, and the
+# keccak of the deployed runtime code.
+#
+# What is enforced today: every provenance block that exists is well-formed, and
+# the contracts that a manifest-writing script deploys (EscrowV2, the two escrow
+# libraries, OmniArbitration and its implementation, PerpetualSettlementV2) must
+# carry one. Addresses recorded before this gate are listed, name AND address,
+# per manifest in deployments/provenance-baseline.json: an exemption dies when
+# that contract is re-deployed at a new address, and a brand-new contract is
+# never grandfathered. `--require-all` widens the rule to every address in every
+# manifest — green today because the baseline covers the older scripts, and it
+# will fail the moment one of them writes a new address without provenance.
+#
+# No install step: the checker uses only Node builtins (the provenance module
+# loads no third-party package at require time).
+#
+# Run it locally:
+#   node scripts/check-manifest-provenance.cjs                         # mainnet.json
+#   node scripts/check-manifest-provenance.cjs --require-all --verbose  # full rule
+#   node scripts/check-manifest-provenance.cjs --strict                 # ignore baseline
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "deployments/**"
+      - "scripts/lib/provenance.cjs"
+      - "scripts/check-manifest-provenance.cjs"
+      - "scripts/deploy-escrowv2.cjs"
+      - "scripts/finish-escrowv2.cjs"
+      - "scripts/deploy-arbitration-panel.cjs"
+      - "scripts/lib/perps-v2-deploy.cjs"
+      - ".github/workflows/manifest-provenance.yml"
+  pull_request:
+    paths:
+      - "deployments/**"
+      - "scripts/lib/provenance.cjs"
+      - "scripts/check-manifest-provenance.cjs"
+      - "scripts/deploy-escrowv2.cjs"
+      - "scripts/finish-escrowv2.cjs"
+      - "scripts/deploy-arbitration-panel.cjs"
+      - "scripts/lib/perps-v2-deploy.cjs"
+      - ".github/workflows/manifest-provenance.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provenance:
+    name: every deployed address carries its build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Check every manifest that lists contracts
+        run: |
+          set -euo pipefail
+          manifests=$(node -e '
+            const fs = require("fs");
+            const out = [];
+            for (const f of fs.readdirSync("deployments").sort()) {
+              if (!f.endsWith(".json")) continue;
+              try {
+                const doc = JSON.parse(fs.readFileSync("deployments/" + f, "utf8"));
+                if (doc.contracts && typeof doc.contracts === "object") out.push("deployments/" + f);
+              } catch { /* not a manifest */ }
+            }
+            console.log(out.join(" "));
+          ')
+          echo "manifests: $manifests"
+          node scripts/check-manifest-provenance.cjs $manifests
