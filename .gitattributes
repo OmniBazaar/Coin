@@ -23,3 +23,8 @@
 *.gif binary
 *.ico binary
 *.pdf binary
+
+# Patch files are byte-exact fixtures: never normalise their line endings.
+# `contracts/OmniBridge.sol` is stored with CRLF, so its diff context lines are
+# CRLF too — an LF-normalised patch does not `git apply` against it.
+patches/** -text
