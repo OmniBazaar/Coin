@@ -11,7 +11,9 @@ pragma solidity 0.8.24;
 // guardian, plus one case per audit finding: F1 (approvals only arm against a
 // target that is already paused, and execution re-checks), F2 (window anchored
 // on the newest first-approval stamp among the counted approvals, so every
-// counted approver has held for the full window at execution), F3 (approvals
+// counted guardian's FIRST approval in the epoch is at least UNPAUSE_DELAY old at
+// execution; a guardian who revokes and re-approves keeps their original stamp
+// and is counted again on it), F3 (approvals
 // bound to the guardian-set epoch), F4 (timelock allowlist enforced on all five
 // target-calling paths), F6
 // (guardian pointer is probed and a change kills in-flight approvals), F7 (target
@@ -24,7 +26,10 @@ pragma solidity 0.8.24;
 // works when the target's paused() cannot be read), N4 (pause() refuses an
 // already-paused target so a no-op cannot wipe a quorum), N5 (guardian-set no-ops
 // change nothing), N6 (the approval event reports the valid count), N7 (a
-// guardian set must have five members).
+// guardian set must have five members). Third round: the wiring rule is enforced
+// by registerTarget(), a non-canonical paused() word is unreadable rather than a
+// panic, the guardian epoch is read once per call, and a replaced staging is
+// named in the event.
 
 import {PauseController} from "../../contracts/PauseController.sol";
 
@@ -72,6 +77,10 @@ contract SplitRoleTarget {
 
 contract MockGuardians {
     mapping(address => bool) public isGuardian;
+    /// @dev Mirrors EmergencyGuardian.isPausable(): whether this guardian set is
+    ///      itself able to pause a target. registerTarget() reads it to enforce
+    ///      the wiring rule.
+    mapping(address => bool) public isPausable;
     /// @dev Mirrors EmergencyGuardian.guardianCount(): the roster size, so the
     ///      controller's wiring probe can read it.
     uint256 public guardianCount;
@@ -89,6 +98,8 @@ contract MockGuardians {
             unchecked { guardianCount -= 1; }
         }
     }
+
+    function setPausable(address target, bool v) external { isPausable[target] = v; }
 
     function bumpEpoch() external { guardianEpoch++; }
 }
@@ -140,6 +151,45 @@ contract NoMinDelayTimelock {
     function schedule() external pure returns (bool) { return true; }
 }
 
+/// A real-looking target whose paused() answers with a 32-byte word holding the
+/// value 2. The length is right and the value is not — the shape that made
+/// abi.decode(data, (bool)) panic after the length check, which took the
+/// governance recovery path down with it.
+contract NonCanonicalBoolTarget {
+    uint256 public pauseCalls;
+    uint256 public unpauseCalls;
+    function pause() external { pauseCalls++; }
+    function unpause() external { unpauseCalls++; }
+    function paused() external pure returns (uint256) { return 2; }
+}
+
+/// Five members, and no isPausable() getter at all: the older guardian contract
+/// registerTarget() must keep working with.
+contract FiveGuardiansNoPausable {
+    function isGuardian(address a) external pure returns (bool) { return a != address(0); }
+    function guardianEpoch() external pure returns (uint256) { return 0; }
+    function guardianCount() external pure returns (uint256) { return 5; }
+}
+
+/// Five members, and isPausable() present but reverting.
+contract FiveGuardiansRevertingPausable {
+    function isGuardian(address a) external pure returns (bool) { return a != address(0); }
+    function guardianEpoch() external pure returns (uint256) { return 0; }
+    function guardianCount() external pure returns (uint256) { return 5; }
+    function isPausable(address) external pure returns (bool) { revert("not implemented"); }
+}
+
+/// Five members whose guardianEpoch() answers differently on every read, derived
+/// from the remaining gas. It cannot keep a counter: the controller reads it
+/// through a STATICCALL from a view helper, so a storage write would revert
+/// instead of returning a drifting value. Two reads in one transaction therefore
+/// really do disagree, which is the shape the single-read rule defends against.
+contract DriftingEpochGuardians {
+    function isGuardian(address a) external pure returns (bool) { return a != address(0); }
+    function guardianEpoch() external view returns (uint256) { return gasleft(); }
+    function guardianCount() external pure returns (uint256) { return 5; }
+}
+
 contract PauseControllerTest {
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
@@ -164,7 +214,12 @@ contract PauseControllerTest {
         uint256 readyAt,
         uint256 approvalEpoch
     );
-    event GuardianSetStaged(address indexed previousSet, address indexed newSet, uint256 readyAt);
+    event GuardianSetStaged(
+        address indexed previousSet,
+        address indexed newSet,
+        uint256 readyAt,
+        address replacedPendingSet
+    );
 
     function setUp() public {
         timelock = new MockTimelock();
@@ -470,11 +525,43 @@ contract PauseControllerTest {
         require(!target.paused(), "the restart never landed");
     }
 
+    /// The guardian epoch is read once per entry point and that one answer governs
+    /// every record in the call. A guardian contract whose epoch answers
+    /// differently on each read must not make a record written moments earlier
+    /// fail its own filter: before the single-read change the second read
+    /// disagreed, the fresh approval was excluded, and the event reported zero
+    /// valid approvals for a quorum of one.
+    function testDriftingGuardianEpochStillCountsTheFreshApproval() public {
+        DriftingEpochGuardians drift = new DriftingEpochGuardians();
+        PauseController drifting = new PauseController(address(timelock), address(drift));
+        MockTarget driftTarget = new MockTarget();
+        vm.prank(address(timelock)); drifting.registerTarget(address(driftTarget));
+
+        address approver = address(0x3001);
+        vm.prank(approver); drifting.pause(address(driftTarget));
+        require(driftTarget.paused(), "setup wrong");
+
+        // One approval, counted in the same call that writes it.
+        vm.expectEmit(true, true, false, true, address(drifting));
+        emit UnpauseApproved(address(driftTarget), approver, 1, 0, 1);
+        vm.prank(approver); drifting.approveUnpause(address(driftTarget));
+        require(drifting.approvalCount(address(driftTarget)) == 1, "the approval was not stored");
+
+        // A second approval in a second call sees a new epoch value on each of its
+        // reads; it still has to count itself, and it cannot resurrect the first,
+        // whose recorded epoch is a value the guardian will never report again.
+        address second = address(0x3002);
+        vm.expectEmit(true, true, false, true, address(drifting));
+        emit UnpauseApproved(address(driftTarget), second, 1, 0, 1);
+        vm.prank(second); drifting.approveUnpause(address(driftTarget));
+        require(drifting.approvalCount(address(driftTarget)) == 2, "the second approval was not stored");
+    }
+
     // ─────────────────────────────── audit finding F2 ───────────────────────────────
     // The window is anchored on the newest first-approval stamp among the counted
     // approvals. Three staggered approvals therefore become ready one full hour
     // after the LAST of them gave their first approval, at which point every
-    // counted approver has held their approval for at least an hour. The earlier
+    // counted approver's first approval is at least an hour old. The earlier
     // third-newest rule made this set ready at t0+1h, which gave the third
     // approver only forty minutes.
     function testF2WindowAnchorsOnTheNewestFirstApproval() public {
@@ -490,7 +577,7 @@ contract PauseControllerTest {
         uint256 readyAt = t0 + 1 hours + 40 minutes;
         require(controller.unpauseReadyAt(address(target)) == readyAt, "anchor is not the newest first approval");
 
-        // Every counted approver has been in the set for the full hour at ready
+        // Every counted approver's first approval is at least an hour old at ready
         // time: the two older approvals for longer, the newest for exactly an
         // hour. That is the guarantee the third-newest rule gave up.
         require(controller.firstApprovedAt(address(target), g1) == t0, "g1 stamp wrong");
@@ -581,6 +668,46 @@ contract PauseControllerTest {
         vm.warp(t0 + 1 hours + 45 minutes);
         controller.executeUnpause(address(target));
         require(!target.paused(), "not unpaused once the fresh approver had a full hour");
+    }
+
+    /// Griefing case: a guardian counted for the FIRST time in this epoch arrives
+    /// on top of a quorum that is already armed, so the anchor moves to their own
+    /// stamp and a restart that was inside its window is pushed out by up to a
+    /// full hour. It is the reachable cost of the N1 anchor, and it is bounded:
+    /// once per guardian per epoch, because the stamp never moves again.
+    function testF2FreshGuardianRaisesTheAnchorOnAnArmedQuorum() public {
+        uint256 t0 = block.timestamp;
+        vm.prank(g1); controller.pause(address(target));
+
+        // Three approvals, ready at T.
+        vm.prank(g1); controller.approveUnpause(address(target));
+        vm.prank(g2); controller.approveUnpause(address(target));
+        vm.prank(g3); controller.approveUnpause(address(target));
+        require(controller.unpauseReadyAt(address(target)) == t0 + 1 hours, "setup wrong");
+
+        // A fourth guardian who has never approved in this epoch approves at
+        // T+50m, while the quorum above is still inside its challenge window.
+        vm.warp(t0 + 50 minutes);
+        vm.prank(g4); controller.approveUnpause(address(target));
+        require(controller.firstApprovedAt(address(target), g4) == t0 + 50 minutes, "fresh stamp wrong");
+        uint256 readyAt = t0 + 1 hours + 50 minutes;
+        require(
+            controller.unpauseReadyAt(address(target)) == readyAt,
+            "a fresh guardian did not raise the anchor"
+        );
+
+        // At T+1h the three original approvals have sat for a full hour, and the
+        // restart is still refused: the newest first approval is g4's.
+        vm.warp(t0 + 1 hours);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.NotReady.selector, readyAt, t0 + 1 hours)
+        );
+        controller.executeUnpause(address(target));
+        require(target.paused(), "a fresh guardian was executed on inside their own window");
+
+        vm.warp(readyAt);
+        controller.executeUnpause(address(target));
+        require(!target.paused(), "not unpaused once the fourth guardian had a full hour");
     }
 
     /// Every epoch-scoped clear drops the first-approval stamps with the
@@ -693,6 +820,60 @@ contract PauseControllerTest {
         require(controller.approvalCount(address(target)) == 3, "re-approval duplicated in the list");
     }
 
+    // ─────────────────────── audit finding A: the wiring rule ───────────────────────
+    // Approvals are bound to a boolean, not to a pause instance, so the stale-quorum
+    // defence depends on the pause role on a registered target being held only by
+    // this controller. registerTarget() now enforces that from the guardian's own
+    // isPausable() answer instead of relying on the operator reading the header.
+    function testRegisterRefusesATargetTheGuardianCanAlsoPause() public {
+        MockTarget extra = new MockTarget();
+        guardians.setPausable(address(extra), true);
+
+        vm.prank(address(timelock));
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetAlsoGuardianPausable.selector, address(extra))
+        );
+        controller.registerTarget(address(extra));
+        require(!controller.isRegisteredTarget(address(extra)), "a target with two pause paths was registered");
+
+        // The same target is accepted once the guardian gives up its pause path,
+        // which is exactly the wiring the rule asks for.
+        guardians.setPausable(address(extra), false);
+        vm.prank(address(timelock)); controller.registerTarget(address(extra));
+        require(controller.isRegisteredTarget(address(extra)), "a correctly wired target was refused");
+    }
+
+    /// The isPausable() getter is optional: a guardian contract that does not
+    /// implement it, or reverts on it, must not be able to brick the allowlist.
+    function testRegisterAcceptsWhenTheGuardianCannotAnswerIsPausable() public {
+        MockTarget extra = new MockTarget();
+
+        FiveGuardiansNoPausable noGetter = new FiveGuardiansNoPausable();
+        PauseController withoutGetter = new PauseController(address(timelock), address(noGetter));
+        vm.prank(address(timelock)); withoutGetter.registerTarget(address(extra));
+        require(withoutGetter.isRegisteredTarget(address(extra)), "a missing getter blocked registration");
+
+        FiveGuardiansRevertingPausable reverting = new FiveGuardiansRevertingPausable();
+        PauseController withRevertingGetter = new PauseController(address(timelock), address(reverting));
+        MockTarget second = new MockTarget();
+        vm.prank(address(timelock)); withRevertingGetter.registerTarget(address(second));
+        require(
+            withRevertingGetter.isRegisteredTarget(address(second)),
+            "a reverting getter blocked registration"
+        );
+
+        // The control for the two above: the same guardian contract WITH the getter
+        // and the same answer does refuse, so the acceptance is the missing answer,
+        // not a check that never fires.
+        MockTarget third = new MockTarget();
+        guardians.setPausable(address(third), true);
+        vm.prank(address(timelock));
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetAlsoGuardianPausable.selector, address(third))
+        );
+        controller.registerTarget(address(third));
+    }
+
     // ─────────────────────────────── audit finding F4 ───────────────────────────────
     // No target may be touched unless the timelock registered it.
     function testF4AllowlistRejectsUnregisteredOnEveryPath() public {
@@ -785,7 +966,7 @@ contract PauseControllerTest {
 
         uint256 stagedAt = block.timestamp;
         vm.expectEmit(true, true, false, true, address(controller));
-        emit GuardianSetStaged(address(guardians), address(replacement), stagedAt + 7 days);
+        emit GuardianSetStaged(address(guardians), address(replacement), stagedAt + 7 days, address(0));
         vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
 
         // The pending change is visible on chain for the whole delay.
@@ -904,7 +1085,6 @@ contract PauseControllerTest {
         vm.prank(address(timelock)); controller.stageGuardianSet(address(replacement));
         require(controller.pendingGuardianSetStagedAt() == stagedAt, "re-staging reset the delay");
         require(controller.guardianSetReadyAt() == stagedAt + 7 days, "re-staging moved the ready time");
-
         // Cancelling is the other half of the two-step change, and it changes
         // nothing about the pointer or the in-flight quorum.
         vm.prank(address(timelock)); controller.cancelGuardianSet();
@@ -920,6 +1100,24 @@ contract PauseControllerTest {
         vm.prank(address(timelock));
         vm.expectRevert(PauseController.NoGuardianSetStaged.selector);
         controller.cancelGuardianSet();
+    }
+
+    /// Staging a different contract while one is pending does replace it, and the
+    /// event names the staging that was discarded, so a replaced change is visible
+    /// on chain instead of silent. The discarded address is appended, so the three
+    /// original event fields keep their positions.
+    function testN5StageReplacingAPendingSetNamesTheDiscardedOne() public {
+        MockGuardians first = freshGuardianSet();
+        MockGuardians second = freshGuardianSet();
+        uint256 stagedAt = block.timestamp;
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(first));
+
+        vm.expectEmit(true, true, false, true, address(controller));
+        emit GuardianSetStaged(address(guardians), address(second), stagedAt + 7 days, address(first));
+        vm.prank(address(timelock)); controller.stageGuardianSet(address(second));
+
+        require(controller.pendingGuardianSet() == address(second), "the replacement was not staged");
+        require(controller.pendingGuardianSetStagedAt() == stagedAt, "the replacement did not restart the clock");
     }
 
     // ─────────────────────────────── audit finding N3 ───────────────────────────────
@@ -954,10 +1152,43 @@ contract PauseControllerTest {
         require(controller.approvalCount(address(blind)) == 0, "approvals survived a forced unpause");
     }
 
+    /// A target that answers with a non-canonical 32-byte word (2, not 0 or 1) is
+    /// unreadable, not paused and not unpaused. Guardians stay closed with the
+    /// custom error; governance still gets through. Before this, abi.decode of a
+    /// bool panicked on that word after the length check, which took the
+    /// governance recovery path down with it.
+    function testNonCanonicalPausedWordFailsClosedForGuardiansOnly() public {
+        NonCanonicalBoolTarget odd = new NonCanonicalBoolTarget();
+        vm.prank(address(timelock)); controller.registerTarget(address(odd));
+
+        vm.prank(g1);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetStateUnverifiable.selector, address(odd))
+        );
+        controller.pause(address(odd));
+        vm.prank(g1);
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetStateUnverifiable.selector, address(odd))
+        );
+        controller.approveUnpause(address(odd));
+        vm.expectRevert(
+            abi.encodeWithSelector(PauseController.TargetStateUnverifiable.selector, address(odd))
+        );
+        controller.executeUnpause(address(odd));
+        require(odd.pauseCalls() == 0, "a guardian path reached an unreadable target");
+        require(odd.unpauseCalls() == 0, "a guardian path reached an unreadable target");
+
+        // Governance recovery is unconditional in both directions.
+        vm.prank(address(timelock)); controller.forcePause(address(odd));
+        require(odd.pauseCalls() == 1, "governance pause did not reach the target");
+        vm.prank(address(timelock)); controller.forceUnpause(address(odd));
+        require(odd.unpauseCalls() == 1, "governance unpause did not reach the target");
+        require(controller.approvalCount(address(odd)) == 0, "approvals survived a forced unpause");
+    }
+
     /// The lenient governance path still refuses a readable but wrong
     /// post-condition: that is a real signal, not a missing one.
-    function testN3GovernanceStillRefusesAReadableWrongState() public {
-        NoOpTarget noop = new NoOpTarget();
+    function testN3GovernanceStillRefusesAReadableWrongState() public {        NoOpTarget noop = new NoOpTarget();
         vm.prank(address(timelock)); controller.registerTarget(address(noop));
         vm.prank(address(timelock));
         vm.expectRevert(abi.encodeWithSelector(PauseController.TargetStateMismatch.selector, address(noop), false));

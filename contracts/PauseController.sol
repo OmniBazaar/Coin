@@ -20,14 +20,19 @@ pragma solidity 0.8.24;
  * Why the window is measured from each counted guardian's first approval (audit
  * finding N1): the anchor is the NEWEST "first approval in the current approval
  * epoch" among the approvals that still count, and the ready time is that anchor
- * plus UNPAUSE_DELAY. Every counted guardian has therefore held their approval
- * for the whole window by the time execution becomes possible — the guarantee
- * the original rule had — while a guardian who revokes and re-approves cannot
- * push the anchor forward, because the re-approval keeps their original stamp.
- * That combination is what closes N1's one-guardian veto; the intermediate
- * third-newest rule also closed it, but by measuring the age of the quorum
- * instead of the age of each approval, so a fresh approver could be executed on
- * after only the remainder of somebody else's hour.
+ * plus UNPAUSE_DELAY. Stated exactly, the rule at execution is: every counted
+ * guardian's first approval in this epoch is at least UNPAUSE_DELAY old. That is
+ * the whole of it. A guardian who revokes and re-approves keeps their original
+ * stamp, and therefore keeps their original standing: their live approval can be
+ * seconds old when execution lands, and no fresh window is owed to them. What
+ * the anchor does guarantee is that the quorum was first assembled at least
+ * UNPAUSE_DELAY ago and that no counted guardian joined it after the anchor — a
+ * guardian counted for the first time in this epoch moves the anchor to their
+ * own stamp, so the restart waits for them. That combination is what closes N1's
+ * one-guardian veto; the intermediate third-newest rule also closed it, but by
+ * measuring the age of the quorum instead of the age of each stamp, so a fresh
+ * approver could be executed on after only the remainder of somebody else's
+ * hour.
  *
  * The reachable cost, stated plainly: a guardian who is counted for the first
  * time in this epoch moves the anchor to their own stamp, which can delay a
@@ -61,12 +66,14 @@ pragma solidity 0.8.24;
  * idempotent pause() cannot be used to wipe a quorum; that is a narrowing, not a
  * fix.
  *
- * The operational rule that follows from N4: on any target registered here, the
- * pause role must be held only by this contract, never also by
- * EmergencyGuardian. A pause made outside this contract does not reset this
- * contract's approvals, so it can be undone by a quorum collected against an
- * earlier stop with no window at all. registerTarget() repeats the rule at the
- * point where the wiring decision is made.
+ * The rule that follows from N4: on any target registered here, the pause role
+ * must be held only by this contract, never also by EmergencyGuardian. A pause
+ * made outside this contract does not reset this contract's approvals, so it can
+ * be undone by a quorum collected against an earlier stop with no window at all.
+ * registerTarget() enforces the rule where the wiring decision is made: it asks
+ * the guardian contract isPausable(target) and refuses a target the guardian can
+ * also pause. A guardian contract that does not answer that getter is treated as
+ * "not pausable", so an older guardian cannot brick the allowlist.
  *
  * Why approvals carry the guardian-set epoch: a guardian removed and re-added is
  * a different signer for the purposes of this contract. An approval recorded
@@ -102,14 +109,10 @@ pragma solidity 0.8.24;
  * timelock address itself stays immutable.
  *
  * Deliberately dependency-free: no upgradeability, no funds, no token hooks.
- * The only external calls are isGuardian(), guardianCount(), guardianEpoch(),
- * and pause()/unpause()/paused() on a registered target, so the audit surface is
- * this file alone.
+ * The only external calls are isGuardian(), guardianEpoch(), guardianCount(),
+ * isPausable() when a target is registered, and pause()/unpause()/paused() on a
+ * registered target, so the audit surface is this file alone.
  */
-interface IPausableTarget {
-    function pause() external;
-    function unpause() external;
-}
 
 interface IGuardianSet {
     function isGuardian(address account) external view returns (bool);
@@ -121,6 +124,17 @@ interface IGuardianSet {
     /// @dev Probed when the pointer is set, so a contract that cannot report a
     ///      roster size is refused at wiring time instead of being wired.
     function guardianCount() external view returns (uint256);
+
+    /// @dev Whether the guardian contract is itself able to pause this target.
+    ///      Read by registerTarget() to enforce the N4 wiring rule: a target
+    ///      reachable by two pause paths can be re-stopped without this
+    ///      controller's approval epoch advancing, so a quorum collected
+    ///      against an earlier stop would unpause the later one with no
+    ///      challenge window. This getter is OPTIONAL: a guardian contract
+    ///      without it, or one that reverts on it, is read as "not pausable"
+    ///      and registration proceeds, so an older guardian cannot brick the
+    ///      allowlist. Any non-zero word counts as pausable.
+    function isPausable(address target) external view returns (bool);
 }
 
 contract PauseController {
@@ -146,6 +160,14 @@ contract PauseController {
     ///         governance treats the staging call as routine (audit finding N2).
     uint256 public constant GUARDIAN_SET_DELAY = 7 days;
 
+    /// @dev The two target-facing selectors. Kept as constants rather than
+    ///      through an interface object because the target is always called
+    ///      through a low-level call whose success and post-condition are both
+    ///      checked here; declaring an interface this contract never calls
+    ///      through would read as a dependency that does not exist.
+    bytes4 private constant PAUSE_SELECTOR = bytes4(keccak256("pause()"));
+    bytes4 private constant UNPAUSE_SELECTOR = bytes4(keccak256("unpause()"));
+
     /// @notice The timelock that administers this controller. Immutable: the
     ///         administration path must not be movable.
     address public immutable TIMELOCK;
@@ -165,9 +187,8 @@ contract PauseController {
     //      derived on read by unpauseReadyAt(), because a stored copy would go
     //      stale the moment a guardian was removed from the set;
     //   3. per-(target, guardian) approval records: the controller epoch slot,
-    //      the guardian-set epoch, the guardian-pointer generation, the
-    //      timestamp, and the first-approval stamp plus the key it was written
-    //      under;
+    //      the guardian-set epoch, the guardian-pointer generation, and the
+    //      first-approval stamp plus the key it was written under;
     //   4. the approver list and its index, which are always written together;
     //   5. the reentrancy lock, last, because it belongs to no group.
     // Nothing here is append-only-sensitive: this contract has never been
@@ -221,18 +242,15 @@ contract PauseController {
     /// @notice The guardian-pointer generation an approval was recorded under.
     mapping(address => mapping(address => uint256)) public approvedAtSetEpoch;
 
-    /// @dev target => guardian => block timestamp of the approval. This is the
-    ///      individual record; the challenge window is anchored on
-    ///      firstApprovedAt below, not on this field.
-    mapping(address => mapping(address => uint256)) public approvedAt;
-
     /// @dev target => guardian => block timestamp of that guardian's FIRST
     ///      approval in the current approval epoch, under the current guardian
     ///      set. This is the only anchor for the challenge window: the window is
     ///      measured from the newest stamp among the approvals that still count,
-    ///      so every counted guardian has held their approval for the whole
-    ///      window at execution, and a revoke followed by a re-approve inside the
-    ///      same epoch does not move it.
+    ///      so every counted guardian's first approval in this epoch is at least
+    ///      UNPAUSE_DELAY old at execution. A revoke followed by a re-approve
+    ///      inside the same epoch does not move the stamp, so that guardian keeps
+    ///      their original standing — their live approval may be much younger
+    ///      than the window, and no new window is created for them.
     mapping(address => mapping(address => uint256)) public firstApprovedAt;
 
     /// @dev target => guardian => the (approval epoch, guardian epoch,
@@ -301,7 +319,15 @@ contract PauseController {
     /// @param previousSet The guardian contract still in use
     /// @param newSet The guardian contract that will be installed
     /// @param readyAt The earliest timestamp acceptGuardianSet() can succeed
-    event GuardianSetStaged(address indexed previousSet, address indexed newSet, uint256 readyAt);
+    /// @param replacedPendingSet The staging this call discarded, or address(0)
+    ///        when nothing was pending. Appended so the previous three fields
+    ///        keep their positions.
+    event GuardianSetStaged(
+        address indexed previousSet,
+        address indexed newSet,
+        uint256 readyAt,
+        address replacedPendingSet
+    );
     /// @notice A staged guardian contract was discarded before it was accepted.
     /// @param cancelledSet The guardian contract that will not be installed
     event GuardianSetStageCancelled(address indexed cancelledSet);
@@ -334,6 +360,14 @@ contract PauseController {
 
     /// @notice The target is already on the allowlist.
     error TargetAlreadyRegistered(address target);
+
+    /// @notice registerTarget() was called for a target the guardian contract
+    ///         reports as pausable by the guardian itself. Registering it would
+    ///         leave two pause paths on one target, and a stop made by the
+    ///         guardian never advances this controller's approval epoch, so a
+    ///         quorum collected against an earlier stop could lift the later one
+    ///         with no challenge window (audit finding N4).
+    error TargetAlsoGuardianPausable(address target);
 
     /// @notice An approval or an unpause was attempted against a target that is
     ///         not currently stopped. Approvals only arm against a real pause.
@@ -415,7 +449,7 @@ contract PauseController {
         _requireRegisteredContract(target);
         if (_readPaused(target)) revert TargetAlreadyPaused(target);
         _resetApprovals(target);
-        _call(target, IPausableTarget.pause.selector, true);
+        _call(target, PAUSE_SELECTOR, true);
         emit PausedByGuardian(target, msg.sender, approvalEpoch[target]);
     }
 
@@ -426,13 +460,12 @@ contract PauseController {
     ///      approval can only arm against a stop that is already in effect,
     ///      whoever made it. (It does not bind the approval to that particular
     ///      stop; see the N4 note in the contract header.) Stamps the approval
-    ///      with the timestamp, the guardian-set epoch and the guardian-pointer
-    ///      generation. It also stamps, once per epoch, the guardian's FIRST
-    ///      approval: a repeat inside the same epoch leaves that first-approval
-    ///      stamp where it was, so refreshing cannot push the challenge window
-    ///      forward. The challenge window is derived from those stamps at
-    ///      execution and on every unpauseReadyAt() read, so no timer needs
-    ///      re-arming here.
+    ///      with the guardian-set epoch and the guardian-pointer generation. It
+    ///      also stamps, once per epoch, the guardian's FIRST approval: a repeat
+    ///      inside the same epoch leaves that first-approval stamp where it was,
+    ///      so refreshing cannot push the challenge window forward. The challenge
+    ///      window is derived from those stamps at execution and on every
+    ///      unpauseReadyAt() read, so no timer needs re-arming here.
     ///
     ///      The event reports the number of approvals that would actually count,
     ///      recomputed against the live guardian set, not the stored count, so it
@@ -481,9 +514,12 @@ contract PauseController {
 
         approvedAtGuardianEpoch[target][msg.sender] = guardianEpochNow;
         approvedAtSetEpoch[target][msg.sender] = setEpochNow;
-        approvedAt[target][msg.sender] = nowTimestamp;
 
-        (uint256 approvals, uint256 anchor) = _countedApprovals(target);
+        // The guardian epoch read above is passed in rather than read again
+        // inside the count: a guardian contract that answers differently on two
+        // reads in one call would otherwise make the record just written fail its
+        // own filter and report a quorum of zero.
+        (uint256 approvals, uint256 anchor) = _countedApprovals(target, guardianEpochNow);
         uint256 readyAt;
         if (approvals >= UNPAUSE_THRESHOLD) {
             readyAt = anchor + UNPAUSE_DELAY;
@@ -501,7 +537,6 @@ contract PauseController {
         approvedAtEpoch[target][msg.sender] = 0;
         delete approvedAtGuardianEpoch[target][msg.sender];
         delete approvedAtSetEpoch[target][msg.sender];
-        delete approvedAt[target][msg.sender];
         _removeApprover(target, msg.sender);
         uint256 approvals = approvalCount[target] - 1;
         approvalCount[target] = approvals;
@@ -516,14 +551,16 @@ contract PauseController {
     ///      current guardian-set epochs here, so a signer removed after approving
     ///      cannot contribute, and the window is measured from the newest
     ///      first-approval stamp among the approvals that survive those checks
-    ///      (audit finding N1). The target must still report paused() == true: if
-    ///      another pause path was undone in the meantime there is nothing to
-    ///      restart, and consuming the approvals would only discard a quorum.
+    ///      (audit finding N1). The guardian epoch is read once here and used for
+    ///      every record in the same call, so one answer governs the whole check.
+    ///      The target must still report paused() == true: if another pause path
+    ///      was undone in the meantime there is nothing to restart, and consuming
+    ///      the approvals would only discard a quorum.
     function executeUnpause(address target) external nonReentrant {
         _requireRegisteredContract(target);
         _requirePausedNow(target);
 
-        (uint256 valid, uint256 anchor) = _countedApprovals(target);
+        (uint256 valid, uint256 anchor) = _countedApprovals(target, GUARDIANS.guardianEpoch());
         if (valid < UNPAUSE_THRESHOLD) revert BelowThreshold(valid, UNPAUSE_THRESHOLD);
 
         // solhint-disable-next-line not-rely-on-time
@@ -536,7 +573,7 @@ contract PauseController {
         _resetApprovals(target);
         uint256 slot = approvalEpoch[target];
 
-        _call(target, IPausableTarget.unpause.selector, false);
+        _call(target, UNPAUSE_SELECTOR, false);
         emit UnpausedByGuardians(target, valid, slot);
     }
 
@@ -550,7 +587,7 @@ contract PauseController {
     function forcePause(address target) external onlyTimelock nonReentrant {
         _requireRegisteredContract(target);
         _resetApprovals(target);
-        _callGovernance(target, IPausableTarget.pause.selector, true);
+        _callGovernance(target, PAUSE_SELECTOR, true);
         emit ForcedPause(target, msg.sender, approvalEpoch[target]);
     }
 
@@ -584,7 +621,7 @@ contract PauseController {
     function forceUnpause(address target) external onlyTimelock nonReentrant {
         _requireRegisteredContract(target);
         _resetApprovals(target);
-        _callGovernance(target, IPausableTarget.unpause.selector, false);
+        _callGovernance(target, UNPAUSE_SELECTOR, false);
         emit ForcedUnpause(target, msg.sender, approvalEpoch[target]);
     }
 
@@ -601,18 +638,32 @@ contract PauseController {
     ///      address out of the list; the timelock registers a target after it is
     ///      deployed and has granted this controller its pause role.
     ///
-    ///      WIRING RULE (audit finding N4). Grant the pause role on this target to
-    ///      this controller and to nobody else — in particular do not also leave
-    ///      it with EmergencyGuardian. A pause made outside this contract never
-    ///      reaches this contract's approval epoch, so a quorum collected against
-    ///      an earlier stop survives it and can unpause the later stop with no
-    ///      challenge window. Approvals are bound to a boolean, not to a pause
-    ///      instance, and only the wiring rule bounds that.
+    ///      WIRING RULE (audit finding N4), ENFORCED HERE. Grant the pause role on
+    ///      this target to this controller and to nobody else — in particular do
+    ///      not also leave it with EmergencyGuardian. A pause made outside this
+    ///      contract never reaches this contract's approval epoch, so a quorum
+    ///      collected against an earlier stop survives it and can unpause the
+    ///      later stop with no challenge window. Approvals are bound to a boolean,
+    ///      not to a pause instance, and only the wiring bounds that.
+    ///
+    ///      So registration asks the guardian contract isPausable(target) and
+    ///      reverts TargetAlsoGuardianPausable when it says the guardian can stop
+    ///      this target too. That getter is optional: when the call fails or
+    ///      returns fewer than 32 bytes — an older guardian contract that does not
+    ///      implement it — the answer is read as "not pausable" and registration
+    ///      proceeds, because a missing getter must never brick the allowlist. A
+    ///      word other than 0 or 1 is read as pausable, which is the conservative
+    ///      direction: refuse the wiring rather than guess. The getter is the
+    ///      guardian's own registry, which is the only on-chain signal for this
+    ///      rule: a target the guardian has registered but has not been granted
+    ///      the pause role on is refused as well, and the fix is one
+    ///      deregisterPausable() call on the guardian first.
     /// @param target Contract address to allow
     function registerTarget(address target) external onlyTimelock nonReentrant {
         if (target == address(0)) revert ZeroAddress();
         if (target.code.length == 0) revert NotAContract(target);
         if (isRegisteredTarget[target]) revert TargetAlreadyRegistered(target);
+        if (_guardianReportsPausable(target)) revert TargetAlsoGuardianPausable(target);
         isRegisteredTarget[target] = true;
         emit TargetRegistered(target);
     }
@@ -647,7 +698,9 @@ contract PauseController {
     ///      Two no-ops return early without touching storage, so neither can
     ///      disturb a pending change or reset the delay: staging the contract
     ///      already in use, and staging the contract already pending (audit
-    ///      finding N5).
+    ///      finding N5). Staging a DIFFERENT contract while one is pending does
+    ///      replace it, and the event names the staging that was discarded so a
+    ///      replaced change is visible instead of silent.
     /// @param guardianSet The guardian contract to install after the delay
     function stageGuardianSet(address guardianSet) external onlyTimelock nonReentrant {
         if (guardianSet == address(0)) revert ZeroAddress();
@@ -657,9 +710,10 @@ contract PauseController {
 
         // solhint-disable-next-line not-rely-on-time
         uint256 stagedAt = block.timestamp;
+        address replaced = pendingGuardianSet;
         pendingGuardianSet = guardianSet;
         pendingGuardianSetStagedAt = stagedAt;
-        emit GuardianSetStaged(address(GUARDIANS), guardianSet, stagedAt + GUARDIAN_SET_DELAY);
+        emit GuardianSetStaged(address(GUARDIANS), guardianSet, stagedAt + GUARDIAN_SET_DELAY, replaced);
     }
 
     /// @notice Install the staged guardian contract once GUARDIAN_SET_DELAY has
@@ -718,7 +772,7 @@ contract PauseController {
 
     /// @notice Approvals that would count if execution were attempted now.
     function validApprovalsFor(address target) external view returns (uint256 valid) {
-        (valid, ) = _countedApprovals(target);
+        (valid, ) = _countedApprovals(target, GUARDIANS.guardianEpoch());
     }
 
     /// @notice Whether a guardian has approved in the current epoch under the
@@ -736,10 +790,13 @@ contract PauseController {
     ///      epochs on every read, so a removed guardian cannot hold up a restart
     ///      and there is no stored copy to go stale. The timestamp returned is the
     ///      newest first-approval stamp among the counted approvals plus
-    ///      UNPAUSE_DELAY (audit finding N1), so every counted guardian has held
-    ///      their approval for the whole window at that timestamp.
+    ///      UNPAUSE_DELAY (audit finding N1), so at that timestamp every counted
+    ///      guardian's first approval in this epoch is at least UNPAUSE_DELAY old.
+    ///      A guardian who revoked and re-approved inside the epoch is counted
+    ///      again on their original stamp, so their live approval may be younger
+    ///      than the window; the header states that rule in full.
     function unpauseReadyAt(address target) external view returns (uint256) {
-        (uint256 valid, uint256 anchor) = _countedApprovals(target);
+        (uint256 valid, uint256 anchor) = _countedApprovals(target, GUARDIANS.guardianEpoch());
         if (valid < UNPAUSE_THRESHOLD) return 0;
         return anchor + UNPAUSE_DELAY;
     }
@@ -760,9 +817,12 @@ contract PauseController {
     ///      and return the NEWEST first-approval stamp among them, which is the
     ///      anchor the challenge window is measured from (audit finding N1).
     ///
-    ///      Every counted approver therefore holds an approval that is at least
-    ///      UNPAUSE_DELAY old at ready time: the anchor is the newest stamp in
-    ///      the counted set, so no stamp is later than it. A single guardian
+    ///      Every counted approver's FIRST approval in this epoch is therefore at
+    ///      least UNPAUSE_DELAY old at ready time: the anchor is the newest stamp
+    ///      in the counted set, so no stamp is later than it. That is the exact
+    ///      rule — a guardian who revoked and re-approved inside the epoch is
+    ///      counted on their original stamp, so their live approval can be younger
+    ///      than the window, and they are not owed a new one. A single guardian
     ///      refreshing its own approval cannot move the anchor, because the
     ///      refresh does not move that guardian's first-approval stamp; only a
     ///      guardian counted for the first time in this epoch can raise it, and
@@ -774,9 +834,16 @@ contract PauseController {
     ///      and guardian-set epoch, and those same three values are the key the
     ///      stamp is written under, so any change to them rewrites the stamp on
     ///      that guardian's next approval.
-    function _countedApprovals(address target) private view returns (uint256 valid, uint256 anchor) {
+    ///
+    ///      guardianEpochNow is passed in rather than read here: the caller reads
+    ///      it once, so a guardian contract that answered differently on two reads
+    ///      in one transaction cannot make a record written moments earlier fail
+    ///      its own filter.
+    function _countedApprovals(
+        address target,
+        uint256 guardianEpochNow
+    ) private view returns (uint256 valid, uint256 anchor) {
         uint256 slot = approvalEpoch[target] + 1;
-        uint256 guardianEpochNow = GUARDIANS.guardianEpoch();
         uint256 setEpochNow = guardianSetEpoch;
         address[] storage list = _approvers[target];
         for (uint256 i = 0; i < list.length; ++i) {
@@ -869,13 +936,20 @@ contract PauseController {
         if (!_readPaused(target)) revert TargetNotPaused(target);
     }
 
-    /// @dev Read paused() and require the target to answer with a 32-byte word. A
-    ///      target that cannot answer is unverifiable, not "not paused".
+    /// @dev Read paused() and require the target to answer with a canonical
+    ///      32-byte boolean word. A target that cannot answer, or that answers with
+    ///      anything other than 0 or 1, is unverifiable — not "not paused".
+    ///
+    ///      The word is decoded as a uint256 on purpose: abi.decode of a bool
+    ///      panics on any word above 1, and a panic is neither a useful signal nor
+    ///      the custom error governance recovery is built to tolerate.
     function _readPaused(address target) private view returns (bool) {
         // solhint-disable-next-line avoid-low-level-calls
         (bool hasView, bytes memory data) = target.staticcall(abi.encodeWithSignature("paused()"));
         if (!hasView || data.length < 32) revert TargetStateUnverifiable(target);
-        return abi.decode(data, (bool));
+        uint256 word = abi.decode(data, (uint256));
+        if (word > 1) revert TargetStateUnverifiable(target);
+        return word == 1;
     }
 
     /// @dev Call the target and require the post-condition to be verifiable and
@@ -902,7 +976,11 @@ contract PauseController {
 
     /// @dev Shared body of the two forms above. `tolerateUnverifiable` decides what
     ///      an unreadable paused() means: a refusal (guardian paths) or a pass
-    ///      (governance paths).
+    ///      (governance paths). "Unreadable" covers both a failed call and a
+    ///      non-canonical word: the return data is decoded as a uint256 and only 0
+    ///      and 1 are accepted, because abi.decode of a bool panics on anything
+    ///      else and a panic here would revert the governance recovery path that
+    ///      the tolerance exists to guarantee.
     function _callTarget(
         address target,
         bytes4 selector,
@@ -919,8 +997,37 @@ contract PauseController {
             if (tolerateUnverifiable) return;
             revert TargetStateUnverifiable(target);
         }
-        bool pausedNow = abi.decode(data, (bool));
+        uint256 word = abi.decode(data, (uint256));
+        if (word > 1) {
+            // A non-canonical word means the answer cannot be read: the same
+            // treatment as a failed read, so governance still proceeds.
+            if (tolerateUnverifiable) return;
+            revert TargetStateUnverifiable(target);
+        }
+        bool pausedNow = word == 1;
         if (pausedNow != expectPaused) revert TargetStateMismatch(target, pausedNow);
+    }
+
+    /// @dev Does the guardian contract also hold a pause path on this target?
+    ///
+    ///      This backs the wiring rule at the only point where the decision is
+    ///      made. The getter is optional by contract: a guardian contract that
+    ///      does not implement isPausable(address) answers with empty data, and
+    ///      one that reverts on it answers with nothing usable, so both are read
+    ///      as "not pausable" and registration proceeds. Making the getter
+    ///      mandatory would let an older guardian brick the allowlist, which is a
+    ///      worse failure than the one this check narrows.
+    ///
+    ///      The word is decoded as a uint256 because a bool decode panics on a
+    ///      non-canonical answer; anything other than 0 counts as pausable, which
+    ///      is the safe direction — refuse the wiring rather than guess.
+    function _guardianReportsPausable(address target) private view returns (bool) {
+        // solhint-disable-next-line avoid-low-level-calls
+        (bool answered, bytes memory data) = address(GUARDIANS).staticcall(
+            abi.encodeWithSignature("isPausable(address)", target)
+        );
+        if (!answered || data.length < 32) return false;
+        return abi.decode(data, (uint256)) != 0;
     }
 
     /// @dev Probe a guardian contract before this controller depends on it. The
@@ -931,7 +1038,8 @@ contract PauseController {
     ///      guardian contract's own floor (audit finding N7: a three-member set
     ///      passes a threshold check and then needs every member present for a
     ///      restart), and guardianEpoch() must answer because every approval is
-    ///      stamped with it.
+    ///      stamped with it. isPausable() is deliberately NOT probed here: it is
+    ///      read only by registerTarget, where a missing getter is tolerated.
     function _probeGuardianSet(address guardianSet) private view {
         (bool probed, bytes memory probeData) = guardianSet.staticcall(
             abi.encodeWithSignature("isGuardian(address)", address(0))
