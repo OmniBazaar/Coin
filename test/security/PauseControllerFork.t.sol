@@ -5,7 +5,9 @@ pragma solidity 0.8.24;
 //   forge test --fork-url https://rpc.omnicoin.net
 // Proves on real contracts, not mocks: one guardian pauses the reward manager,
 // three approvals plus the one-hour window restore it, and the treasury stops but
-// cannot be restarted because its unpause requires the default admin.
+// cannot be restarted because its unpause requires the default admin. Every
+// target is registered on the controller's allowlist first, because that is the
+// only way it can act on one.
 
 import {PauseController} from "../../contracts/PauseController.sol";
 
@@ -13,6 +15,7 @@ interface Vm {
     function prank(address) external;
     function warp(uint256) external;
     function expectRevert() external;
+    function expectRevert(bytes calldata) external;
 }
 
 interface IPaused {
@@ -39,6 +42,10 @@ contract ForkRehearsal {
 
     function setUp() public {
         controller = new PauseController(TIMELOCK, GUARDIAN);
+        // Audit finding F4: the controller may only act on registered targets.
+        vm.prank(TIMELOCK); controller.registerTarget(REPOINTED_REWARD_MANAGER);
+        vm.prank(TIMELOCK); controller.registerTarget(TREASURY_V2);
+        vm.prank(TIMELOCK); controller.registerTarget(POL_MANAGER);
     }
 
     function grant(address target, bytes32 role, address who) internal {
@@ -94,5 +101,21 @@ contract ForkRehearsal {
         vm.prank(address(0xBAD));
         vm.expectRevert();
         controller.pause(REPOINTED_REWARD_MANAGER);
+    }
+
+    /// Audit finding F1 on live state: approvals cannot be banked against a
+    /// running target, so a pause made through EmergencyGuardian cannot be undone
+    /// by a quorum collected before it.
+    function testApproveRequiresLivePauseOnFork() public {
+        require(!IPaused(REPOINTED_REWARD_MANAGER).paused(), "should start unpaused");
+        vm.prank(MARKETING);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PauseController.TargetNotPaused.selector,
+                REPOINTED_REWARD_MANAGER
+            )
+        );
+        controller.approveUnpause(REPOINTED_REWARD_MANAGER);
+        require(controller.approvalsFor(REPOINTED_REWARD_MANAGER) == 0, "approval armed while running");
     }
 }
