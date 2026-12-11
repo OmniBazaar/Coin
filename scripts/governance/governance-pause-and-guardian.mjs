@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 /**
- * Governance batch: make the replacement guardian able to pause, and shorten the
- * delay on the primary timelock from 48 hours to 12.
+ * Governance batch: make the replacement guardian able to pause, and retire the old
+ * guardian's pause roles.
  *
- * Actions, in order:
- *   1        primary timelock      updateDelay(43200)
- *   2-4      treasury V2, treasury V1, POL manager   grant GUARDIAN_ROLE -> new guardian
- *   5        reward manager        grant PAUSER_ROLE -> new guardian
- *   6-8      the same three        revoke GUARDIAN_ROLE from the OLD guardian
- *   9-12     new guardian          registerPausable(target) for all four
+ * Actions, in order — 8 total, and this header used to promise 12. It no longer
+ * mentions shortening the timelock delay, because it never did: a `updateDelay`
+ * call cannot go below the contract's `ROUTINE_DELAY` constant, so the call was
+ * dropped from the calldata while the description kept promising it. The
+ * description on chain is now the only thing a future reader trusts, so it must
+ * match the calldata exactly.
+ *
+ *   1-3      treasury V2, POL manager, reward manager   grant the pause role -> new guardian
+ *   4-5      treasury V2, POL manager                   revoke the pause role from the OLD guardian
+ *              (treasury V1 is read for logging only and is not touched: it is superseded by V2)
+ *   6-8      treasury V2, POL manager, reward manager   registerPausable(target)
  *
  * The order is deliberate: the new grant lands before the old one is revoked, so
  * there is never a window with no stop, and registration happens after the grants
@@ -49,8 +54,9 @@ const SUPPORT_FOR = 1;
 
 const DESCRIPTION =
   "PAUSE-1: make the replacement EmergencyGuardian able to pause, retire the old " +
-  "guardian's pause roles, register the four pausable targets, and reduce the " +
-  "primary timelock delay from 48 hours to 12 hours. No value moves.";
+  "guardian's pause roles on the treasury V2 and the POL manager, and register three " +
+  "pausable targets (treasury V2, POL manager, reward manager). Eight actions, no " +
+  "timelock delay change, no value moves.";
 
 const STATE_FILE = path.join(__dirname, "..", "..", "deployments", "emergency-guardian.json");
 
