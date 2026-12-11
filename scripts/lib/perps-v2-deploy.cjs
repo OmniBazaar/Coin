@@ -60,6 +60,8 @@ const LIVE_ABI = [
   "function committeeVerifier() view returns (address)",
   "function liquidationChallengeWindow() view returns (uint256)",
   "function liquidatorBondBps() view returns (uint256)",
+  "function maxPriceAge() view returns (uint256)",
+  "function maxPriceDeviationBps() view returns (uint256)",
   "function getMarketCount() view returns (uint256)",
   "function marketList(uint256) view returns (bytes32)",
   "function markets(bytes32) view returns (string name, address token, uint256 maintenanceMarginBps, uint256 initialMarginBps, uint256 takerFeeBps, uint256 makerFeeBps, uint256 maxLeverage, uint256 maxPositionSize, bool active)",
@@ -99,10 +101,107 @@ const NEW_ABI = [
   "function totalBondEscrowed() view returns (uint256)",
   "function totalOpenInterest() view returns (uint256)",
   "function coverageRatioBps() view returns (uint256)",
+  "function getInsuranceFund() view returns (tuple(uint256 balance,uint256 totalContributions,uint256 totalPayouts,uint256 shortfallsCovered,uint256 totalProfitCapped))",
+  "function maxPriceAge() view returns (uint256)",
+  "function maxPriceDeviationBps() view returns (uint256)",
 ];
 
 function fail(message) {
   throw new Error(message);
+}
+
+/** Contract bounds for the two oracle parameters (PerpetualSettlement). */
+const MIN_DEVIATION_BPS = 100;
+const MAX_DEVIATION_BPS = 2000;
+/** Per-market taker fee ceiling (`MAX_FEE_BPS` in the contract). */
+const MAX_FEE_BPS = 1000;
+/**
+ * Default assumption for the largest gap the fund must survive before an
+ * operator can respond: 20% of notional. The fund-coverage check at configure
+ * time is `fund >= maxGapBps/10000 * sum(maxOpenInterest)`.
+ */
+const DEFAULT_MAX_GAP_BPS = 2000;
+
+/**
+ * Parse a bps override from a CLI string. Returns null when unset.
+ * @param value - Raw flag value.
+ * @param label - Flag name for the error.
+ * @param min - Inclusive lower bound.
+ * @param max - Inclusive upper bound.
+ * @returns The integer, or null.
+ */
+function parseBps(value, label, min, max) {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    fail(`${label} must be an integer between ${min} and ${max}, got ${value}`);
+  }
+  return n;
+}
+
+/**
+ * Parse a raw token amount (wei, 18 decimals) from a CLI string.
+ * @param value - Raw flag value.
+ * @param label - Flag name for the error.
+ * @returns The positive BigInt, or null.
+ */
+function parseAmount(value, label) {
+  if (value === undefined || value === null || value === "") return null;
+  let n;
+  try {
+    n = BigInt(value);
+  } catch {
+    fail(`${label} must be a whole number of base units (wei), got ${value}`);
+  }
+  if (n <= 0n) fail(`${label} must be greater than zero`);
+  return n;
+}
+
+/**
+ * The economic guard behind the T1 recommendation (2026-12-12).
+ *
+ * A trader can open immediately before an accepted mark update and close
+ * immediately after it. The risk-free move is at most `maxDeviationBps` of
+ * notional, and the round trip costs `2 * takerFeeBps`. If the fee does not
+ * cover the step, the trade is profitable before gas. This is a pure function
+ * so the deploy tests can exercise it without a chain.
+ * @param fees - Per-market `{ label, feeBps }`.
+ * @param maxDeviationBps - The effective per-step deviation bound.
+ * @param allow - Explicit override for a deliberate exposure.
+ * @returns `{ ok, requiredFeeBps, unsafe, atBreakEven, message }`.
+ */
+function frontrunGuard({ fees, maxDeviationBps, allow }) {
+  const requiredFeeBps = Math.ceil(maxDeviationBps / 2);
+  const unsafe = fees.filter((f) => f.feeBps * 2 < maxDeviationBps);
+  const atBreakEven = fees.filter((f) => f.feeBps * 2 === maxDeviationBps);
+  const detail = fees
+    .map((f) => `${f.label}: fee ${f.feeBps} bps, round trip ${f.feeBps * 2} bps`)
+    .join("; ");
+  if (unsafe.length > 0 && !allow) {
+    return {
+      ok: false,
+      requiredFeeBps,
+      unsafe,
+      atBreakEven,
+      message:
+        `front-run guard: the one-step move is ${maxDeviationBps} bps but ` +
+        `${detail}. A trader can open before an update and close after it for ` +
+        `a risk-free ${maxDeviationBps - unsafe[0].feeBps * 2} bps of notional. ` +
+        `Set a taker fee of at least ${requiredFeeBps} bps (the plan recommends ` +
+        `${requiredFeeBps + 5}) or pass --allow-frontrun-exposure deliberately.`,
+    };
+  }
+  return {
+    ok: true,
+    requiredFeeBps,
+    unsafe,
+    atBreakEven,
+    message:
+      atBreakEven.length > 0
+        ? `front-run guard: at break-even (${detail}); gas makes it negative, ` +
+          `but the plan recommends ${requiredFeeBps + 5} bps for a strict margin.`
+        : undefined,
+  };
 }
 
 /**
@@ -143,6 +242,8 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
     committeeVerifier: await live.committeeVerifier(),
     liquidationChallengeWindow: await live.liquidationChallengeWindow(),
     liquidatorBondBps: await live.liquidatorBondBps(),
+    maxPriceAge: await live.maxPriceAge(),
+    maxPriceDeviationBps: await live.maxPriceDeviationBps(),
   };
 
   if (params.committeeVerifier.toLowerCase() !== integration.perpsCommitteeVerifier.toLowerCase()) {
@@ -179,7 +280,11 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
 /**
  * Assemble everything a deploy needs. Pure reads; no transaction is built.
  */
-async function buildPlan(ethers, { provider, pauser, unpauser, admin, opsAdmin, initialPrice, artifact }) {
+async function buildPlan(ethers, {
+  provider, pauser, unpauser, admin, opsAdmin, initialPrice, artifact,
+  takerFeeBps, maxDeviationBps, maxGapBps, allowFrontrunExposure,
+  maxOpenInterest, maxAccountNotional,
+}) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
 
@@ -230,6 +335,41 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, opsAdmin, 
   if (opsAdminAddress === ethers.ZeroAddress) fail("ops admin must not be the zero address");
 
   const live = await readLiveParams(ethers, provider, liveProxy, integration);
+
+  // T1 (approved 2026-12-12): the deploy carries the economics that make the
+  // oracle-lag front-run unprofitable. The fee override applies to every
+  // market; the deviation override is applied by the --configure step through
+  // setOracleParams. The guard refuses a combination where the round-trip fee
+  // does not cover one maximum step.
+  const feeOverride = parseBps(takerFeeBps, "--taker-fee-bps", 0, MAX_FEE_BPS);
+  const deviationOverride = parseBps(
+    maxDeviationBps, "--max-deviation-bps", MIN_DEVIATION_BPS, MAX_DEVIATION_BPS,
+  );
+  const gapBps = parseBps(maxGapBps, "--max-gap-bps", 1, 10000) ?? DEFAULT_MAX_GAP_BPS;
+  if (feeOverride !== null) {
+    for (const m of live.markets) m.takerFeeBps = feeOverride;
+  }
+  // F (T1): size the book to the fund, not the other way around. The live
+  // per-position cap is a placeholder; these overrides let the operator set a
+  // market cap that the fund can actually cover.
+  const oiOverride = parseAmount(maxOpenInterest, "--max-open-interest");
+  const accountOverride = parseAmount(maxAccountNotional, "--max-account-notional");
+  if (oiOverride !== null) {
+    for (const m of live.markets) m.maxOpenInterest = oiOverride;
+  }
+  if (accountOverride !== null) {
+    for (const m of live.markets) m.maxAccountNotional = accountOverride;
+  }
+  if (accountOverride !== null && oiOverride !== null && accountOverride > oiOverride) {
+    fail("--max-account-notional must not exceed --max-open-interest");
+  }
+  const effectiveDeviationBps = deviationOverride ?? Number(live.maxPriceDeviationBps);
+  const fees = live.markets.map((m) => ({ label: m.name, feeBps: Number(m.takerFeeBps) }));
+  const guard = frontrunGuard({
+    fees, maxDeviationBps: effectiveDeviationBps, allow: allowFrontrunExposure,
+  });
+  if (!guard.ok) fail(guard.message);
+  if (guard.message) console.warn(`WARNING: ${guard.message}`);
 
   // initialize() enforces these bounds; checking them here avoids burning the
   // library + implementation deployments before the proxy tx reverts.
@@ -285,6 +425,13 @@ async function buildPlan(ethers, { provider, pauser, unpauser, admin, opsAdmin, 
     admin: adminAddress, pauser: pauserAddress, unpauser: unpauserAddress,
     opsAdmin: opsAdminAddress,
     initArgs, size, artifact, initialPrice: anchor,
+    takerFeeBps: feeOverride,
+    maxDeviationBps: deviationOverride,
+    effectiveDeviationBps,
+    maxGapBps: gapBps,
+    maxOpenInterest: oiOverride,
+    maxAccountNotional: accountOverride,
+    frontrunGuard: guard,
   };
 }
 
@@ -433,6 +580,19 @@ async function deploy({ ethers, provider, signer }, plan, { record }) {
 
 /** The calls the ADMIN must make next. With admin = deployer these are direct. */
 function printFollowUps(plan) {
+  const totalMaxOi = plan.live.markets.reduce(
+    (sum, m) => sum + BigInt(m.maxOpenInterest), 0n,
+  );
+  const requiredFund = (totalMaxOi * BigInt(plan.maxGapBps)) / 10_000n;
+  console.log(`\n-- T1 economics (approved 2026-12-12) --`);
+  console.log(
+    `   taker fee ${plan.takerFeeBps === null ? "(copied from the live market)" : `${plan.takerFeeBps} bps`}; ` +
+      `deviation ${plan.effectiveDeviationBps} bps; max gap ${plan.maxGapBps} bps`,
+  );
+  console.log(
+    `   required insurance fund >= ${requiredFund} ` +
+      `(${plan.maxGapBps} bps of ${totalMaxOi} allowed open interest)`,
+  );
   console.log(`\n-- wiring calls, made by the admin (${plan.admin}) --`);
   for (const m of plan.live.markets) {
     console.log(
@@ -472,6 +632,38 @@ async function configure({ ethers, proxyAddress, signer, plan, oracle, liquidato
     console.log(`  ${label}: tx ${receipt.hash}`);
     sent.push(receipt.hash);
   };
+
+  // F (T1, approved 2026-12-12): do not activate a market unless the fund can
+  // absorb the assumed maximum gap against the full allowed open interest.
+  // This is the check that stops a one-sided book from being opened against a
+  // fund that one move would exhaust.
+  const maxOpenInterest = plan.live.markets.reduce(
+    (sum, m) => sum + BigInt(m.maxOpenInterest), 0n,
+  );
+  const requiredFund = (maxOpenInterest * BigInt(plan.maxGapBps)) / 10_000n;
+  const fund = await c.getInsuranceFund();
+  if (fund.balance < requiredFund) {
+    fail(
+      `insurance fund ${fund.balance} is below the ${requiredFund} required for a ` +
+        `${plan.maxGapBps} bps gap against the allowed open interest ${maxOpenInterest}. ` +
+        `Deposit ${requiredFund - fund.balance} with depositInsurance() first; ` +
+        `the market stays inactive until the fund is sized.`,
+    );
+  }
+  console.log(
+    `  fund check: ${fund.balance} >= ${requiredFund} ` +
+      `(max gap ${plan.maxGapBps} bps of ${maxOpenInterest})`,
+  );
+
+  // E (T1): the approved deviation bound. initialize() starts at 500 bps; this
+  // is the one call that moves it to the configured value.
+  if (plan.maxDeviationBps !== null) {
+    const age = await c.maxPriceAge();
+    await send(
+      `setOracleParams(${age}, ${plan.effectiveDeviationBps})`,
+      c.setOracleParams(age, plan.effectiveDeviationBps),
+    );
+  }
 
   for (const m of plan.live.markets) {
     await send(
@@ -533,4 +725,11 @@ module.exports = {
   printFollowUps,
   checkAddress,
   fail,
+  frontrunGuard,
+  parseBps,
+  parseAmount,
+  MIN_DEVIATION_BPS,
+  MAX_DEVIATION_BPS,
+  MAX_FEE_BPS,
+  DEFAULT_MAX_GAP_BPS,
 };

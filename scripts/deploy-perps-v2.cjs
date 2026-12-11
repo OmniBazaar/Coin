@@ -45,11 +45,26 @@
  *     modified;
  *   - refuses if the implementation exceeds the 24,576-byte EIP-170 limit.
  *
+ * T1 ECONOMICS (approved 2026-12-12)
+ *   - `--taker-fee-bps <n>` overrides every market's taker fee (0..1000).
+ *   - `--max-deviation-bps <n>` sets the submit deviation via setOracleParams
+ *     during `--configure` (100..2000).
+ *   - `--max-gap-bps <n>` is the largest gap the fund must survive (default
+ *     2000 = 20%); `--configure` refuses to activate unless
+ *     `insuranceFund.balance >= maxGapBps/10000 * sum(maxOpenInterest)`.
+ *   - `--max-open-interest <wei>` and `--max-account-notional <wei>` replace
+ *     the live per-position placeholder caps, so the book can be sized to the
+ *     fund (`OI <= fund * 10000 / maxGapBps`).
+ *   - the deploy refuses a fee whose round trip (`2 * fee`) is below the
+ *     deviation, because that leaves a risk-free one-step front-run. Pass
+ *     `--allow-frontrun-exposure` only to record a deliberate exception.
+ *
  * USAGE (plain node, because Hardhat 2's `run` task rejects script flags):
  *
  *   # dry run — reads only, needs no key
  *   node scripts/deploy-perps-v2.cjs --network mainnet \
- *     --pauser 0xe33c9718…85Ee --unpauser 0x<ops-safe> [--initial-price 0x<median>]
+ *     --pauser 0xe33c9718…85Ee --unpauser 0x<ops-safe> \
+ *     --taker-fee-bps 55 --max-deviation-bps 100 [--initial-price 0x<median>]
  *
  *   # broadcast (the script discovers the successor key by derived address;
  *   # --key-folder defaults to C:\Users\rickc\ob-keys on Windows)
@@ -153,6 +168,12 @@ async function main() {
   const initialPriceArg = arg("--initial-price");
   const configureOnly = process.argv.includes("--configure");
   const proxyArg = arg("--proxy");
+  const takerFeeArg = arg("--taker-fee-bps");
+  const deviationArg = arg("--max-deviation-bps");
+  const maxGapArg = arg("--max-gap-bps");
+  const maxOpenInterestArg = arg("--max-open-interest");
+  const maxAccountNotionalArg = arg("--max-account-notional");
+  const allowFrontrunExposure = process.argv.includes("--allow-frontrun-exposure");
 
   // Diagnostic: prove the key folder contains a file that derives the signer,
   // without touching the chain or requiring the deploy arguments.
@@ -208,6 +229,12 @@ async function main() {
     opsAdmin: opsAdminArg,
     initialPrice: initialPriceArg,
     artifact,
+    takerFeeBps: takerFeeArg,
+    maxDeviationBps: deviationArg,
+    maxGapBps: maxGapArg,
+    maxOpenInterest: maxOpenInterestArg,
+    maxAccountNotional: maxAccountNotionalArg,
+    allowFrontrunExposure,
   });
 
   if (configureOnly) {
@@ -227,6 +254,9 @@ async function main() {
   console.log(`signer         : ${signer ? signer.address : "(none — dry run reads only)"}`);
   console.log(`live proxy     : ${plan.liveProxy}`);
   console.log(`implementation : ${plan.size} bytes of ${EIP170_LIMIT} (EIP-170)`);
+  console.log(`t1 economics   : fee ${plan.takerFeeBps === null ? "live" : `${plan.takerFeeBps} bps`}, ` +
+    `deviation ${plan.effectiveDeviationBps} bps, max gap ${plan.maxGapBps} bps` +
+    `${plan.maxOpenInterest === null ? "" : `, max OI ${plan.maxOpenInterest}`}`);
   console.log("\n-- initialize() arguments --");
   console.log(`  collateralToken      : ${plan.initArgs[0]}`);
   console.log(`  admin                : ${plan.initArgs[1]} (--admin, default successor deployer)`);
@@ -279,7 +309,9 @@ async function main() {
   console.log(`NEW IMPLEMENTATION: ${implAddress}`);
   printFollowUps(plan);
   console.log(`\nnext: node scripts/deploy-perps-v2.cjs --network ${networkName} --configure --broadcast \\`);
-  console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}${unpauserArg ? ` --unpauser ${unpauserArg}` : ""}`);
+  console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}${unpauserArg ? ` --unpauser ${unpauserArg}` : ""}` +
+    `${takerFeeArg ? ` --taker-fee-bps ${takerFeeArg}` : ""}${deviationArg ? ` --max-deviation-bps ${deviationArg}` : ""}${maxGapArg ? ` --max-gap-bps ${maxGapArg}` : ""}` +
+    `${maxOpenInterestArg ? ` --max-open-interest ${maxOpenInterestArg}` : ""}${maxAccountNotionalArg ? ` --max-account-notional ${maxAccountNotionalArg}` : ""}`);
 }
 
 main().catch((error) => {
