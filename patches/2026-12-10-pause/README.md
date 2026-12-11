@@ -49,36 +49,60 @@ code and converge to identical trees.
   elapses") will fail by design and must be removed with the change.
 - No code in Validator, WebApp, Wallet or Mobile reads either constant.
 
-## The validator-rewards pause hazard, and its fix
+## The validator-rewards pause hazard, and the two unpause paths
 
-A pause held longer than 24 hours makes `unpause` revert `PendingBacklogTooLarge`:
-the guard exists so an accidental unpause cannot make the whole backlog instantly
-payable (`processEpoch` is permissionless), and the 2026-07-04 founder decision is
-that missed epochs are never back-paid. Bypassing that guard would therefore pay the
-backlog — the opposite of the policy.
+A pause held longer than 24 hours used to make `unpause` revert
+`PendingBacklogTooLarge`. The guard existed because `processEpoch` is permissionless:
+lifting a pause with the whole backlog intact makes every missed epoch payable in the
+next transaction, and the 2026-07-04 founder decision is that missed epochs are never
+back-paid. But the refusal was itself a trap — the only way past it was `skipToEpoch`
+on `DEFAULT_ADMIN_ROLE`, a ~12-day governance action on a timelock-owned proxy, so the
+key that imposed the pause could not lift it.
 
-`OmniValidatorRewards.unpause.patch` (apply **after** the pause patch) adds exactly
-one function:
+`OmniValidatorRewards.unpause.patch` (apply **after** the pause patch) folds the
+fast-forward into `unpause()` itself. Above the bound it performs the same
+`_fastForwardEpoch(getCurrentEpoch())` bookkeeping `skipToEpoch` uses — paying nothing,
+moving only `lastProcessedEpoch` — and then `_unpause()`; within the bound it is the
+old function unchanged. `unpause()` keeps `PAUSER_ROLE`, so PauseController lifts a
+pause it imposed through the selector it already calls (`0x3f4ba83a`). There is no
+second unpause entry point: the earlier draft's `unpauseAfterBacklog()` is deleted.
 
-    unpauseAfterBacklog()  external, PAUSER_ROLE, whenPaused   // 0x623372cd
+Paying the backlog is a separate, deliberate choice:
 
-Within the bound it is identical to `unpause()`. Above it, it calls the same
-fast-forward that `skipToEpoch` uses — now extracted into `_fastForwardEpoch()` so
-the two routes cannot drift and an indexer sees one identical `EpochSkipped` — then
-unpauses. No reward is computed, owed or paid for any missed epoch, and a pause can
-always be lifted by the key that set it.
+    unpause()             external, PAUSER_ROLE          // 0x3f4ba83a — forgive the backlog
+    unpauseWithBackPay()  external, DEFAULT_ADMIN_ROLE   // 0xff6b12e2 — pay it (policy switch)
 
-Runtime with both patches: **24,552 B of 24,576** (24 bytes spare). That is the
-tightest contract in the repo now: any future change to OmniValidatorRewards needs a
-trim first, and the trim should be planned with the change, not after it.
+`unpauseWithBackPay()` is the switch for the point at which validators are external
+parties owed for epochs they genuinely ran through an outage: it unpauses without the
+fast-forward and leaves the backlog to the permissionless `processMultipleEpochs`. It
+is DEFAULT_ADMIN_ROLE only (the timelock), and it must never be granted to, or made
+reachable by, the PAUSER_ROLE holder or PauseController — otherwise the pause key could
+choose to pay the backlog, which is exactly the authority split the design rests on.
+While every validator is an in-house node, the no-back-pay decision stands and it must
+not be used.
+
+Runtime with both patches: **24,442 B of 24,576** (134 bytes spare) — 110 bytes smaller
+than the separate-function draft, because the fold removes a whole external function
+and the revert encoding. It is still the tightest contract in the repo: the next change
+to OmniValidatorRewards needs a trim planned with the change, not after it.
+
+Test fallout when the patches are applied (they are not applied yet):
+
+- `Coin/test/OmniValidatorRewards.v5.test.ts:318-333` pins the old refusal; replace it
+  with "over the bound, `unpause` jumps the cursor and resumes". The ossified case at
+  `:354` still passes unchanged.
+- Every test that calls `pause()` on a fresh deploy needs `PAUSER_ROLE` granted to the
+  caller first: the pause patch seeds that role only in `reinitializeV6()`, which a
+  fresh `deployProxy` never runs, so the fixture needs
+  `grantRole(PAUSER_ROLE, admin)` or a dedicated pauser signer. This is pre-existing in
+  the pause patch, not caused by the fold: with only the pause patch applied, 20 of the
+  195 OmniValidatorRewards tests fail for this and for the delay/constant changes.
 
 ## Not covered here
 
-The remaining two upgrades (OmniValidatorRewards, LiquidityOverflowPool) are being
-drafted separately, together with the bytecode trims that §"Two constraints" below
-describes. The live-source match for four of these contracts landed 2026-12-10
-(see FIX_GOVERNANCE §2.7), which is what unblocked OmniCore, OmniMarketplace and
-StakingRewardPool.
+Audit and deployment. The live-source match for four of these contracts landed
+2026-12-10 (see FIX_GOVERNANCE §2.7), which is what unblocked OmniCore,
+OmniMarketplace and StakingRewardPool.
 
 ## Reinitializer versions used
 

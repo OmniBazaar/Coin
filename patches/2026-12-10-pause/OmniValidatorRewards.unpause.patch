@@ -1,61 +1,97 @@
 diff --git a/contracts/OmniValidatorRewards.sol b/contracts/OmniValidatorRewards.sol
-index 06aa5a0..1f01c9b 100644
+index 06aa5a0..4ce1cc8 100644
 --- a/contracts/OmniValidatorRewards.sol
 +++ b/contracts/OmniValidatorRewards.sol
-@@ -2143,6 +2143,10 @@ contract OmniValidatorRewards is
-      *      is itself blocked post-ossification (see its own guard), so
-      *      requiring it first would permanently lock `unpause` instead
-      *      of protecting anything.
+@@ -331,6 +331,11 @@ interface IICTTSender {
+  * - Pause split: `PAUSER_ROLE` gates BOTH {pause} and {unpause}. The key
+  *   that stops this contract is no longer the key that can replace its
+  *   code ({_authorizeUpgrade} stays on DEFAULT_ADMIN_ROLE).
++ * - A pause longer than {MAX_UNSKIPPED_PENDING_EPOCHS} is lifted by
++ *   {unpause} itself, which forgives the missed backlog before resuming, so
++ *   the authority that paused can always unpause in one transaction. Paying
++ *   that backlog is opt-in through {unpauseWithBackPay}, which is
++ *   DEFAULT_ADMIN_ROLE only and therefore never reachable by the pause key.
+  * - `UPGRADE_DELAY` and `CONTRACT_UPDATE_DELAY` are now zero. The proxy
+  *   has been owned by OmniTimelockController (7-day critical delay) since
+  *   the 2026-09-01 handover, so the in-contract 48-hour queue was a second
+@@ -1286,10 +1291,12 @@ contract OmniValidatorRewards is
+     ///         forward.
+     error CannotSkipBackward();
+ 
+-    /// @notice V5: `unpause` was called while more than
+-    ///         {MAX_UNSKIPPED_PENDING_EPOCHS} epochs are pending and
+-    ///         un-skipped. Call {skipToEpoch} first (to forgive the
+-    ///         backlog) or process it for real, then unpause.
++    /// @notice V5 only: `unpause` was called while more than
++    ///         {MAX_UNSKIPPED_PENDING_EPOCHS} epochs were pending and
++    ///         un-skipped. The V6 {unpause} no longer raises this — it
++    ///         forgives the backlog instead of refusing — so the selector
++    ///         now belongs only to already-deployed implementations. Kept
++    ///         so the ABI and the client error registries stay stable.
+     error PendingBacklogTooLarge(
+         uint256 pending, uint256 maxAllowed
+     );
+@@ -2130,39 +2137,76 @@ contract OmniValidatorRewards is
+      *      for want of a second role. Resumes normal contract operation after
+      *      an emergency.
+      *
+-     *      V5: reverts if more than {MAX_UNSKIPPED_PENDING_EPOCHS}
+-     *      epochs are pending and un-skipped. Without this, an admin
+-     *      who forgets to call {skipToEpoch} before unpausing a
+-     *      long-paused contract would instantly make the ENTIRE
+-     *      backlog payable — {processEpoch}/{processMultipleEpochs}
+-     *      are permissionless, so any caller could claim real rewards
+-     *      for it in the very next transaction, with no way to undo
+-     *      it by re-pausing. This guard forces that to be an explicit
+-     *      choice (skip the backlog, or process it for real) rather
+-     *      than an ordering mistake. Skipped once ossified: {skipToEpoch}
+-     *      is itself blocked post-ossification (see its own guard), so
+-     *      requiring it first would permanently lock `unpause` instead
+-     *      of protecting anything.
++     *      V6: if more than {MAX_UNSKIPPED_PENDING_EPOCHS} epochs are
++     *      pending and un-skipped, this function first fast-forwards
++     *      `lastProcessedEpoch` past them — the same bookkeeping
++     *      {skipToEpoch} performs, paying nothing — and then unpauses.
++     *      The V5 version refused instead, which made a pause longer than
++     *      the bound liftable only through {skipToEpoch}, which stays on
++     *      DEFAULT_ADMIN_ROLE: on a timelock-owned proxy, a multi-day
++     *      governance cycle. That violated the rule this role split exists
++     *      to enforce — whoever can impose a pause must be able to lift it.
 +     *
-+     *      This refusal is deliberate and stays: the guardian-liftable
-+     *      route past it is {unpauseAfterBacklog}, which forgives the
-+     *      backlog instead of paying it.
++     *      Refusing is also not an option in the other direction:
++     *      {processEpoch}/{processMultipleEpochs} are permissionless, so
++     *      resuming with the backlog intact would make every missed epoch
++     *      instantly payable, which is the catch-up payout the 2026-07-04
++     *      founder decision forbids. Forgiving the backlog is the only
++     *      action that satisfies both: pause stays liftable by its own
++     *      authority, and no missed epoch is ever paid.
++     *
++     *      Not conditioned on `_ossified`, deliberately. The skip here is
++     *      internal bookkeeping inside {unpause}, not the separate
++     *      {skipToEpoch} capability that {ossify} retires; {unpause}
++     *      survives ossification, so it must keep this protection after
++     *      it, or a long post-ossification pause would resume into a
++     *      permanently payable backlog. Within the bound nothing changes:
++     *      `_unpause()` alone.
++     *
++     *      To resume WITH the backlog left payable, use
++     *      {unpauseWithBackPay} — DEFAULT_ADMIN_ROLE only.
       */
      function unpause()
          external
-@@ -2163,6 +2167,56 @@ contract OmniValidatorRewards is
-         _unpause();
-     }
- 
-+    /**
-+     * @notice Unpause after a halt longer than 24 hours, forgiving the
-+     *         backlog instead of making it payable
-+     * @dev PAUSER_ROLE only. {unpause} reverts {PendingBacklogTooLarge}
-+     *      once more than {MAX_UNSKIPPED_PENDING_EPOCHS} epochs have
-+     *      accumulated, because {processEpoch} is permissionless: lifting
-+     *      the pause with that backlog intact would make the whole pause
-+     *      payable in the next transaction. The only way past that
-+     *      refusal is {skipToEpoch}, which stays on DEFAULT_ADMIN_ROLE —
-+     *      on a timelock-owned proxy, a multi-day governance action. A
-+     *      guardian could therefore pause this contract but not lift its
-+     *      own pause after one day. This function is that recovery, in
-+     *      one guardian transaction and in the direction the 2026-07-04
-+     *      policy requires.
-+     *
-+     *      Within the bound it is {unpause}: `_unpause()`, nothing else.
-+     *      Above the bound it fast-forwards `lastProcessedEpoch` to the
-+     *      current epoch with exactly the bookkeeping {skipToEpoch}
-+     *      performs, including its {EpochSkipped} event, so the two
-+     *      routes are indistinguishable to an indexer, then `_unpause()`.
-+     *      NO reward is computed, owed or paid for any epoch in the
-+     *      skipped range: the epochs missed during a pause are still
-+     *      never back-paid — this function only ever moves the cursor
-+     *      past them.
-+     *
-+     *      `whenPaused` keeps it from racing a concurrent {processEpoch},
-+     *      and it only ever skips forward to the current epoch, so it
-+     *      cannot rewind or replay history. Blocked once {ossify} has
-+     *      been called, like {skipToEpoch} and for the same reason:
-+     *      post-ossification {skipToEpoch} is dead, so a guard that
-+     *      required it would lock {unpause} forever rather than protect
-+     *      anything.
-+     */
-+    function unpauseAfterBacklog()
-+        external
-+        onlyRole(PAUSER_ROLE)
-+        whenPaused
-+    {
-+        if (_ossified) revert ContractIsOssified();
+         onlyRole(PAUSER_ROLE)
+     {
+-        if (!_ossified) {
+-            uint256 currentEpoch = getCurrentEpoch();
+-            // solhint-disable-next-line gas-strict-inequalities
+-            uint256 pending = currentEpoch <= lastProcessedEpoch
+-                ? 0
+-                : currentEpoch - lastProcessedEpoch;
+-            if (pending > MAX_UNSKIPPED_PENDING_EPOCHS) {
+-                revert PendingBacklogTooLarge(
+-                    pending, MAX_UNSKIPPED_PENDING_EPOCHS
+-                );
+-            }
 +        uint256 currentEpoch = getCurrentEpoch();
 +        // solhint-disable-next-line gas-strict-inequalities
 +        uint256 pending = currentEpoch <= lastProcessedEpoch
@@ -63,14 +99,40 @@ index 06aa5a0..1f01c9b 100644
 +            : currentEpoch - lastProcessedEpoch;
 +        if (pending > MAX_UNSKIPPED_PENDING_EPOCHS) {
 +            _fastForwardEpoch(currentEpoch);
-+        }
+         }
+         _unpause();
+     }
+ 
++    /**
++     * @notice Unpause and leave the missed backlog payable
++     * @dev DEFAULT_ADMIN_ROLE only, so on the deployed proxy the caller is
++     *      the timelock: a governance action, never the pause key. This is
++     *      the policy switch for when validators are external parties who
++     *      must be paid for epochs they genuinely ran while the contract
++     *      was halted. Then resuming without the fast-forward is correct,
++     *      and the permissionless {processMultipleEpochs} pays the backlog
++     *      without a further privileged call.
++     *
++     *      It exists so that changing that policy is a deliberate admin
++     *      decision instead of a side effect of which unpause someone
++     *      reached for. It must never be granted to, or made reachable by,
++     *      the holder of PAUSER_ROLE or PauseController: that would let the
++     *      pause key choose to pay the backlog, which is exactly the
++     *      authority split {unpause} relies on. While every validator is an
++     *      in-house node, the 2026-07-04 no-back-pay decision stands and
++     *      this function must not be used.
++     */
++    function unpauseWithBackPay()
++        external
++        onlyRole(DEFAULT_ADMIN_ROLE)
++    {
 +        _unpause();
 +    }
 +
      /**
       * @notice V5: Fast-forward `lastProcessedEpoch`, computing and
       *         paying NO reward for any epoch in the skipped range
-@@ -2205,12 +2259,30 @@ contract OmniValidatorRewards is
+@@ -2205,6 +2249,24 @@ contract OmniValidatorRewards is
              revert FutureEpoch();
          }
  
@@ -80,27 +142,18 @@ index 06aa5a0..1f01c9b 100644
 +    /**
 +     * @notice Move `lastProcessedEpoch` forward and log the skip
 +     * @dev The one copy of the skip bookkeeping, shared by {skipToEpoch}
-+     *      and {unpauseAfterBacklog}. Sharing it rather than repeating it
-+     *      is what guarantees the two routes leave identical state and an
-+     *      identical {EpochSkipped} record — an indexer cannot tell which
-+     *      one ran, and neither can drift from the 2026-07-04
-+     *      no-back-pay policy later. Callers enforce every precondition
-+     *      (`whenPaused`, not ossified, strictly forward, not future).
-+     *      Touches no reward-related state: no reward is computed, owed
-+     *      or paid for any epoch between the old and new value.
-+     *      `_msgSender()`, not raw `msg.sender`: this event is the
-+     *      on-chain audit trail for who performed the skip; a relayed
-+     *      call would otherwise log the trusted forwarder's address.
++     *      and {unpause}. Sharing it rather than repeating it is what
++     *      guarantees both routes leave identical state and an identical
++     *      {EpochSkipped} record — an indexer cannot tell which one ran,
++     *      and neither can drift from the 2026-07-04 no-back-pay policy
++     *      later. Callers enforce their own preconditions (paused, not
++     *      ossified where applicable, strictly forward, not future).
++     *      Touches no reward-related state: no reward is computed, owed or
++     *      paid for any epoch between the old and new value.
 +     * @param targetEpoch New `lastProcessedEpoch`, already validated by
 +     *        the caller
 +     */
 +    function _fastForwardEpoch(uint256 targetEpoch) internal {
          uint256 fromEpoch = lastProcessedEpoch;
          lastProcessedEpoch = targetEpoch;
- 
--        // V5 fix: _msgSender(), not raw msg.sender — this event is the
--        // on-chain audit trail for who performed the skip; a relayed
--        // call would otherwise log the trusted forwarder's address.
-         emit EpochSkipped(fromEpoch, targetEpoch, _msgSender());
-     }
  
