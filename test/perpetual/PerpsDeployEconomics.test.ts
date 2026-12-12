@@ -15,6 +15,7 @@ const {
   frontrunGuard,
   parseBps,
   parseAmount,
+  reconcileRiskLimits,
   MIN_DEVIATION_BPS,
   MAX_DEVIATION_BPS,
   MAX_FEE_BPS,
@@ -113,5 +114,23 @@ describe("perps deploy economics guard", () => {
     expect(() => parseAmount("-1", "--max-open-interest")).to.throw(
       "greater than zero",
     );
+  });
+
+  it("pulls the per-position and account caps under the OI cap", () => {
+    expect(
+      reconcileRiskLimits({
+        maxPositionSize: 100n,
+        maxOpenInterest: 50n,
+        maxAccountNotional: 80n,
+      }),
+    ).to.deep.equal({ maxPositionSize: 50n, maxAccountNotional: 50n });
+
+    expect(
+      reconcileRiskLimits({
+        maxPositionSize: 10n,
+        maxOpenInterest: 50n,
+        maxAccountNotional: 20n,
+      }),
+    ).to.deep.equal({ maxPositionSize: 10n, maxAccountNotional: 20n });
   });
 });

@@ -158,6 +158,24 @@ function parseAmount(value, label) {
 }
 
 /**
+ * Keep the three risk limits in the order the contract requires:
+ * `maxOpenInterest >= maxPositionSize` and `maxOpenInterest >= maxAccountNotional`.
+ * The live values are placeholders copied from the old market, so an OI
+ * override must pull the other two down with it or `configureMarket` reverts
+ * `InvalidRiskLimit`.
+ * @param limits - The three values.
+ * @returns The reconciled values.
+ */
+function reconcileRiskLimits({ maxPositionSize, maxOpenInterest, maxAccountNotional }) {
+  return {
+    maxPositionSize:
+      maxPositionSize > maxOpenInterest ? maxOpenInterest : maxPositionSize,
+    maxAccountNotional:
+      maxAccountNotional > maxOpenInterest ? maxOpenInterest : maxAccountNotional,
+  };
+}
+
+/**
  * The economic guard behind the T1 recommendation (2026-12-12).
  *
  * A trader can open immediately before an accepted mark update and close
@@ -283,7 +301,7 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
 async function buildPlan(ethers, {
   provider, pauser, unpauser, admin, opsAdmin, initialPrice, artifact,
   takerFeeBps, maxDeviationBps, maxGapBps, allowFrontrunExposure,
-  maxOpenInterest, maxAccountNotional,
+  maxOpenInterest, maxAccountNotional, maxPositionSize,
 }) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
@@ -354,14 +372,30 @@ async function buildPlan(ethers, {
   // market cap that the fund can actually cover.
   const oiOverride = parseAmount(maxOpenInterest, "--max-open-interest");
   const accountOverride = parseAmount(maxAccountNotional, "--max-account-notional");
+  const positionOverride = parseAmount(maxPositionSize, "--max-position-size");
   if (oiOverride !== null) {
     for (const m of live.markets) m.maxOpenInterest = oiOverride;
   }
   if (accountOverride !== null) {
     for (const m of live.markets) m.maxAccountNotional = accountOverride;
   }
+  if (positionOverride !== null) {
+    for (const m of live.markets) m.maxPositionSize = positionOverride;
+  }
   if (accountOverride !== null && oiOverride !== null && accountOverride > oiOverride) {
     fail("--max-account-notional must not exceed --max-open-interest");
+  }
+  if (positionOverride !== null && oiOverride !== null && positionOverride > oiOverride) {
+    fail("--max-position-size must not exceed --max-open-interest");
+  }
+  for (const m of live.markets) {
+    const fixed = reconcileRiskLimits({
+      maxPositionSize: m.maxPositionSize,
+      maxOpenInterest: m.maxOpenInterest,
+      maxAccountNotional: m.maxAccountNotional,
+    });
+    m.maxPositionSize = fixed.maxPositionSize;
+    m.maxAccountNotional = fixed.maxAccountNotional;
   }
   const effectiveDeviationBps = deviationOverride ?? Number(live.maxPriceDeviationBps);
   const fees = live.markets.map((m) => ({ label: m.name, feeBps: Number(m.takerFeeBps) }));
@@ -431,6 +465,7 @@ async function buildPlan(ethers, {
     maxGapBps: gapBps,
     maxOpenInterest: oiOverride,
     maxAccountNotional: accountOverride,
+    maxPositionSize: positionOverride,
     frontrunGuard: guard,
   };
 }
@@ -728,6 +763,7 @@ module.exports = {
   frontrunGuard,
   parseBps,
   parseAmount,
+  reconcileRiskLimits,
   MIN_DEVIATION_BPS,
   MAX_DEVIATION_BPS,
   MAX_FEE_BPS,

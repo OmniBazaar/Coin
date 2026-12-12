@@ -54,7 +54,9 @@
  *     `insuranceFund.balance >= maxGapBps/10000 * sum(maxOpenInterest)`.
  *   - `--max-open-interest <wei>` and `--max-account-notional <wei>` replace
  *     the live per-position placeholder caps, so the book can be sized to the
- *     fund (`OI <= fund * 10000 / maxGapBps`).
+ *     fund (`OI <= fund * 10000 / maxGapBps`). `--max-position-size <wei>` is
+ *     optional; the three are reconciled to `OI >= size, account` because
+ *     `configureMarket` reverts otherwise.
  *   - the deploy refuses a fee whose round trip (`2 * fee`) is below the
  *     deviation, because that leaves a risk-free one-step front-run. Pass
  *     `--allow-frontrun-exposure` only to record a deliberate exception.
@@ -173,6 +175,7 @@ async function main() {
   const maxGapArg = arg("--max-gap-bps");
   const maxOpenInterestArg = arg("--max-open-interest");
   const maxAccountNotionalArg = arg("--max-account-notional");
+  const maxPositionSizeArg = arg("--max-position-size");
   const allowFrontrunExposure = process.argv.includes("--allow-frontrun-exposure");
 
   // Diagnostic: prove the key folder contains a file that derives the signer,
@@ -234,6 +237,7 @@ async function main() {
     maxGapBps: maxGapArg,
     maxOpenInterest: maxOpenInterestArg,
     maxAccountNotional: maxAccountNotionalArg,
+    maxPositionSize: maxPositionSizeArg,
     allowFrontrunExposure,
   });
 
@@ -311,7 +315,8 @@ async function main() {
   console.log(`\nnext: node scripts/deploy-perps-v2.cjs --network ${networkName} --configure --broadcast \\`);
   console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}${unpauserArg ? ` --unpauser ${unpauserArg}` : ""}` +
     `${takerFeeArg ? ` --taker-fee-bps ${takerFeeArg}` : ""}${deviationArg ? ` --max-deviation-bps ${deviationArg}` : ""}${maxGapArg ? ` --max-gap-bps ${maxGapArg}` : ""}` +
-    `${maxOpenInterestArg ? ` --max-open-interest ${maxOpenInterestArg}` : ""}${maxAccountNotionalArg ? ` --max-account-notional ${maxAccountNotionalArg}` : ""}`);
+    `${maxOpenInterestArg ? ` --max-open-interest ${maxOpenInterestArg}` : ""}${maxAccountNotionalArg ? ` --max-account-notional ${maxAccountNotionalArg}` : ""}` +
+    `${maxPositionSizeArg ? ` --max-position-size ${maxPositionSizeArg}` : ""}`);
 }
 
 main().catch((error) => {
