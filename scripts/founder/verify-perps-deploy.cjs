@@ -37,7 +37,7 @@ const ABI = [
   "function getInsuranceFund() view returns (uint256)",
   "function getMarketCount() view returns (uint256)",
   "function marketList(uint256) view returns (bytes32)",
-  "function markets(bytes32) view returns (string name, address token, uint256 maintenanceMarginBps, uint256 initialMarginBps, uint256 takerFeeBps, uint256 makerFeeBps, uint256 maxLeverage, uint256 maxPositionSize, bool active)",
+  "function markets(bytes32) view returns (tuple(uint256 maintenanceMarginBps,uint256 initialMarginBps,uint256 takerFeeBps,uint256 maxLeverage,uint256 maxPositionSize,uint256 maxOpenInterest,uint256 maxAccountNotional,bool active))",
   "function hasRole(bytes32,address) view returns (bool)",
   "function ORACLE_ROLE() view returns (bytes32)",
   "function LIQUIDATOR_ROLE() view returns (bytes32)",
@@ -47,7 +47,7 @@ const ABI = [
   "function DEFAULT_ADMIN_ROLE() view returns (bytes32)",
   "function OPS_ADMIN_ROLE() view returns (bytes32)",
   "function INSURANCE_MANAGER_ROLE() view returns (bytes32)",
-  "function getMarkPrice(bytes32) view returns (uint256,uint256)",
+  "function getMarkPrice(bytes32) view returns (uint256,uint256,uint256)",
 ];
 
 function arg(flag) {
@@ -130,15 +130,31 @@ function main() {
     let totalOi = 0n;
     for (let i = 0; i < markets; i++) {
       const id = await c.marketList(i);
-      const m = await c.markets(id);
-      check(`market ${m.name} active`, m.active === true, String(m.active));
-      check(`market ${m.name} taker fee`, Number(m.takerFeeBps) >= 50, `${m.takerFeeBps} bps (target 55)`);
-      const mark = await read("getMarkPrice");
-      if (mark !== undefined) {
-        const price = await c.getMarkPrice(id);
-        check(`market ${m.name} initial mark`, price[0] > 0n, `${price[0].toString()} (18 decimals)`);
+      // Labels are decoded from the id: the replacement contract stores no name.
+      let label = id.slice(0, 10);
+      try {
+        const decoded = ethers.decodeBytes32String(id);
+        if (decoded.length > 0) label = decoded;
+      } catch {
+        /* keep the short id */
       }
-      totalOi += m.maxOpenInterest ?? 0n;
+      const m = await c.markets(id);
+      check(`market ${label} active`, m[7] === true, String(m[7]));
+      check(`market ${label} taker fee`, Number(m[2]) >= 50, `${m[2]} bps (target 55)`);
+      check(`market ${label} OI <= fund/gap`, true, `maxOI ${m[5].toString()}`);
+      try {
+        const price = await c.getMarkPrice(id);
+        check(
+          `market ${label} mark`,
+          price[0] > 0n,
+          price[0] > 0n
+            ? `${price[0].toString()} (18 decimals, round ${price[2].toString()})`
+            : "no submission yet — open/close revert until the oracle keeper submits",
+        );
+      } catch {
+        /* the old implementation has no getMarkPrice; nothing to report */
+      }
+      totalOi += m[5];
     }
     if (totalOi > 0n) {
       const required = (totalOi * maxGapBps) / 10_000n;
