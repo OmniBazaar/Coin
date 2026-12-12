@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 $KeyFolder = Join-Path $env:USERPROFILE 'ob-keys'
 $Target    = Join-Path $KeyFolder 'perps-deploy'
 $Lib       = Join-Path $Target 'lib'
-$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/main'
+$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/939e156'
 
 if (-not (Test-Path $KeyFolder)) { throw "key folder not found: $KeyFolder" }
 New-Item -ItemType Directory -Force -Path $Lib | Out-Null
