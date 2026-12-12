@@ -101,10 +101,21 @@ function readSet(file) {
 }
 
 function direct(args) {
-  return execFileSync(process.execPath, [DIRECT, ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  try {
+    return execFileSync(process.execPath, [DIRECT, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    // Surface what the child printed. A bare "Command failed" hides the one
+    // line that says why (a signature that does not recover, a simulation that
+    // reverted, a key folder the script could not read).
+    const stderr = err?.stderr ? String(err.stderr).trim() : "";
+    const stdout = err?.stdout ? String(err.stdout).trim() : "";
+    throw new Error(
+      `publish-release-direct.mjs ${args[0]} failed:\n${stderr || stdout || err?.message || String(err)}`,
+    );
+  }
 }
 
 async function connect() {
