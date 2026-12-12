@@ -120,8 +120,8 @@
     "OmniConduit": "0xEb887943613a83Ec76fDA6C7ceb908ec9b4ebBc9",
     "NFTExchange": "0x57Ff032B71167A6fF6D33f5912f33df4328BD360",
     "RandomCommitteeVerifierV2": "0x543af7B01261a561e74744f7cb0851f3FFDDb90d",
-    "PerpetualSettlement": "0x25d1DcA5909d8106cF54395763d3D221B52af5B5",
-    "PerpetualSettlementImplementation": "0x0737032E6220F9d90d2900305F87a29380e4F9F4",
+    "PerpetualSettlement": "0xEE4Ad4c818c70F809Da8051E750335e599ACc355",
+    "PerpetualSettlementImplementation": "0x530948F2BA2fE6A525Ca3b7105905DBA67e0FE60",
     "PioneerAllowlist": "0xcC123970D1b5E3161D0CD5A4fFD34d9B16dC281d",
     "ValidatorActivityLedger": "0xd87a8673f95a2ED17e13Ade4D4F88CE73b0A439e",
     "BridgeDestinationLib": "0x6dDB9Dbc9B005c06a513549c5629985523fd6Af5",
@@ -246,7 +246,8 @@
     ],
     "PerpetualSettlementV2PausedAtRecord": false,
     "PerpetualSettlementV2MarketCountAtRecord": "0",
-    "PerpetualSettlementV2DeployBlock": 3759031
+    "PerpetualSettlementV2DeployBlock": 3759031,
+    "PerpetualSettlementV2SupersededAddress": "0x25d1DcA5909d8106cF54395763d3D221B52af5B5"
   },
   "escrowV2": {
     "address": "0x7144B011ce241eecA38CD0c4948777B761985864",
