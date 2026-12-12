@@ -16,12 +16,14 @@
  *   3. proves the result: `paused() == false`, `UPGRADE_DELAY() == 0` (the patched
  *      build — a non-zero value means the OLD artifact was compiled), `nextListingId == 1`,
  *      and `PAUSER_ROLE()` answers;
- *   4. grants DEFAULT_ADMIN_ROLE to `--admin` (default: the timelock) and
- *      PAUSER_ROLE to `--pauser` (default: the timelock), then revokes the
- *      deployer's own PAUSER_ROLE so one human key is not a pause authority;
+ *   4. grants DEFAULT_ADMIN_ROLE to `--admin` (default: the cold successor
+ *      key, so the contract can be fixed quickly during the Pioneer phase) and
+ *      PAUSER_ROLE to `--pauser` (default: the same key), then revokes the
+ *      deployer's own PAUSER_ROLE only when that is a DIFFERENT account;
  *      grants optional MODERATOR_ROLE / IMPORTER_ROLE before dropping admin;
- *   5. by default drops the deployer's own DEFAULT_ADMIN_ROLE last. Pass
- *      `--keep-admin` only for a rehearsal.
+ *   5. drops the deployer's own DEFAULT_ADMIN_ROLE last UNLESS admin is the
+ *      deploying key (Pioneer mode), where that would leave no admin at all.
+ *      Pass `--keep-admin` to suppress the renounce explicitly.
  *
  * PREREQUISITE: `contracts/marketplace/OmniMarketplace.sol` must already carry the patch
  * (PAUSER_ROLE split, internal 48-hour upgrade delay removed) and `npx hardhat compile`
@@ -122,7 +124,9 @@ async function main() {
     return;
   }
   const rpcUrl = arg("--rpc") || RPC_URL;
-  const admin = arg("--admin") || TIMELOCK;
+  // Pioneer rules: the operational successor key keeps admin + pauser until
+  // the contract is settled; the timelock takeover is a later handover.
+  const admin = arg("--admin") || DEFAULT_SIGNER;
   const pauser = arg("--pauser") || admin;
   const moderator = arg("--moderator");
   const importer = arg("--importer");
@@ -130,8 +134,9 @@ async function main() {
   const signerAddress = arg("--signer") || DEFAULT_SIGNER;
   const keyDir = arg("--key-dir") || path.join(process.env.HOME || ".", "ob-keys");
   const broadcast = has("--broadcast");
-  // Renounce is the safe default: the timelock must be the only admin after
-  // deploy. --keep-admin is the explicit opt-out for a rehearsal.
+  // Renounce only when admin is somebody other than the deploying key. When
+  // admin IS the deployer (Pioneer mode) renouncing would leave the contract
+  // with no admin, so the block below skips it. --keep-admin suppresses it.
   const renounce = !has("--keep-admin");
 
   for (const p of [IMPL_ARTIFACT, PROXY_ARTIFACT]) {
@@ -267,7 +272,7 @@ async function main() {
 
   if (renounce) {
     if (admin.toLowerCase() === signerAddress.toLowerCase()) {
-      console.warn("WARNING: admin is the deploying key; skipping renounce. Set --admin to the timelock.");
+      console.log("Pioneer mode: admin is the deploying successor key; keeping DEFAULT_ADMIN_ROLE.");
     } else {
       console.log("renouncing the deployer's DEFAULT_ADMIN_ROLE");
       await (await market.renounceRole(adminRole, signerAddress, { gasLimit: 200_000n })).wait();

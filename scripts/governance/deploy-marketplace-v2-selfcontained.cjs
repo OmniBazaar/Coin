@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 /* SELF-CONTAINED — bytecode is embedded, so this file needs only node + ethers.
- * Generated 2026-12-12 from the OmniMarketplace build (12268 bytes runtime). */
+ * Generated 2026-12-12 from the OmniMarketplace build (12268 bytes runtime).
+ *
+ * PIONEER PHASE: DEFAULT_ADMIN_ROLE and PAUSER_ROLE default to the cold
+ * successor key (the same key that signs the deploy), NOT the timelock, so
+ * this contract can be paused, unpaused or upgraded quickly while it is still
+ * being proven. The timelock takeover is a later explicit handover; pass
+ * --admin/--pauser to change either, and --keep-admin to suppress the
+ * renounce (which is skipped automatically when admin is the signer). */
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
@@ -50,7 +57,11 @@ function resolveKeyByAddress(keyDir, wanted) {
 
 async function main() {
   const rpcUrl = arg("--rpc") || RPC_URL;
-  const admin = arg("--admin") || TIMELOCK;
+  // Pioneer rules: the operational successor key keeps admin + pauser until
+  // the contract is settled, because a bad deploy or a needed fix cannot wait
+  // for an 11-16 day governance cycle. Defaulting to the timelock here was
+  // premature.
+  const admin = arg("--admin") || DEFAULT_SIGNER;
   const pauser = arg("--pauser") || admin;
   const moderator = arg("--moderator");
   const importer = arg("--importer");
@@ -58,8 +69,9 @@ async function main() {
   const signerAddress = arg("--signer") || DEFAULT_SIGNER;
   const keyDir = arg("--key-dir") || path.join(process.env.HOME || ".", "ob-keys");
   const broadcast = has("--broadcast");
-  // Renounce is the safe default: the timelock must be the only admin after
-  // deploy. --keep-admin is the explicit opt-out for a rehearsal.
+  // Renounce only when admin is somebody OTHER than the deploying key (e.g.
+  // the timelock). When admin IS the deployer (Pioneer mode) renouncing would
+  // leave the contract with no admin at all, so it is skipped below.
   const renounce = !has("--keep-admin");
 
   const provider = new ethers.JsonRpcProvider(rpcUrl, CHAIN_ID, { staticNetwork: true });
@@ -89,8 +101,12 @@ async function main() {
   console.log("implementation     -> :", predictedImpl, `(est. gas ${implGas.toString()})`);
   console.log("proxy              -> :", predictedProxy);
   console.log("post-checks           : paused() false, UPGRADE_DELAY() 0, nextListingId() 1,");
-  console.log("                        DEFAULT_ADMIN -> admin, PAUSER -> pauser; the deployer's");
-  console.log("                        own PAUSER is revoked and (by default) admin renounced.");
+  console.log("                        DEFAULT_ADMIN -> admin, PAUSER -> pauser.");
+  if (admin.toLowerCase() === signerAddress.toLowerCase()) {
+    console.log("                        Pioneer mode: the signer keeps admin; nothing is renounced.");
+  } else {
+    console.log("                        The deployer's own PAUSER is revoked and admin renounced.");
+  }
 
   if (!broadcast) { console.log("\nDRY RUN — nothing sent. Re-run with --broadcast to deploy."); return; }
 
@@ -125,7 +141,8 @@ async function main() {
   await (await m.grantRole(pauserRole, pauser, { gasLimit: 200000n })).wait();
 
   // The deployer seeded itself as PAUSER in initialize(). Revoke that so one
-  // human key is not a second pause authority.
+  // human key is not a second pause authority — unless the deployer IS the
+  // chosen pauser (Pioneer mode), in which case revoking would disarm it.
   if (pauser.toLowerCase() !== signerAddress.toLowerCase()) {
     await (await m.revokeRole(pauserRole, signerAddress, { gasLimit: 200000n })).wait();
   }
@@ -139,7 +156,7 @@ async function main() {
 
   if (renounce) {
     if (admin.toLowerCase() === signerAddress.toLowerCase()) {
-      console.warn("WARNING: admin is the deploying key; skipping renounce. Set --admin to the timelock.");
+      console.log("Pioneer mode: admin is the deploying successor key; keeping DEFAULT_ADMIN_ROLE.");
     } else {
       await (await m.renounceRole(adminRole, signerAddress, { gasLimit: 200000n })).wait();
     }
