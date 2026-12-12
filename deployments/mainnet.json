@@ -54,8 +54,8 @@
     "OmniYieldFeeCollector": "0xbD3a1D5Df3c4F375000C6396CDac08D5F3EaD971",
     "OmniArbitration": "0x73d0Ea976850D2E8C0262255f1955B05973C0C38",
     "OmniArbitrationImplementation": "0x3847B2aDdef9356f273158C851170BDD0b064190",
-    "OmniMarketplace": "0xaf0734938801b9f7E1C6d83c78Dfd0667607AA2a",
-    "OmniMarketplaceImplementation": "0x353A22B55836D3C4206596289f6bfC63bBD337bC",
+    "OmniMarketplace": "0x1B8D8F5CCe7AD6f4711BDbD90eeecb9fd84d5d47",
+    "OmniMarketplaceImplementation": "0x335a864960abF4B0017F4597a46A657B86dBCe74",
     "OmniPrivacyBridge": "0x739b44D2D7E7A4B496A9620b7B346002885bd6A0",
     "OmniPrivacyBridgeImplementation": "0x61F0AEa0B461A1A26E8DED8609a25af40BA8492C",
     "OmniBridge": "0x0620F30363A64363F0BA4D05F25C6AC15f178Fe8",
@@ -298,5 +298,39 @@
     "liveSettlementPath": "MinimalEscrow 0xf53c1875097dFc95F9C3EDe389e5b8484e4E16D0 until the client cutover (TODO 13a0a); EscrowV2 0x311E88d98AB1B9F140F28B657A86b78E671C5FC7 is deployed and configured.",
     "revision": "2026-11-12 seat-aware panel + ODDAO push",
     "rosterNote": "Candidate pool only. Three seats are drawn per disputed escrow."
+  },
+  "marketplace": {
+    "address": "0x1B8D8F5CCe7AD6f4711BDbD90eeecb9fd84d5d47",
+    "implementation": "0x335a864960abF4B0017F4597a46A657B86dBCe74",
+    "deployedAt": "2026-12-12T21:13:45Z",
+    "deployBlock": 3760256,
+    "deployTx": "0x9abeb7087864eea65d32c38440ae7db3e8f29045273bd2659f88857421a2291f",
+    "implementationBlock": 3760253,
+    "implementationTx": "0xdab7111cbaa50c853b3d3372dc9d0f69217081f7de21d84cf1ea4f3dcd17f625",
+    "deployer": "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e",
+    "runtimeBytes": 12268,
+    "verified": {
+      "paused": false,
+      "UPGRADE_DELAY": 0,
+      "nextListingId": 1,
+      "trustedForwarder": "0xaF8c638b69A61e28617e0C71178D4910aB4e83E5",
+      "domainSeparator": "0xe31541f024e077d54d706de57e1e89efb8f8c345a8535693d84ba4d21de6368c",
+      "LISTING_TYPEHASH": "0x02fae1ce041c4968d0be3ca2b9ad554a1c65877a27d0ed8a8e3323c2fc189648",
+      "listingTypeString": "Listing(address creator,bytes32 ipfsCID,bytes32 contentHash,address paymentToken,uint8 priceMode,uint256 price,uint256 expiry,uint256 nonce)"
+    },
+    "roles": {
+      "DEFAULT_ADMIN_ROLE": "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e",
+      "PAUSER_ROLE": "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e",
+      "MODERATOR_ROLE": null,
+      "IMPORTER_ROLE": null,
+      "note": "Pioneer phase: the cold successor key holds admin and pauser so the contract can be paused or upgraded quickly; the timelock holds neither yet. Timelock takeover is a later handover."
+    },
+    "tokenAware": true,
+    "note": "Fresh proxy. Listing records carry paymentToken (price denomination) and priceMode (0 coin base units / 1 USD micros), creator is inside the signed struct, and the nonce is a seller-chosen single-use salt so the relay worker can resubmit the same signature. The old proxy is superseded, not upgraded.",
+    "superseded": {
+      "address": "0xaf0734938801b9f7E1C6d83c78Dfd0667607AA2a",
+      "implementation": "0x353A22B55836D3C4206596289f6bfC63bBD337bC",
+      "note": "Paused since block 432544 (2026-05-24), nextListingId 1, zero listings. Kept for history; never unpause or upgrade it."
+    }
   }
 }
