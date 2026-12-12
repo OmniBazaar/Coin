@@ -1,0 +1,16 @@
+{
+  "version": "1.0.18",
+  "note": "Release 1.0.18 attestation set. Every hash is the SHA-256 of the artifact served at the URL recorded in releases/manifest.json; the wallet secondary packages carry their own components per the 2026-10-03 per-artifact attestation decision, so a rogue copy of one package cannot inherit the primary wallet's verified status. The mobile entry is the release rebuilt on 2026-12-12 (see releases/mobile-1.0.18/release-info.json) after the 2026-12-05 APK was lost from Mobile/dist.",
+  "components": [
+    { "component": "wallet", "hash": "0x5dc664e39203526b36b987315d43b8a6fa552bff235bbf49b54dd9e3dd4e0773" },
+    { "component": "mobile", "hash": "0x3518b53a961c129609f33fa44899d450dcf31d4972aece548bfc569cc08d2605" },
+    { "component": "webapp", "hash": "0xa6555505765a9fec7c339cfbe6840bb289981bc8e58cf69299a27106e295e3a1" },
+    { "component": "wallet-edge", "hash": "0x0c80d2ac7a1c2c7a148b97350752aa47c0b5e755f888619e667ca71a4978c5ff" },
+    { "component": "wallet-firefox", "hash": "0xc89849b5ebc29fad16524f978ebe80db495584b417b657a76bad4be22dc46f9e" },
+    { "component": "wallet-source", "hash": "0x5423833d4825ff9a9ee3c43c281cf32147bc51371762aab5535348d22928aebe" },
+    { "component": "wallet-crx", "hash": "0x97afb323f4810c2d5bbd22172159e950f5e06c116e49cb884fa9e51df9c5a185" },
+    { "component": "validator", "hash": "0x6939e19c9a0ceaa4b163ef483e9d6f42818bdf3fddfb38e18c60ff769e2194a2" },
+    { "component": "service-node", "hash": "0x2ff71270231c2f93fb9ff8720e549748bc45e9bd9ace040a0556c2d8683b0f45" },
+    { "component": "listing-node", "hash": "0xe4d456d1146a2a713d179de579b9a1886c84ddeffa8a7b716b672258f0b85a1f" }
+  ]
+}
