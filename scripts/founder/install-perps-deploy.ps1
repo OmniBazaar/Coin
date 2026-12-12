@@ -21,7 +21,7 @@ New-Item -ItemType Directory -Force -Path $Lib | Out-Null
 
 # path in the repo, local name, expected sha256
 $Files = @(
-  @{ Repo = 'scripts/deploy-perps-v2.cjs';              Local = 'deploy-perps-v2.cjs';                    Sha = 'c5b55259067ea58dc2f89440746d965bab7375c5372f8b4c25bc5fff09b2c5f2' },
+  @{ Repo = 'scripts/deploy-perps-v2.cjs';              Local = 'deploy-perps-v2.cjs';                    Sha = '8af9f083a2848e9bf08407ca2dbb572dfd6195c6e0b95f3f05fba22b08267620' },
   @{ Repo = 'scripts/lib/perps-v2-deploy.cjs';          Local = 'lib\perps-v2-deploy.cjs';                Sha = '188a46dca9df0ffdef4243c59c45a4ffa8e1ec07f147ad159c9ec43a42e3ad4c' },
   @{ Repo = 'scripts/lib/provenance.cjs';               Local = 'lib\provenance.cjs';                     Sha = '190a1a32f82cc9be6ade6ae1bd6e5b8e427b40abbc8d8a2f3b65ef8508378438' },
   @{ Repo = 'scripts/lib/hre-standalone.cjs';           Local = 'lib\hre-standalone.cjs';                 Sha = '8c9f6dde74a46797a0e089aae542ef77caabeadbfb1e7e0d8d9a83009dcef131' },

@@ -89,10 +89,21 @@ let hre;
 try {
   hre = require("hardhat");
 } catch (error) {
-  if (error === null || typeof error !== "object" || error.code !== "MODULE_NOT_FOUND") {
-    throw error;
-  }
+  // Two legitimate reasons to fall back: the package is absent (the founder's
+  // laptop) or it is installed but resolves outside a Hardhat project (HH1).
+  // Any other error is a real failure and must surface.
+  const absent =
+    error !== null &&
+    typeof error === "object" &&
+    error.code === "MODULE_NOT_FOUND";
+  const notAProject =
+    error !== null &&
+    typeof error === "object" &&
+    typeof error.message === "string" &&
+    error.message.includes("HH1");
+  if (!absent && !notAProject) throw error;
   hre = require("./lib/hre-standalone.cjs");
+  console.error("hardhat is not usable here; running from the frozen artifact bundle");
 }
 const {
   EIP170_LIMIT,
