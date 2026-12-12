@@ -16,7 +16,7 @@ $Target    = Join-Path $KeyFolder 'perps-deploy'
 $Lib       = Join-Path $Target 'lib'
 # Pinned to the commit that contains these exact bytes; a moving `main` can be
 # served from a stale cache for a few minutes after a push.
-$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/6db2ecf'
+$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/adcd9d7'
 
 if (-not (Test-Path $KeyFolder)) { throw "key folder not found: $KeyFolder" }
 New-Item -ItemType Directory -Force -Path $Lib | Out-Null
@@ -31,7 +31,8 @@ $Files = @(
   @{ Repo = 'scripts/lib/safe-tx.cjs';                  Local = 'lib\safe-tx.cjs';                        Sha = 'f5ebb414e588b3417e8e44e3d7dac5b2a99c088df3461b3430f9e78c90f0d76f' },
   @{ Repo = 'scripts/founder/seed-perps-fund.cjs';      Local = 'seed-perps-fund.cjs';                    Sha = 'fe3bb1daa3b884d09c7c5266be53d7eeb062366696134962f87af50d44358fae' },
   @{ Repo = 'scripts/founder/verify-perps-deploy.cjs';  Local = 'verify-perps-deploy.cjs';                Sha = 'e18d4ca580dbfb30f6f4d6888956aa764a20edff770c3a5c70f3d25b125e1e61' },
-  @{ Repo = 'scripts/founder/safe-exec.cjs';            Local = 'safe-exec.cjs';                          Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' }
+  @{ Repo = 'scripts/founder/safe-exec.cjs';            Local = 'safe-exec.cjs';                          Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' },
+  @{ Repo = 'scripts/founder/send-native.cjs';          Local = 'send-native.cjs';                        Sha = 'a8eff5cf541e284ed92ab7fc23acd7f516c7aff76a412365a83b9263d0261dee' }
 )
 
 foreach ($f in $Files) {
