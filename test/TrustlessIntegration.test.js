@@ -60,7 +60,7 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
   // ════════════════════════════════════════════════════════════════════════
 
   describe("Full Marketplace → Escrow → Arbitration Flow", function () {
-    let marketplace, arbitration, participation, mockEscrow, xom;
+    let marketplace, arbitration, participation, registration, mockEscrow, xom;
     let owner, oddao;
     let arbitrators; // 10 signers for the arbitration pool
     let buyer, seller, other;
@@ -73,7 +73,17 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
     const SEVEN_DAYS = 7 * 24 * 60 * 60;
 
     const VoteType = { None: 0, Release: 1, Refund: 2 };
-    const DisputeStatus = { Active: 0, Resolved: 1, Appealed: 2, DefaultResolved: 3, PendingSelection: 4, AppealPendingSelection: 5 };
+    const DisputeStatus = {
+      Active: 0,
+      Resolved: 1,
+      Appealed: 2,
+      DefaultResolved: 3,
+      PendingSelection: 4,
+      AppealPendingSelection: 5,
+      // Selection failed twice / both panels silent: fee refunded, escrow
+      // unfrozen, no one-sided payout.
+      Cancelled: 6,
+    };
 
     // EIP-712 types for marketplace listing
     const LISTING_TYPES = {
@@ -143,6 +153,14 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       const MockParticipation = await ethers.getContractFactory("MockArbitrationParticipation");
       participation = await MockParticipation.deploy();
 
+      // ── Deploy the KYC source the arbitrator gate reads ──
+      // registerArbitrator gates on KYC tier 2 through `registration`; the
+      // participation contract is no longer the qualification source (that
+      // changed 2026-10-20). Without this the gate sees address(0) and every
+      // registration reverts NotQualifiedArbitrator.
+      const MockRegistration = await ethers.getContractFactory("MockOmniRegistration");
+      registration = await MockRegistration.deploy();
+
       // ── Deploy MockArbitrationEscrow ──
       const MockEscrow = await ethers.getContractFactory("MockArbitrationEscrow");
       mockEscrow = await MockEscrow.deploy();
@@ -159,9 +177,11 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
         ],
         { initializer: "initialize", kind: "uups", constructorArgs: [ethers.ZeroAddress] }
       );
+      await arbitration.setRegistration(await registration.getAddress());
 
       // ── Register 10 arbitrators with stakes ──
       for (const arb of arbitrators) {
+        await registration.setKycTier2(arb.address, true);
         await participation.setCanBeValidator(arb.address, true);
         await participation.setTotalScore(arb.address, 75);
         await xom.mint(arb.address, ethers.parseEther("20000"));
@@ -255,7 +275,17 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       const evidence = await arbitration.getEvidence(1);
       expect(evidence.length).to.equal(2);
 
-      // ── Step 6: Three arbitrators vote (2 Refund, 1 Release) ──
+      // ── Step 6: Seated judges post the seat bond, then vote ──
+      // Panel hardening (2026-10-20): castVote refuses until the judge has
+      // 1x the disputed amount at stake (SEAT_BOND_BPS = 10,000). The bond is
+      // returned after the challenge window unless a review overturns.
+      const seatBond = await arbitration.seatBondFor(1);
+      for (const judge of arbSigners) {
+        await xom.connect(judge).approve(await arbitration.getAddress(), seatBond);
+        await arbitration.connect(judge).postSeatBond(1);
+      }
+
+      // Three arbitrators vote (2 Refund, 1 Release)
       await arbitration.connect(arbSigners[0]).castVote(1, VoteType.Refund);
       await arbitration.connect(arbSigners[1]).castVote(1, VoteType.Refund);
 
@@ -292,7 +322,12 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
         arbitrators.find((a) => a.address === addr)
       );
 
-      // ── Resolve with Release (2-of-3) ──
+      // ── Seat bond, then resolve with Release (2-of-3) ──
+      const lifecycleBond = await arbitration.seatBondFor(1);
+      for (const judge of arbSigners) {
+        await xom.connect(judge).approve(await arbitration.getAddress(), lifecycleBond);
+        await arbitration.connect(judge).postSeatBond(1);
+      }
       await arbitration.connect(arbSigners[0]).castVote(1, VoteType.Release);
       await arbitration.connect(arbSigners[1]).castVote(1, VoteType.Release);
 
@@ -306,7 +341,7 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       ).to.be.revertedWithCustomError(arbitration, "DisputeAlreadyResolved");
     });
 
-    it("should handle default resolution after timeout when no arbitrators vote", async function () {
+    it("should reseat once after a silent panel, then return the dispute to status quo", async function () {
       // ── Simulate escrow and create dispute (two-phase) ──
       await mockEscrow.setEscrow(5, buyer.address, seller.address, ESCROW_AMOUNT);
       await arbitration.connect(buyer).createDispute(5);
@@ -318,21 +353,45 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       const latest = await time.latest();
       expect(dispute.deadline).to.be.closeTo(latest + SEVEN_DAYS, 5);
 
-      // ── Fast-forward past deadline ──
+      // ── Round 1: past the deadline with no verdict, a fresh panel is seated ──
+      // The old behaviour (refund the buyer immediately) was replaced by the
+      // panel-hardening reseat: a silent panel must not decide the outcome.
       await time.increase(SEVEN_DAYS + 100);
+      const reseatTx = await arbitration.connect(other).triggerDefaultResolution(1);
+      await expect(reseatTx).to.emit(arbitration, "ArbitratorReselectionScheduled");
 
-      // ── Trigger default resolution (refund to buyer) ──
-      const defaultTx = await arbitration.connect(other).triggerDefaultResolution(1);
+      const reseating = await arbitration.getDispute(1);
+      expect(reseating.status).to.equal(DisputeStatus.PendingSelection);
+      expect(reseating.releaseVotes).to.equal(0);
+      expect(reseating.refundVotes).to.equal(0);
 
-      await expect(defaultTx)
-        .to.emit(arbitration, "DisputeDefaultResolved")
-        .withArgs(1, other.address);
-      await expect(defaultTx)
-        .to.emit(arbitration, "DisputeResolved")
-        .withArgs(1, VoteType.Refund, 0, 0);
+      // Seat the second panel. Only a party may finalize (NotEscrowParty
+      // otherwise), even though the timeout trigger is permissionless.
+      await mine(2);
+      await arbitration.connect(buyer).finalizeArbitratorSelection(1);
+      const secondPanel = await arbitration.getDispute(1);
+      // Tuple access: escrowId, buyer, seller, arbitrators, releaseVotes,
+      // refundVotes, deadline, status.
+      expect(secondPanel[7]).to.equal(DisputeStatus.Active);
+      expect(secondPanel[6]).to.be.greaterThan(0);
 
-      const resolved = await arbitration.getDispute(1);
-      expect(resolved.status).to.equal(DisputeStatus.DefaultResolved);
+      // ── Round 2: silent again → status quo, not a one-sided payout ──
+      await time.increase(SEVEN_DAYS + 100);
+      const statusQuoTx = await arbitration.connect(other).triggerDefaultResolution(1);
+      const statusReceipt = await statusQuoTx.wait();
+      const eventNames = statusReceipt.logs
+        .map((log) => {
+          try {
+            return arbitration.interface.parseLog(log)?.name;
+          } catch {
+            return undefined;
+          }
+        })
+        .filter((name) => name !== undefined);
+      expect(eventNames).to.include("DisputeReturnedToStatusQuo");
+
+      const returned = await arbitration.getDispute(1);
+      expect(returned.status).to.equal(DisputeStatus.Cancelled);
     });
   });
 
