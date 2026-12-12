@@ -80,7 +80,20 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const hre = require("hardhat");
+
+// The founder's signing workstation has Node and `ethers` but no repository and
+// no Hardhat (same constraint as deploy-safe.cjs). When `hardhat` cannot be
+// resolved, fall back to the frozen artifact bundle so the SAME deploy logic
+// runs there. Nothing changes on a host where Hardhat is installed.
+let hre;
+try {
+  hre = require("hardhat");
+} catch (error) {
+  if (error === null || typeof error !== "object" || error.code !== "MODULE_NOT_FOUND") {
+    throw error;
+  }
+  hre = require("./lib/hre-standalone.cjs");
+}
 const {
   EIP170_LIMIT,
   COMPROMISED_LEGACY_DEPLOYER,
@@ -307,10 +320,17 @@ async function main() {
   const { proxyAddress, implAddress } = await deploy(
     { ethers, provider, signer },
     plan,
-    { record: chainId === MAINNET_CHAIN_ID },
+    { record: chainId === MAINNET_CHAIN_ID && hre.__bundle === undefined },
   );
   console.log(`\nNEW PROXY:          ${proxyAddress}`);
   console.log(`NEW IMPLEMENTATION: ${implAddress}`);
+  if (hre.__bundle !== undefined) {
+    console.log(
+      "\nstandalone mode: deployments/mainnet.json was NOT written (no repository here)." +
+        "\nReport the two addresses above; they are recorded from this host, which verifies" +
+        "\nthe deployed bytecode against the same artifact bundle before writing the manifest.",
+    );
+  }
   printFollowUps(plan);
   console.log(`\nnext: node scripts/deploy-perps-v2.cjs --network ${networkName} --configure --broadcast \\`);
   console.log(`        --proxy ${proxyAddress}${oracleArg ? ` --oracle ${oracleArg}` : ""}${liquidatorArg ? ` --liquidator ${liquidatorArg}` : ""}${unpauserArg ? ` --unpauser ${unpauserArg}` : ""}` +

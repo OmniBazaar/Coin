@@ -110,6 +110,37 @@ function fail(message) {
   throw new Error(message);
 }
 
+/**
+ * The frozen bundle the standalone (laptop) path runs from. Only read when the
+ * repository files are absent, so a normal checkout never depends on it.
+ * @returns The parsed `scripts/lib/perps-v2-artifacts.json`.
+ */
+function standaloneBundle() {
+  try {
+    return require("./perps-v2-artifacts.json");
+  } catch (error) {
+    fail(
+      "no repository files and no perps-v2-artifacts.json beside the script: " +
+        "download the bundle from the public Coin repository (see scripts/founder/install-perps-deploy.ps1)",
+    );
+    throw error;
+  }
+}
+
+/**
+ * Render the two integration addresses in the shape `readIntegrationAddress`
+ * expects, for the standalone path where the private Validator config is
+ * absent. The forwarder is still cross-checked against the manifest and live
+ * code by `buildPlan`, so a wrong value here cannot pass.
+ * @returns A synthetic source fragment.
+ */
+function integrationSourceFromBundle(bundle) {
+  return [
+    `OmniForwarder: "${bundle.integration.OmniForwarder}",`,
+    `PerpsCommitteeVerifier: "${bundle.integration.PerpsCommitteeVerifier}",`,
+  ].join("\n");
+}
+
 /** Contract bounds for the two oracle parameters (PerpetualSettlement). */
 const MIN_DEVIATION_BPS = 100;
 const MAX_DEVIATION_BPS = 2000;
@@ -303,8 +334,12 @@ async function buildPlan(ethers, {
   takerFeeBps, maxDeviationBps, maxGapBps, allowFrontrunExposure,
   maxOpenInterest, maxAccountNotional, maxPositionSize,
 }) {
-  const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
-  const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
+  const manifest = fs.existsSync(MANIFEST)
+    ? JSON.parse(fs.readFileSync(MANIFEST, "utf8"))
+    : standaloneBundle().manifest;
+  const integrationSource = fs.existsSync(INTEGRATION)
+    ? fs.readFileSync(INTEGRATION, "utf8")
+    : integrationSourceFromBundle(standaloneBundle());
 
   const integration = {
     perpsCommitteeVerifier: checkAddress(
@@ -578,11 +613,15 @@ async function deploy({ ethers, provider, signer }, plan, { record }) {
   // Provenance from the deployed artifact and the running code, not from the
   // source tree (CSW 7). The shared helper refuses rather than recording
   // "unknown"; settings come from the build-info job whose bytecode matches.
+  // Only computed when the record is actually written: the standalone path has
+  // no build-info on disk and records the deployment from the repository host.
   const deployedCode = await provider.getCode(implAddress);
-  const provenance = {
-    ...(await buildProvenance({ artifact: plan.artifact, deployedCode })),
-    library: lib.address,
-  };
+  const provenance = record
+    ? {
+        ...(await buildProvenance({ artifact: plan.artifact, deployedCode })),
+        library: lib.address,
+      }
+    : { library: lib.address, implementationBytecodeKeccak: ethers.keccak256(deployedCode) };
 
   if (record) {
     const manifest = plan.manifest;
