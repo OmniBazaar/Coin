@@ -41,7 +41,9 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const DIRECT = resolve(HERE, "publish-release-direct.mjs");
+const SIGNER_SCRIPT_NAME = "publish-release-direct.mjs";
+const SIGNER_SCRIPT_URL =
+  "https://raw.githubusercontent.com/OmniBazaar/Coin/main/scripts/governance/publish-release-direct.mjs";
 const RPC = process.env.OB_L1_RPC ?? "https://rpc.omnicoin.net";
 const CHAIN_ID = 88008;
 const REGISTRY_FALLBACK = "0xd8E2a242dd344BE4A61c3DdD4332717766EB648B";
@@ -64,6 +66,36 @@ function arg(flag) {
 
 function flag(name) {
   return process.argv.includes(`--${name}`);
+}
+
+/**
+ * Locate `publish-release-direct.mjs`. It normally sits beside this file in the
+ * repository, but the operator runs this from a key folder that holds only what
+ * was downloaded — so look there first and say exactly what to fetch when it is
+ * missing.
+ */
+function signerScript() {
+  const explicit = arg("--signer");
+  if (explicit) {
+    if (!existsSync(explicit)) throw new Error(`--signer ${explicit} does not exist`);
+    return resolve(explicit);
+  }
+  const candidates = [
+    resolve(HERE, SIGNER_SCRIPT_NAME),
+    resolve(process.cwd(), SIGNER_SCRIPT_NAME),
+    resolve(HERE, "..", "Coin", "scripts", "governance", SIGNER_SCRIPT_NAME),
+    resolve(process.cwd(), "..", "Coin", "scripts", "governance", SIGNER_SCRIPT_NAME),
+  ];
+  const found = candidates.find((path) => existsSync(path));
+  if (!found) {
+    throw new Error(
+      `${SIGNER_SCRIPT_NAME} is not next to this script or in the folder you ran it from.\n` +
+        `Download it into this folder with:\n\n` +
+        `  curl.exe -fsSL -o ${SIGNER_SCRIPT_NAME} ${SIGNER_SCRIPT_URL}\n\n` +
+        `or point at it with --signer <path>. Nothing was signed or sent.`,
+    );
+  }
+  return found;
 }
 
 function registryAddress() {
@@ -100,9 +132,12 @@ function readSet(file) {
   return set;
 }
 
+/** Resolved once per run, before any component is touched. */
+let signerPath;
+
 function direct(args) {
   try {
-    return execFileSync(process.execPath, [DIRECT, ...args], {
+    return execFileSync(process.execPath, [signerPath ?? signerScript(), ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -187,6 +222,10 @@ async function main() {
   if (!keyDir) throw new Error("pass --key-dir <the folder holding your .pk files>");
   const sigDir = arg("--sig-dir") ?? resolve(keyDir, "signatures");
   const execute = flag("execute");
+
+  // Resolve the signing script before touching any component, so a missing
+  // download fails on its own line instead of after a component header.
+  signerPath = signerScript();
 
   const threshold = Number(await registry.signerThreshold());
   const nonceBefore = Number(await registry.operationNonce());
