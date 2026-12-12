@@ -2,6 +2,10 @@ const { expect } = require("chai");
 const { ethers, upgrades } = require("hardhat");
 const { time, mine } = require("@nomicfoundation/hardhat-network-helpers");
 
+// Settlement token used by these integration paths (coin mode). The contract
+// binds whatever token the seller names; the escrows own the allowlist.
+const SETTLEMENT_TOKEN = "0x1eE61487F08F715055358A1F020A86c9E571ED78";
+
 /**
  * @title Trustless Architecture — Cross-Contract Integration Tests
  * @notice Validates that trustless contracts work together correctly
@@ -74,8 +78,11 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
     // EIP-712 types for marketplace listing
     const LISTING_TYPES = {
       Listing: [
+        { name: "creator", type: "address" },
         { name: "ipfsCID", type: "bytes32" },
         { name: "contentHash", type: "bytes32" },
+        { name: "paymentToken", type: "address" },
+        { name: "priceMode", type: "uint8" },
         { name: "price", type: "uint256" },
         { name: "expiry", type: "uint256" },
         { name: "nonce", type: "uint256" },
@@ -95,9 +102,19 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
     /** Sign a listing with EIP-712 using a specific signer */
     async function signListing(signer, ipfsCID, contentHash, price, expiry) {
       const domain = await getMarketplaceDomain();
-      const nonce = await marketplace.getNonce(signer.address);
-      const value = { ipfsCID, contentHash, price, expiry, nonce };
-      return signer.signTypedData(domain, LISTING_TYPES, value);
+      const nonce = ethers.toBigInt(ethers.randomBytes(16));
+      const value = {
+        creator: signer.address,
+        ipfsCID,
+        contentHash,
+        paymentToken: SETTLEMENT_TOKEN,
+        priceMode: 0,
+        price,
+        expiry,
+        nonce,
+      };
+      const signature = await signer.signTypedData(domain, LISTING_TYPES, value);
+      return { signature, nonce };
     }
 
     beforeEach(async function () {
@@ -164,14 +181,19 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
       const expiry = (await time.latest()) + SIXTY_DAYS;
-      const sig = await signListing(seller, ipfsCID, contentHash, LISTING_PRICE, expiry);
+      const { signature, nonce } = await signListing(
+        seller, ipfsCID, contentHash, LISTING_PRICE, expiry
+      );
 
       const listingTx = await marketplace
         .connect(seller)
-        .registerListing(seller.address, ipfsCID, contentHash, LISTING_PRICE, expiry, sig);
+        .registerListing(
+          seller.address, SETTLEMENT_TOKEN, 0,
+          ipfsCID, contentHash, LISTING_PRICE, expiry, nonce, signature
+        );
       await expect(listingTx)
         .to.emit(marketplace, "ListingRegistered")
-        .withArgs(1, seller.address, ipfsCID, contentHash, LISTING_PRICE, expiry);
+        .withArgs(1, seller.address, SETTLEMENT_TOKEN, 0, ipfsCID, contentHash, LISTING_PRICE, expiry);
 
       // Verify listing is valid on-chain
       expect(await marketplace.isListingValid(1)).to.be.true;
@@ -254,7 +276,7 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(seller)
-        .registerListingDirect(ipfsCID, contentHash, LISTING_PRICE, 0);
+        .registerListingDirect(SETTLEMENT_TOKEN, 0, ipfsCID, contentHash, LISTING_PRICE, 0);
       expect(await marketplace.isListingValid(1)).to.be.true;
 
       // ── Simulate escrow creation ──
@@ -952,7 +974,7 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(user1)
-        .registerListingDirect(ipfsCID, contentHash, LISTING_PRICE, 0);
+        .registerListingDirect(SETTLEMENT_TOKEN, 0, ipfsCID, contentHash, LISTING_PRICE, 0);
 
       expect(await marketplace.isListingValid(1)).to.be.true;
       expect(await marketplace.listingCount(user1.address)).to.equal(1);
@@ -1019,7 +1041,7 @@ describe("Trustless Architecture — Cross-Contract Integration", function () {
       await expect(
         marketplace
           .connect(user1)
-          .registerListingDirect(randomBytes32(), randomBytes32(), LISTING_PRICE, 0)
+          .registerListingDirect(SETTLEMENT_TOKEN, 0, randomBytes32(), randomBytes32(), LISTING_PRICE, 0)
       ).to.be.revertedWithCustomError(marketplace, "EnforcedPause");
     });
   });

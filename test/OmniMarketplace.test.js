@@ -27,24 +27,45 @@ describe("OmniMarketplace", function () {
     };
   }
 
-  // EIP-712 types for Listing
+  // Settlement token used by most tests. The contract binds whatever token the
+  // seller names; it does not keep its own allowlist (settlement escrows do,
+  // per chain), so any non-zero address exercises the coin path.
+  const TOKEN = "0x1eE61487F08F715055358A1F020A86c9E571ED78";
+  const TOKEN_USDC = "0x81f4072fCca24d373FFCB34c248995DFC6c1219C";
+  const PRICE_MODE_COIN = 0;
+  const PRICE_MODE_USD = 1;
+
+  // EIP-712 types for Listing. Order MUST match LISTING_TYPEHASH in the contract.
   const LISTING_TYPES = {
     Listing: [
+      { name: "creator", type: "address" },
       { name: "ipfsCID", type: "bytes32" },
       { name: "contentHash", type: "bytes32" },
+      { name: "paymentToken", type: "address" },
+      { name: "priceMode", type: "uint8" },
       { name: "price", type: "uint256" },
       { name: "expiry", type: "uint256" },
       { name: "nonce", type: "uint256" },
     ],
   };
 
-  // Helper: sign a listing with EIP-712
-  async function signListing(signer, ipfsCID, contentHash, price, expiry) {
+  // Helper: sign a listing with EIP-712. `opts.nonce` lets a test make a
+  // signature it will replay; otherwise every call gets a fresh salt.
+  async function signListing(signer, ipfsCID, contentHash, price, expiry, opts = {}) {
     const domain = await getDomain();
-    const nonce = await marketplace.getNonce(signer.address);
-    const value = { ipfsCID, contentHash, price, expiry, nonce };
+    const nonce = opts.nonce ?? ethers.toBigInt(ethers.randomBytes(16));
+    const value = {
+      creator: opts.creator ?? signer.address,
+      ipfsCID,
+      contentHash,
+      paymentToken: opts.paymentToken ?? TOKEN,
+      priceMode: opts.priceMode ?? PRICE_MODE_COIN,
+      price,
+      expiry,
+      nonce,
+    };
     const signature = await signer.signTypedData(domain, LISTING_TYPES, value);
-    return signature;
+    return { signature, nonce, value };
   }
 
   beforeEach(async function () {
@@ -102,7 +123,7 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, futureExpiry);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, futureExpiry);
 
       const listing = await marketplace.listings(1);
       expect(listing.creator).to.equal(creator.address);
@@ -122,10 +143,10 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(ipfsCID, contentHash, PRICE, futureExpiry)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, futureExpiry)
       )
         .to.emit(marketplace, "ListingRegistered")
-        .withArgs(1, creator.address, ipfsCID, contentHash, PRICE, futureExpiry);
+        .withArgs(1, creator.address, TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, futureExpiry);
     });
 
     it("Should increment nextListingId", async function () {
@@ -134,7 +155,7 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       expect(await marketplace.nextListingId()).to.equal(2);
     });
@@ -145,7 +166,7 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       expect(await marketplace.listingCount(creator.address)).to.equal(1);
       expect(
@@ -159,7 +180,7 @@ describe("OmniMarketplace", function () {
 
       const tx = await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       const block = await tx.getBlock();
 
       const listing = await marketplace.listings(1);
@@ -176,7 +197,7 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(ipfsCID, contentHash, PRICE, tooFar)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, tooFar)
       ).to.be.revertedWithCustomError(marketplace, "ExpiryTooFar");
     });
 
@@ -190,7 +211,7 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(ipfsCID, contentHash, PRICE, exactMax)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, exactMax)
       ).to.not.be.reverted;
     });
 
@@ -200,12 +221,12 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, randomBytes32(), PRICE, 0)
       ).to.be.revertedWithCustomError(marketplace, "DuplicateListing");
     });
 
@@ -215,12 +236,12 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       await expect(
         marketplace
           .connect(creator2)
-          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, randomBytes32(), PRICE, 0)
       ).to.not.be.reverted;
 
       expect(await marketplace.getListingByCID(creator.address, ipfsCID)).to.equal(1);
@@ -233,14 +254,14 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       await time.increase(SIXTY_DAYS + 1);
 
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, randomBytes32(), PRICE, 0)
       ).to.not.be.reverted;
 
       expect(await marketplace.getListingByCID(creator.address, ipfsCID)).to.equal(2);
@@ -250,7 +271,7 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(randomBytes32(), randomBytes32(), 0, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, randomBytes32(), randomBytes32(), 0, 0)
       ).to.be.revertedWithCustomError(marketplace, "ZeroPrice");
     });
 
@@ -259,6 +280,8 @@ describe("OmniMarketplace", function () {
         marketplace
           .connect(creator)
           .registerListingDirect(
+            TOKEN,
+            PRICE_MODE_COIN,
             ethers.ZeroHash,
             randomBytes32(),
             PRICE,
@@ -272,6 +295,8 @@ describe("OmniMarketplace", function () {
         marketplace
           .connect(creator)
           .registerListingDirect(
+            TOKEN,
+            PRICE_MODE_COIN,
             randomBytes32(),
             ethers.ZeroHash,
             PRICE,
@@ -285,37 +310,49 @@ describe("OmniMarketplace", function () {
   // 3. registerListing (EIP-712 signature)
   // ================================================================
   describe("registerListing (EIP-712)", function () {
-    it("Should accept a valid EIP-712 signature", async function () {
+    it("Should record creator, token and price mode from a valid signature", async function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
       const expiry = (await time.latest()) + SIXTY_DAYS;
 
-      const sig = await signListing(creator, ipfsCID, contentHash, PRICE, expiry);
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, PRICE, expiry
+      );
 
       await expect(
         marketplace
           .connect(owner) // relayer submits on behalf of creator
-          .registerListing(creator.address, ipfsCID, contentHash, PRICE, expiry, sig)
+          .registerListing(
+            creator.address, TOKEN, PRICE_MODE_COIN,
+            ipfsCID, contentHash, PRICE, expiry, nonce, signature
+          )
       )
         .to.emit(marketplace, "ListingRegistered")
-        .withArgs(1, creator.address, ipfsCID, contentHash, PRICE, expiry);
+        .withArgs(1, creator.address, TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, expiry);
 
       const listing = await marketplace.listings(1);
       expect(listing.creator).to.equal(creator.address);
+      expect(listing.paymentToken).to.equal(TOKEN);
+      expect(listing.priceMode).to.equal(PRICE_MODE_COIN);
+      expect(listing.price).to.equal(PRICE);
       expect(listing.active).to.be.true;
+      expect(await marketplace.isNonceUsed(creator.address, nonce)).to.be.true;
     });
 
     it("Should reject a signature from a different signer", async function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
       const expiry = (await time.latest()) + SIXTY_DAYS;
+      const nonce = 4242n;
 
       // creator2 signs but we claim creator is the creator
       const domain = await getDomain();
-      const nonce = await marketplace.getNonce(creator.address);
-      const sig = await creator2.signTypedData(domain, LISTING_TYPES, {
+      const signature = await creator2.signTypedData(domain, LISTING_TYPES, {
+        creator: creator.address,
         ipfsCID,
         contentHash,
+        paymentToken: TOKEN,
+        priceMode: PRICE_MODE_COIN,
         price: PRICE,
         expiry,
         nonce,
@@ -324,49 +361,130 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(owner)
-          .registerListing(creator.address, ipfsCID, contentHash, PRICE, expiry, sig)
+          .registerListing(
+            creator.address, TOKEN, PRICE_MODE_COIN,
+            ipfsCID, contentHash, PRICE, expiry, nonce, signature
+          )
       ).to.be.revertedWithCustomError(marketplace, "InvalidSignature");
     });
 
-    it("Should increment the nonce after successful registration", async function () {
-      expect(await marketplace.getNonce(creator.address)).to.equal(0);
-
+    it("Should reject a relayer that changes the settlement token", async function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
       const expiry = (await time.latest()) + SIXTY_DAYS;
 
-      const sig = await signListing(creator, ipfsCID, contentHash, PRICE, expiry);
-      await marketplace
-        .connect(owner)
-        .registerListing(creator.address, ipfsCID, contentHash, PRICE, expiry, sig);
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, PRICE, expiry
+      );
 
-      expect(await marketplace.getNonce(creator.address)).to.equal(1);
+      await expect(
+        marketplace
+          .connect(owner)
+          .registerListing(
+            creator.address, TOKEN_USDC, PRICE_MODE_COIN,
+            ipfsCID, contentHash, PRICE, expiry, nonce, signature
+          )
+      ).to.be.revertedWithCustomError(marketplace, "InvalidSignature");
     });
 
-    it("Should reject replay of same signature (nonce used)", async function () {
-      const ipfsCID1 = randomBytes32();
-      const ipfsCID2 = randomBytes32();
+    it("Should reject a relayer that changes the price mode", async function () {
+      const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
       const expiry = (await time.latest()) + SIXTY_DAYS;
 
-      const sig = await signListing(
-        creator,
-        ipfsCID1,
-        contentHash,
-        PRICE,
-        expiry
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, PRICE, expiry
+      );
+
+      await expect(
+        marketplace
+          .connect(owner)
+          .registerListing(
+            creator.address, TOKEN, PRICE_MODE_USD,
+            ipfsCID, contentHash, PRICE, expiry, nonce, signature
+          )
+      ).to.be.revertedWithCustomError(marketplace, "InvalidSignature");
+    });
+
+    it("Should register a dollar-priced listing with zero token", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      const expiry = (await time.latest()) + SIXTY_DAYS;
+      const usdMicros = 12_000_000n; // $12.00
+
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, usdMicros, expiry,
+        { paymentToken: ethers.ZeroAddress, priceMode: PRICE_MODE_USD }
       );
 
       await marketplace
         .connect(owner)
-        .registerListing(creator.address, ipfsCID1, contentHash, PRICE, expiry, sig);
+        .registerListing(
+          creator.address, ethers.ZeroAddress, PRICE_MODE_USD,
+          ipfsCID, contentHash, usdMicros, expiry, nonce, signature
+        );
 
-      // Attempt to replay the same signature with a different CID
+      const listing = await marketplace.listings(1);
+      expect(listing.paymentToken).to.equal(ethers.ZeroAddress);
+      expect(listing.priceMode).to.equal(PRICE_MODE_USD);
+      expect(listing.price).to.equal(usdMicros);
+    });
+
+    it("Should reject a coin listing with a zero token", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      const expiry = (await time.latest()) + SIXTY_DAYS;
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, PRICE, expiry,
+        { paymentToken: ethers.ZeroAddress }
+      );
+
       await expect(
         marketplace
           .connect(owner)
-          .registerListing(creator.address, ipfsCID2, contentHash, PRICE, expiry, sig)
-      ).to.be.revertedWithCustomError(marketplace, "InvalidSignature");
+          .registerListing(
+            creator.address, ethers.ZeroAddress, PRICE_MODE_COIN,
+            ipfsCID, contentHash, PRICE, expiry, nonce, signature
+          )
+      ).to.be.revertedWithCustomError(marketplace, "MissingPaymentToken");
+    });
+
+    it("Should reject an unknown price mode", async function () {
+      await expect(
+        marketplace
+          .connect(creator)
+          .registerListingDirect(
+            TOKEN, 2, randomBytes32(), randomBytes32(), PRICE, 0
+          )
+      ).to.be.revertedWithCustomError(marketplace, "InvalidPriceMode");
+    });
+
+    it("Should consume the salt exactly once (replay rejected)", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      const expiry = (await time.latest()) + SIXTY_DAYS;
+
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, PRICE, expiry
+      );
+
+      await marketplace
+        .connect(owner)
+        .registerListing(
+          creator.address, TOKEN, PRICE_MODE_COIN,
+          ipfsCID, contentHash, PRICE, expiry, nonce, signature
+        );
+
+      // Same salt, different content: the CID dedup would not fire, so the
+      // only thing that can reject this is the consumed-salt guard.
+      await expect(
+        marketplace
+          .connect(owner)
+          .registerListing(
+            creator.address, TOKEN, PRICE_MODE_COIN,
+            randomBytes32(), randomBytes32(), PRICE, expiry, nonce, signature
+          )
+      ).to.be.revertedWithCustomError(marketplace, "NonceAlreadyUsed");
     });
 
     it("Should reject a signed listing with expiry 0", async function () {
@@ -376,13 +494,95 @@ describe("OmniMarketplace", function () {
       // The signed path requires the creator to name a real expiry. A relayer
       // must not be able to hold a "use the default" signature and submit it
       // later. Only the direct path may use 0 for the default.
-      const sig = await signListing(creator, ipfsCID, contentHash, PRICE, 0);
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, PRICE, 0
+      );
 
       await expect(
         marketplace
           .connect(owner)
-          .registerListing(creator.address, ipfsCID, contentHash, PRICE, 0, sig)
+          .registerListing(
+            creator.address, TOKEN, PRICE_MODE_COIN,
+            ipfsCID, contentHash, PRICE, 0, nonce, signature
+          )
       ).to.be.revertedWithCustomError(marketplace, "InvalidExpiry");
+    });
+  });
+
+  // ================================================================
+  // 3b. Every settlement token the escrow supports
+  // ================================================================
+  describe("settlement tokens", function () {
+    // The OmniCoin escrow allowlist (read on chain 2026-12-12) is the XOM
+    // ERC-20 wrapper and Bridged USDC. The contract binds whichever token the
+    // seller names; these cases prove each one is recorded exactly, with its
+    // own decimals, and that a dollar price may pin a stablecoin.
+    const cases = [
+      { name: "XOM (18 decimals)", token: TOKEN, decimals: 18, price: ethers.parseEther("12.5") },
+      { name: "Bridged USDC (6 decimals)", token: TOKEN_USDC, decimals: 6, price: 12_500000n },
+    ];
+
+    for (const tokenCase of cases) {
+      it(`records a signed coin listing in ${tokenCase.name}`, async function () {
+        const ipfsCID = randomBytes32();
+        const contentHash = randomBytes32();
+        const expiry = (await time.latest()) + SIXTY_DAYS;
+        const { signature, nonce } = await signListing(
+          creator, ipfsCID, contentHash, tokenCase.price, expiry,
+          { paymentToken: tokenCase.token }
+        );
+
+        await expect(
+          marketplace.connect(owner).registerListing(
+            creator.address, tokenCase.token, PRICE_MODE_COIN,
+            ipfsCID, contentHash, tokenCase.price, expiry, nonce, signature
+          )
+        )
+          .to.emit(marketplace, "ListingRegistered")
+          .withArgs(
+            1, creator.address, tokenCase.token, PRICE_MODE_COIN,
+            ipfsCID, contentHash, tokenCase.price, expiry
+          );
+
+        const listing = await marketplace.listings(1);
+        expect(listing.paymentToken).to.equal(tokenCase.token);
+        expect(listing.price).to.equal(tokenCase.price);
+      });
+
+      it(`records a direct coin listing in ${tokenCase.name}`, async function () {
+        const ipfsCID = randomBytes32();
+        const contentHash = randomBytes32();
+        await marketplace
+          .connect(creator)
+          .registerListingDirect(
+            tokenCase.token, PRICE_MODE_COIN, ipfsCID, contentHash,
+            tokenCase.price, 0
+          );
+        const listing = await marketplace.listings(1);
+        expect(listing.paymentToken).to.equal(tokenCase.token);
+        expect(listing.price).to.equal(tokenCase.price);
+      });
+    }
+
+    it("records a dollar price that pins USDC", async function () {
+      const ipfsCID = randomBytes32();
+      const contentHash = randomBytes32();
+      const expiry = (await time.latest()) + SIXTY_DAYS;
+      const usdMicros = 12_500000n;
+      const { signature, nonce } = await signListing(
+        creator, ipfsCID, contentHash, usdMicros, expiry,
+        { paymentToken: TOKEN_USDC, priceMode: PRICE_MODE_USD }
+      );
+
+      await marketplace.connect(owner).registerListing(
+        creator.address, TOKEN_USDC, PRICE_MODE_USD,
+        ipfsCID, contentHash, usdMicros, expiry, nonce, signature
+      );
+
+      const listing = await marketplace.listings(1);
+      expect(listing.paymentToken).to.equal(TOKEN_USDC);
+      expect(listing.priceMode).to.equal(PRICE_MODE_USD);
+      expect(listing.price).to.equal(usdMicros);
     });
   });
 
@@ -398,7 +598,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       listingId = 1;
     });
 
@@ -458,7 +658,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       listingId = 1;
     });
 
@@ -539,7 +739,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       listingId = 1;
     });
 
@@ -601,7 +801,7 @@ describe("OmniMarketplace", function () {
       storedContentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, storedContentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, storedContentHash, PRICE, 0);
       listingId = 1;
     });
 
@@ -635,7 +835,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       listingId = 1;
     });
 
@@ -667,7 +867,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       expect(await marketplace.getListingByCID(creator.address, ipfsCID)).to.equal(1);
     });
@@ -701,7 +901,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       const tx = await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       const block = await tx.getBlock();
 
       const listing = await marketplace.listings(1);
@@ -720,6 +920,8 @@ describe("OmniMarketplace", function () {
         marketplace
           .connect(creator)
           .registerListingDirect(
+            TOKEN,
+            PRICE_MODE_COIN,
             randomBytes32(),
             randomBytes32(),
             PRICE,
@@ -734,7 +936,7 @@ describe("OmniMarketplace", function () {
       const ipfsCID = randomBytes32();
       const contentHash = randomBytes32();
       const expiry = (await time.latest()) + SIXTY_DAYS;
-      const sig = await signListing(
+      const { signature, nonce } = await signListing(
         creator,
         ipfsCID,
         contentHash,
@@ -745,7 +947,10 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(owner)
-          .registerListing(creator.address, ipfsCID, contentHash, PRICE, expiry, sig)
+          .registerListing(
+            creator.address, TOKEN, PRICE_MODE_COIN,
+            ipfsCID, contentHash, PRICE, expiry, nonce, signature
+          )
       ).to.be.revertedWithCustomError(marketplace, "EnforcedPause");
     });
 
@@ -757,6 +962,8 @@ describe("OmniMarketplace", function () {
         marketplace
           .connect(creator)
           .registerListingDirect(
+            TOKEN,
+            PRICE_MODE_COIN,
             randomBytes32(),
             randomBytes32(),
             PRICE,
@@ -787,10 +994,10 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(cid1, hash1, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, cid1, hash1, PRICE, 0);
       await marketplace
         .connect(creator2)
-        .registerListingDirect(cid2, hash2, ethers.parseEther("50"), 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, cid2, hash2, ethers.parseEther("50"), 0);
 
       expect(await marketplace.listingCount(creator.address)).to.equal(1);
       expect(await marketplace.listingCount(creator2.address)).to.equal(1);
@@ -807,10 +1014,10 @@ describe("OmniMarketplace", function () {
 
       await marketplace
         .connect(creator)
-        .registerListingDirect(cid1, randomBytes32(), PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, cid1, randomBytes32(), PRICE, 0);
       await marketplace
         .connect(creator)
-        .registerListingDirect(cid2, randomBytes32(), PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, cid2, randomBytes32(), PRICE, 0);
 
       expect(await marketplace.listingCount(creator.address)).to.equal(2);
 
@@ -831,7 +1038,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       // Fast-forward past expiry
       await time.increase(SIXTY_DAYS + 100);
@@ -844,8 +1051,8 @@ describe("OmniMarketplace", function () {
       expect(listing.active).to.be.false;
     });
 
-    it("Should handle getNonce correctly for unused address", async function () {
-      expect(await marketplace.getNonce(other.address)).to.equal(0);
+    it("Should report an unused salt as unused", async function () {
+      expect(await marketplace.isNonceUsed(other.address, 1n)).to.be.false;
     });
 
     it("Should store createdAt timestamp correctly", async function () {
@@ -854,35 +1061,41 @@ describe("OmniMarketplace", function () {
 
       const tx = await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
       const block = await tx.getBlock();
 
       const listing = await marketplace.listings(1);
       expect(listing.createdAt).to.equal(block.timestamp);
     });
 
-    it("Should handle successive EIP-712 listings with correct nonces", async function () {
-      // First listing
+    it("Should accept two signed listings that share one salt value", async function () {
+      // Salts are per-signature, not a sequential counter: two listings signed
+      // with DIFFERENT salts must both land even if created back to back, and
+      // each salt is consumed once.
       const cid1 = randomBytes32();
       const hash1 = randomBytes32();
       const expiry1 = (await time.latest()) + SIXTY_DAYS;
-      const sig1 = await signListing(creator, cid1, hash1, PRICE, expiry1);
+      const first = await signListing(creator, cid1, hash1, PRICE, expiry1);
       await marketplace
         .connect(owner)
-        .registerListing(creator.address, cid1, hash1, PRICE, expiry1, sig1);
+        .registerListing(
+          creator.address, TOKEN, PRICE_MODE_COIN,
+          cid1, hash1, PRICE, expiry1, first.nonce, first.signature
+        );
 
-      expect(await marketplace.getNonce(creator.address)).to.equal(1);
-
-      // Second listing (nonce is now 1)
       const cid2 = randomBytes32();
       const hash2 = randomBytes32();
       const expiry2 = (await time.latest()) + SIXTY_DAYS;
-      const sig2 = await signListing(creator, cid2, hash2, PRICE, expiry2);
+      const second = await signListing(creator, cid2, hash2, PRICE, expiry2);
       await marketplace
         .connect(owner)
-        .registerListing(creator.address, cid2, hash2, PRICE, expiry2, sig2);
+        .registerListing(
+          creator.address, TOKEN, PRICE_MODE_COIN,
+          cid2, hash2, PRICE, expiry2, second.nonce, second.signature
+        );
 
-      expect(await marketplace.getNonce(creator.address)).to.equal(2);
+      expect(await marketplace.isNonceUsed(creator.address, first.nonce)).to.be.true;
+      expect(await marketplace.isNonceUsed(creator.address, second.nonce)).to.be.true;
       expect(await marketplace.nextListingId()).to.equal(3);
     });
 
@@ -891,7 +1104,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       await marketplace.connect(owner).pause();
 
@@ -910,7 +1123,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       await expect(
         marketplace
@@ -927,7 +1140,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       const MODERATOR_ROLE = await marketplace.MODERATOR_ROLE();
       await marketplace.grantRole(MODERATOR_ROLE, other.address);
@@ -949,7 +1162,7 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(ipfsCID, randomBytes32(), PRICE, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, randomBytes32(), PRICE, 0)
       ).to.not.be.reverted;
     });
 
@@ -958,7 +1171,7 @@ describe("OmniMarketplace", function () {
       const contentHash = randomBytes32();
       await marketplace
         .connect(creator)
-        .registerListingDirect(ipfsCID, contentHash, PRICE, 0);
+        .registerListingDirect(TOKEN, PRICE_MODE_COIN, ipfsCID, contentHash, PRICE, 0);
 
       const MODERATOR_ROLE = await marketplace.MODERATOR_ROLE();
       await marketplace.grantRole(MODERATOR_ROLE, other.address);
@@ -976,13 +1189,13 @@ describe("OmniMarketplace", function () {
       for (let i = 0; i < 50; i++) {
         await marketplace
           .connect(creator)
-          .registerListingDirect(randomBytes32(), randomBytes32(), PRICE, 0);
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, randomBytes32(), randomBytes32(), PRICE, 0);
       }
 
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(randomBytes32(), randomBytes32(), PRICE, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, randomBytes32(), randomBytes32(), PRICE, 0)
       ).to.be.revertedWithCustomError(marketplace, "DailyLimitExceeded");
 
       await marketplace.grantRole(IMPORTER_ROLE, creator.address);
@@ -991,7 +1204,7 @@ describe("OmniMarketplace", function () {
       await expect(
         marketplace
           .connect(creator)
-          .registerListingDirect(randomBytes32(), randomBytes32(), PRICE, 0)
+          .registerListingDirect(TOKEN, PRICE_MODE_COIN, randomBytes32(), randomBytes32(), PRICE, 0)
       ).to.not.be.reverted;
     });
   });

@@ -64,6 +64,15 @@ error UnauthorizedUpgrade();
 /// @notice Upgrade timelock period has not elapsed
 error UpgradeTimelockActive();
 
+/// @notice Price mode is not one this contract knows
+error InvalidPriceMode(uint8 priceMode);
+
+/// @notice A coin-priced listing must name the token its price is quoted in
+error MissingPaymentToken();
+
+/// @notice This seller salt has already been used by an accepted registration
+error NonceAlreadyUsed(address creator, uint256 nonce);
+
 /**
  * @title OmniMarketplace
  * @author OmniBazaar Team
@@ -110,13 +119,27 @@ contract OmniMarketplace is
     // ══════════════════════════════════════════════════════════════════
 
     /// @notice On-chain listing record
+    /// @dev `paymentToken` is the token the price is quoted in — the seller's
+    ///      settlement (receive) token, which equals the token a buyer pays
+    ///      when the sale needs no swap. It is zero for a dollar-priced listing
+    ///      whose seller did not pin a stablecoin; the buyer then chooses any
+    ///      stablecoin the settlement escrow accepts.
+    ///
+    ///      `price` is an amount in `paymentToken` base units when `priceMode`
+    ///      is {PRICE_MODE_COIN}. When `priceMode` is {PRICE_MODE_USD} it is
+    ///      the dollar value in millionths of a US dollar, and `paymentToken`
+    ///      is either zero or the stablecoin the seller pinned. Binding both
+    ///      values in the seller's signature is what stops a relayer from
+    ///      quietly re-denominating a listing in a different asset.
     struct Listing {
         address creator;
+        address paymentToken;
         bytes32 ipfsCID;
         bytes32 contentHash;
         uint256 price;
         uint256 expiry;
         uint256 createdAt;
+        uint8 priceMode;
         bool active;
     }
 
@@ -124,10 +147,25 @@ contract OmniMarketplace is
     //                            CONSTANTS
     // ══════════════════════════════════════════════════════════════════
 
+    /// @notice Price is an amount of `paymentToken`, in that token's base units
+    uint8 public constant PRICE_MODE_COIN = 0;
+
+    /// @notice Price is a US-dollar value in millionths (6 decimals)
+    uint8 public constant PRICE_MODE_USD = 1;
+
     /// @notice EIP-712 typehash for listing registration
+    /// @dev The creator is part of the signed struct, not only compared after
+    ///      recovery: a signature can never be replayed by a different seller,
+    ///      and the settlement token and price mode are bound exactly like the
+    ///      price. `nonce` is a seller-chosen single-use salt (any uint256),
+    ///      not a sequential counter: a relayer must be able to retry the same
+    ///      signed registration until the chain accepts it, which a counter
+    ///      would make impossible whenever two listings are created close
+    ///      together. Replay is prevented by {usedNonce}.
     bytes32 public constant LISTING_TYPEHASH = keccak256(
-        "Listing(bytes32 ipfsCID,bytes32 contentHash,uint256 price,"
-        "uint256 expiry,uint256 nonce)"
+        "Listing(address creator,bytes32 ipfsCID,bytes32 contentHash,"
+        "address paymentToken,uint8 priceMode,uint256 price,uint256 expiry,"
+        "uint256 nonce)"
     );
 
     /// @notice Role for the emergency pause guardian
@@ -209,9 +247,14 @@ contract OmniMarketplace is
     /// @notice Per-creator total listings ever created
     mapping(address => uint256) public totalListingsCreated;
 
-    /// @notice Nonce per creator for replay protection
-    mapping(address => uint256) public nonces;
-
+    /// @notice Whether a seller's signed-listing salt has been consumed
+    /// @dev `usedNonce[creator][nonce]` is set when a signed registration is
+    ///      accepted. The seller picks any uint256 salt and signs it; the
+    ///      contract refuses to use the same (creator, salt) twice. This is
+    ///      what makes a relayer's retry safe: the same signature keeps working
+    ///      until one submission lands, and after it lands a replay is a no-op
+    ///      revert rather than a second listing.
+    mapping(address => mapping(uint256 => bool)) public usedNonce;
     /// @notice Per-seller CID to listing ID mapping (deduplication)
     /// @dev Keyed by seller first: two different sellers may list the same
     ///      content, but one seller cannot have two live listings for the same
@@ -250,7 +293,7 @@ contract OmniMarketplace is
      *   - upgradeScheduledAt     (1 slot)
      * Total sequential slots: 4
      * Mappings (6): listings, listingCount, totalListingsCreated,
-     *   nonces, cidToListingId (now seller => CID => id), dailyListingCount
+     *   usedNonce, cidToListingId (now seller => CID => id), dailyListingCount
      *   — do not consume sequential slots per OZ convention
      *
      * Pre-mainnet: gap set to 50. Reduce by N when adding N new state variables.
@@ -264,13 +307,19 @@ contract OmniMarketplace is
     /// @notice Emitted when a listing is registered on-chain
     /// @param listingId Unique listing identifier
     /// @param creator Address that created the listing
+    /// @param paymentToken Token the price is quoted in, or zero for a
+    ///        dollar-priced listing with no pinned stablecoin
+    /// @param priceMode {PRICE_MODE_COIN} or {PRICE_MODE_USD}
     /// @param ipfsCID IPFS content identifier
     /// @param contentHash Keccak256 hash of the listing content
-    /// @param price Listing price in XOM (18 decimals)
+    /// @param price Amount in `paymentToken` base units (coin mode) or
+    ///        millionths of a US dollar (USD mode)
     /// @param expiry Expiry timestamp
     event ListingRegistered(
         uint256 indexed listingId,
         address indexed creator,
+        address indexed paymentToken,
+        uint8 priceMode,
         bytes32 ipfsCID,
         bytes32 contentHash,
         uint256 price,
@@ -310,8 +359,8 @@ contract OmniMarketplace is
 
     /// @notice Emitted when listing price is updated
     /// @param listingId Updated listing identifier
-    /// @param oldPrice Previous price in XOM
-    /// @param newPrice New price in XOM
+    /// @param oldPrice Previous price in the listing's payment token
+    /// @param newPrice New price in the listing's payment token
     event ListingPriceUpdated(
         uint256 indexed listingId,
         uint256 oldPrice,
@@ -420,24 +469,33 @@ contract OmniMarketplace is
      *      relayers can submit signed listings on behalf of creators.
      *
      * @param creator Address of the listing creator (signer)
+     * @param paymentToken Token the price is quoted in (zero when a USD
+     *        listing pins no stablecoin)
+     * @param priceMode {PRICE_MODE_COIN} or {PRICE_MODE_USD}
      * @param ipfsCID IPFS content identifier
-     * @param contentHash Keccak256 hash of listing content
-     * @param price Listing price in XOM (18 decimals)
-     * @param expiry Expiry timestamp (0 = use default)
+     * @param contentHash Keccak256 of listing content
+     * @param price Amount in `paymentToken` base units (coin) or millionths
+     *        of a US dollar (USD)
+     * @param expiry Expiry timestamp (must be non-zero on the signed path)
+     * @param nonce Seller-chosen single-use salt bound by the signature
      * @param signature Creator's EIP-712 signature
      */
     function registerListing(
         address creator,
+        address paymentToken,
+        uint8 priceMode,
         bytes32 ipfsCID,
         bytes32 contentHash,
         uint256 price,
         uint256 expiry,
+        uint256 nonce,
         bytes calldata signature
     ) external nonReentrant whenNotPaused {
         if (creator == address(0)) revert ZeroAddress();
         if (ipfsCID == bytes32(0)) revert InvalidIPFSCID();
         if (contentHash == bytes32(0)) revert InvalidContentHash();
         if (price == 0) revert ZeroPrice();
+        _validatePriceMode(paymentToken, priceMode);
 
         // A live listing by this seller for this CID is a duplicate. An expired
         // or removed one is stale and may be replaced, so a lost key cannot lock
@@ -457,8 +515,11 @@ contract OmniMarketplace is
             revert DailyLimitExceeded();
         }
 
-        // Get creator nonce for replay protection
-        uint256 nonce = nonces[creator];
+        // The seller's salt: any uint256 they signed. It is single-use, so a
+        // relayer can retry the very same signature until one submission lands,
+        // and a captured signature cannot mint a second listing.
+        if (usedNonce[creator][nonce]) revert NonceAlreadyUsed(creator, nonce);
+        usedNonce[creator][nonce] = true;
 
         // M-02: Preserve original expiry for signature verification. The signed
         // path requires a real expiry: a relayer must not be able to hold a
@@ -470,8 +531,11 @@ contract OmniMarketplace is
         bytes32 structHash = keccak256(
             abi.encode(
                 LISTING_TYPEHASH,
+                creator,
                 ipfsCID,
                 contentHash,
+                paymentToken,
+                priceMode,
                 price,
                 signedExpiry,
                 nonce
@@ -482,9 +546,6 @@ contract OmniMarketplace is
 
         // M-05: Verify signer matches the explicit creator param
         if (signer != creator) revert InvalidSignature();
-
-        // Increment nonce
-        nonces[creator] = nonce + 1;
 
         // M-01: Reject expired or already-passed expiry timestamps.
         // Without this floor, a listing can be registered with an expiry
@@ -510,12 +571,14 @@ contract OmniMarketplace is
 
         listings[listingId] = Listing({
             creator: creator,
+            paymentToken: paymentToken,
             ipfsCID: ipfsCID,
             contentHash: contentHash,
             price: price,
             expiry: expiry,
             // solhint-disable-next-line not-rely-on-time
             createdAt: block.timestamp,
+            priceMode: priceMode,
             active: true
         });
 
@@ -526,6 +589,8 @@ contract OmniMarketplace is
         emit ListingRegistered(
             listingId,
             creator,
+            paymentToken,
+            priceMode,
             ipfsCID,
             contentHash,
             price,
@@ -540,12 +605,18 @@ contract OmniMarketplace is
      *
      *      M-04 fix: Enforces MAX_LISTINGS_PER_DAY rate limit.
      *
+     * @param paymentToken Token the price is quoted in (zero when a USD
+     *        listing pins no stablecoin)
+     * @param priceMode {PRICE_MODE_COIN} or {PRICE_MODE_USD}
      * @param ipfsCID IPFS content identifier
      * @param contentHash Keccak256 of listing content
-     * @param price Listing price in XOM (18 decimals)
+     * @param price Amount in `paymentToken` base units (coin) or millionths
+     *        of a US dollar (USD)
      * @param expiry Expiry timestamp (0 = default 60 days)
      */
     function registerListingDirect(
+        address paymentToken,
+        uint8 priceMode,
         bytes32 ipfsCID,
         bytes32 contentHash,
         uint256 price,
@@ -556,6 +627,7 @@ contract OmniMarketplace is
         if (ipfsCID == bytes32(0)) revert InvalidIPFSCID();
         if (contentHash == bytes32(0)) revert InvalidContentHash();
         if (price == 0) revert ZeroPrice();
+        _validatePriceMode(paymentToken, priceMode);
 
         // A live listing by this seller for this CID is a duplicate. An expired
         // or removed one is stale and may be replaced.
@@ -598,12 +670,14 @@ contract OmniMarketplace is
 
         listings[listingId] = Listing({
             creator: caller,
+            paymentToken: paymentToken,
             ipfsCID: ipfsCID,
             contentHash: contentHash,
             price: price,
             expiry: expiry,
             // solhint-disable-next-line not-rely-on-time
             createdAt: block.timestamp,
+            priceMode: priceMode,
             active: true
         });
 
@@ -614,6 +688,8 @@ contract OmniMarketplace is
         emit ListingRegistered(
             listingId,
             caller,
+            paymentToken,
+            priceMode,
             ipfsCID,
             contentHash,
             price,
@@ -740,7 +816,7 @@ contract OmniMarketplace is
      * @dev Intentionally callable while paused so users can update
      *      prices during emergencies.
      * @param listingId ID of listing
-     * @param newPrice New price in XOM (18 decimals)
+     * @param newPrice New price in the listing's payment token base units
      */
     function updatePrice(
         uint256 listingId,
@@ -813,14 +889,16 @@ contract OmniMarketplace is
     }
 
     /**
-     * @notice Get the current nonce for a creator (for signing)
+     * @notice Check whether a seller has already used a signature salt
      * @param creator Creator address
-     * @return Current nonce value
+     * @param nonce The salt the seller signed
+     * @return True when an accepted registration consumed this salt
      */
-    function getNonce(
-        address creator
-    ) external view returns (uint256) {
-        return nonces[creator];
+    function isNonceUsed(
+        address creator,
+        uint256 nonce
+    ) external view returns (bool) {
+        return usedNonce[creator][nonce];
     }
 
     /**
@@ -922,6 +1000,26 @@ contract OmniMarketplace is
     // ══════════════════════════════════════════════════════════════════
     //                       INTERNAL FUNCTIONS
     // ══════════════════════════════════════════════════════════════════
+
+    /**
+     * @dev Shared validation for the price denotation on both registration
+     *      paths. A coin price must name the token it is quoted in; a dollar
+     *      price may name a pinned stablecoin or leave it zero so the buyer
+     *      chooses any stablecoin the settlement escrow accepts. Both modes
+     *      bind the token — when zero, the binding is "seller pinned none".
+     * @param paymentToken Token the price is quoted in
+     * @param priceMode Price mode to validate
+     */
+    function _validatePriceMode(
+        address paymentToken,
+        uint8 priceMode
+    ) private pure {
+        if (priceMode == PRICE_MODE_COIN) {
+            if (paymentToken == address(0)) revert MissingPaymentToken();
+        } else if (priceMode != PRICE_MODE_USD) {
+            revert InvalidPriceMode(priceMode);
+        }
+    }
 
     /**
      * @dev Reject a live duplicate for this seller, but clear a stale entry so

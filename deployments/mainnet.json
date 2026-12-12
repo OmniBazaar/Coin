@@ -6,7 +6,7 @@
   "deployer": "0x021868f2E3D49C059EF52B539AAa933B437e0321",
   "oddaoTreasury": "0x664B6347a69A22b35348D42E4640CA92e1609378",
   "deployedAt": "2026-08-17T18:53:56.694Z",
-  "lastUpdated": "2026-12-04",
+  "lastUpdated": "2026-12-12",
   "notes": {
     "OmniVotingPowerCap": "Corrected 2026-11-18. OmniGovernance.votingPowerCap() returns 0x5E5ad7D97E9b3283883d6d62C797f9F57773e7e2 and capBps(treasury) reads 700 there. The previously recorded 0xDe100e9830271B3c53F218bb3edD2cbd8e73E874 is an older deployment that still has bytecode but caps nobody (capBps reads 0 for every address measured); believing it was live is what made two remediation sessions conclude no address was capped.",
     "RandomCommitteeVerifierV2": "Replaced 2026-12-04. The previous verifier 0xE6c069565248feBa3C211465f32D89eB42D5193c reads Bootstrap_Old_RedTeamCampaign 0x6B96a83655040aB3C315195C3cB0CabAD42C981b (last written 2026-08-14), so no newly onboarded address could ever become committee-eligible; bootstrap is immutable and the contract is not a proxy. The replacement 0x543af7B01261a561e74744f7cb0851f3FFDDb90d is byte-identical apart from its immutable pointer to the live Bootstrap 0xB7317dF915464eD08b287843b67cD750966e79F8. The KYC gateway 0x633Ae1a137A658818513f16a5C041ac20a1862Ee was repointed by setCommitteeVerifier (tx 0x0476f4b923c3be1a4b647def279607948f1d2c1d363b94e6950b4402b9f378ba). The old verifier stays deployed, verified and refreshed for rollback (one setter call)."
@@ -144,6 +144,63 @@
       "EscrowFeeRouter": "0x6C9F86e4C6BE41bF2db66F371679654058b18582",
       "EscrowSignatureLib": "0x66FD34F3024C80fB0F9C177B807decd042f23fb9",
       "replacedAt": "2026-11-12T01:04:07.145Z"
+    },
+    "Safe": "0x8333D14009345EF1Fe80b3266A845Eeac17C1a27",
+    "SafeSingleton": "0xF692aBfDE0d7C632eb61B0311e566b6802C4b1cf",
+    "SafeProxyFactory": "0x0af760a08a03CCEE19592570CEe8600D486ee836",
+    "SafeMultiSendCallOnly": "0xbFc223Ec1d42de400087600E29208C46ed9F8fB2",
+    "SafeDeployedAt": "2026-12-12T00:12:28Z",
+    "SafeDeployTx": "0x3038c62fbfd222135a086b79f45c0a746c79b0e4365ee246bc0ba4894a6d4308",
+    "SafeDeployBlock": 3737999,
+    "SafeDeployer": "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e",
+    "SafeOwners": [
+      "0x824b6b38E7ab95d3Cb6B132481985BAc9BD52683",
+      "0x062A30E755cC3633EeCd3cDa505725aa50ef222C",
+      "0xEFc0015487b4fF046981bB427553496d14D0873A",
+      "0xCD7535F841A0FA884534D3Aad312b57B747b9957",
+      "0x0c734cB4D875Bb94e4AB95a590552d71DF56f09F"
+    ],
+    "SafeThreshold": 3,
+    "SafeVersion": "1.4.1",
+    "SafeProvenance": {
+      "source": "safe-global/safe-smart-account",
+      "sourceTag": "v1.4.1",
+      "sourceCommit": "bf943f80fec5ac647159d26161446ac5d716a294",
+      "vendoredUnder": "Coin/contracts-safe/",
+      "sourceUnmodified": true,
+      "sourceHashEvidence": "contracts-safe source hashes match Sourcify's canonical v1.4.1 metadata hashes (Safe.sol 0xbab2f7be..., Executor.sol 0xf0be832e..., FallbackManager.sol 0x646b3088..., GuardManager.sol 0xedfc7c83...)",
+      "solc": "0.7.6+commit.7338295f",
+      "optimizer": {
+        "enabled": true,
+        "runs": 200
+      },
+      "viaIR": false,
+      "evmVersion": "berlin",
+      "metadataBytecodeHash": "ipfs",
+      "note": "Canonical v1.4.1 mainnet deployments are UNOPTIMIZED (23,579-byte Safe singleton); this build enables the optimizer at 200 runs, which is why the runtime is 13,296 bytes. Source text is canonical; the contracts-safe/ source path changes the metadata hash.",
+      "implementationBytecodeKeccak": "0x392c9be855de058849d97524ff120c9540656f711fc3c44ef308777871e45784",
+      "implementationRuntimeBytes": 13296,
+      "singletonBytecodeKeccak": "0x392c9be855de058849d97524ff120c9540656f711fc3c44ef308777871e45784",
+      "factoryBytecodeKeccak": "0x6cc5fd37b88cc56d799d8d62015be2403b25b96bdeade53509bb1cadcf0e51a2",
+      "factoryRuntimeBytes": 2219,
+      "multiSendBytecodeKeccak": "0xcb42d49e0d3008b46ca935c53e0e95715fc5fd7c171930c197a4a32386dc1f04",
+      "multiSendRuntimeBytes": 378,
+      "proxyRuntimeBytes": 124,
+      "proxyCodeKeccak": "0x1ae8293f81470bcf3a965a4e56b322a3e458c44b287947235ba710a7443d2fd2",
+      "deployTxs": {
+        "singleton": "0xa90237b5c3e6df84bd5fefda85a845f2a41eca35ee8dd5229d09c5a21dc4ba8c",
+        "factory": "0x1b6320610704e3bf68cdb6410f5d9d1a2260898a00832b0fe380cfe12da0da09",
+        "multiSend": "0x0ae3ecbfc76c183adc9dc7c3b43b9ffe0012149e4c706b50ac0ef75eb8bf4938",
+        "proxy": "0x3038c62fbfd222135a086b79f45c0a746c79b0e4365ee246bc0ba4894a6d4308"
+      },
+      "deployBlocks": {
+        "singleton": 3737994,
+        "factory": 3737995,
+        "multiSend": 3737998,
+        "proxy": 3737999
+      },
+      "singleUse": "Operations Safe for the perps contract: --ops-admin and --unpauser. Verified on chain 2026-12-12: getOwners() returned the five owners above and getThreshold() returned 3.",
+      "verifiedAt": "2026-12-12"
     }
   },
   "escrowV2": {
