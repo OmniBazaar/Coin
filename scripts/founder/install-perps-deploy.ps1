@@ -2,9 +2,9 @@
 # and verify each one byte-for-byte. Run in PowerShell on the signing laptop.
 #
 # What this does NOT do: it never touches a key, never prints a key, and never
-# sends a transaction. It only writes the seven files the deploy and seed scripts
-# need, under a folder inside ob-keys so `require("ethers")` resolves to the
-# package already installed there.
+# sends a transaction. It only writes the files the deploy, seed, verify and
+# Safe-execution commands need, under a folder inside ob-keys so
+# `require("ethers")` resolves to the package already installed there.
 #
 # Usage (one line in PowerShell):
 #   powershell -ExecutionPolicy Bypass -File install-perps-deploy.ps1
@@ -14,7 +14,9 @@ $ErrorActionPreference = 'Stop'
 $KeyFolder = Join-Path $env:USERPROFILE 'ob-keys'
 $Target    = Join-Path $KeyFolder 'perps-deploy'
 $Lib       = Join-Path $Target 'lib'
-$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/939e156'
+# Pinned to the commit that contains these exact bytes; a moving `main` can be
+# served from a stale cache for a few minutes after a push.
+$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/6db2ecf'
 
 if (-not (Test-Path $KeyFolder)) { throw "key folder not found: $KeyFolder" }
 New-Item -ItemType Directory -Force -Path $Lib | Out-Null
@@ -26,8 +28,10 @@ $Files = @(
   @{ Repo = 'scripts/lib/provenance.cjs';               Local = 'lib\provenance.cjs';                     Sha = '190a1a32f82cc9be6ade6ae1bd6e5b8e427b40abbc8d8a2f3b65ef8508378438' },
   @{ Repo = 'scripts/lib/hre-standalone.cjs';           Local = 'lib\hre-standalone.cjs';                 Sha = '8c9f6dde74a46797a0e089aae542ef77caabeadbfb1e7e0d8d9a83009dcef131' },
   @{ Repo = 'scripts/lib/perps-v2-artifacts.json';      Local = 'lib\perps-v2-artifacts.json';            Sha = 'b7092f45511ee8314dde34e8c43d8174df6d078dd0b425cf51d71f6c7fa2881a' },
+  @{ Repo = 'scripts/lib/safe-tx.cjs';                  Local = 'lib\safe-tx.cjs';                        Sha = 'f5ebb414e588b3417e8e44e3d7dac5b2a99c088df3461b3430f9e78c90f0d76f' },
   @{ Repo = 'scripts/founder/seed-perps-fund.cjs';      Local = 'seed-perps-fund.cjs';                    Sha = 'fe3bb1daa3b884d09c7c5266be53d7eeb062366696134962f87af50d44358fae' },
-  @{ Repo = 'scripts/founder/verify-perps-deploy.cjs';  Local = 'verify-perps-deploy.cjs';                Sha = 'e18d4ca580dbfb30f6f4d6888956aa764a20edff770c3a5c70f3d25b125e1e61' }
+  @{ Repo = 'scripts/founder/verify-perps-deploy.cjs';  Local = 'verify-perps-deploy.cjs';                Sha = 'e18d4ca580dbfb30f6f4d6888956aa764a20edff770c3a5c70f3d25b125e1e61' },
+  @{ Repo = 'scripts/founder/safe-exec.cjs';            Local = 'safe-exec.cjs';                          Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' }
 )
 
 foreach ($f in $Files) {
@@ -48,4 +52,4 @@ Write-Host "Installed into $Target"
 Write-Host "Next (read-only checks, no transaction):"
 Write-Host "  cd `"$Target`""
 Write-Host "  node deploy-perps-v2.cjs --check-key"
-Write-Host "  node seed-perps-fund.cjs --proxy 0x<perps proxy> --amount 1000000 --signer 0x062A30E755cC3633EeCd3cDa505725aa50ef222C"
+Write-Host "  node safe-exec.cjs --safe 0x8333D14009345EF1Fe80b3266A845Eeac17C1a27 --check"
