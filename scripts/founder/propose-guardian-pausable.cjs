@@ -241,6 +241,12 @@ async function main() {
   const id = BigInt(arg("--id") || recorded.id || 0);
 
   if (command === "propose") {
+    if (existing !== null) {
+      fail(
+        `proposal #${existing} (${STATES[Number(await governor.state(existing))]}) already registers ` +
+          `${target}; use --id ${existing} with vote/queue/execute instead of creating a duplicate`,
+      );
+    }
     const tx = await asSigner.propose(
       ROUTINE, payload.targets, payload.values, payload.calldatas, payload.description,
       { gasLimit: 3_000_000n, maxFeePerGas: GAS_PRICE, maxPriorityFeePerGas: 1n },
