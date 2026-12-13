@@ -189,12 +189,25 @@ run_finalizer() {  # run_finalizer <key-material> — stdout+stderr of the hardh
     # The key reaches the child through its environment only. It is never
     # written to a temp file and never echoed.
     local key="${1:-}"
+    # 🛑 GOV_DRY_RUN must mean NO BROADCAST. Until 2026-12-13 this guard did not
+    # exist here, so a "dry run" against proposal 19's armed flow would have
+    # queued it for real; a dry run of proposal 21 on 2026-12-13 did exactly
+    # that. The header promised "print instead of broadcasting" and only
+    # disarm() honoured it.
+    if [[ "${GOV_DRY_RUN:-0}" == "1" ]]; then
+        echo "executed: DRY-RUN — $FINALIZER was NOT run for proposal $ID (no transaction broadcast)"
+        return 0
+    fi
     ( cd "$COIN_DIR" && \
       MAINNET_DEPLOYER_PRIVATE_KEY="$key" PROPOSAL_ID="$ID" \
       timeout 900 npx hardhat run "$FINALIZER" --network mainnet 2>&1 )
 }
 
 run_voter() {  # cast a FOR vote once the window opens; non-zero on failure
+    if [[ "${GOV_DRY_RUN:-0}" == "1" ]]; then
+        echo "executed: DRY-RUN — no vote was cast for proposal $ID"
+        return 0
+    fi
     ( cd "$COIN_DIR" && \
       MAINNET_DEPLOYER_PRIVATE_KEY="$(cat "$KEY_FILE")" PROPOSAL_ID="$ID" VOTE_SUPPORT=1 \
       timeout 900 npx hardhat run "${GOV_VOTER:-scripts/governance/vote-revision-2026-10.cjs}" \
@@ -235,6 +248,10 @@ case "$st" in
         fi
         need_key "Active, no vote from $GOV_VOTER"
         out=$(run_voter) && {
+            if [[ "${GOV_DRY_RUN:-0}" == "1" ]]; then
+                echo "DRY: vote NOT cast; proposal $ID still has no vote from $GOV_VOTER"
+                exit 0
+            fi
             emit "gov.proposal.${ID}.vote-cast" user.info \
                 "proposal $ID: FOR vote cast by the governance-weight account"
             exit 0
@@ -268,6 +285,10 @@ case "$st" in
                 "queueing proposal $ID FAILED — $(tail -3 <<<"$out" | tr '\n' ' ' | cut -c1-300)"
             exit 1
         }
+        if [[ "${GOV_DRY_RUN:-0}" == "1" ]]; then
+            echo "DRY: queue NOT broadcast; proposal $ID is still $(gov_prop_state_name "$(gov_prop_state "$ID")")"
+            exit 0
+        fi
         st2=$(gov_prop_state "$ID")
         emit "gov.proposal.${ID}.queued" user.info \
             "proposal $ID queued (state now $(gov_prop_state_name "$st2"))"
@@ -294,6 +315,10 @@ case "$st" in
         preflight_gas "$EXEC_KEY" execute "Queued and past its timelock ETA" || exit 1
         out=$(run_finalizer "$EXEC_KEY")
         rc=$?
+        if [[ "${GOV_DRY_RUN:-0}" == "1" ]]; then
+            echo "DRY: execute NOT broadcast; proposal $ID is still $(gov_prop_state_name "$(gov_prop_state "$ID")")"
+            exit 0
+        fi
         st2=$(gov_prop_state "$ID")
         if [[ "$st2" == "5" ]]; then
             tx=$(grep -oE '^(executed|queued): 0x[0-9a-fA-F]{64}' <<<"$out" | tail -1)
