@@ -284,9 +284,9 @@ async function main() {
   console.log(`confirmed    : block ${receipt.blockNumber}, tx ${receipt.hash}`);
   console.log("");
   console.log(row("taker fee", wantFee, after[2], bps));
-  console.log(row("max position", wantPosition, after[4]));
-  console.log(row("max open interest", wantOi, after[5]));
-  console.log(row("max account", wantAccount, after[6]));
+  console.log(row("max position", wantPosition, after[4], units));
+  console.log(row("max open interest", wantOi, after[5], units));
+  console.log(row("max account", wantAccount, after[6], units));
 
   const ok = after[2] === wantFee && after[4] === wantPosition
     && after[5] === wantOi && after[6] === wantAccount;
