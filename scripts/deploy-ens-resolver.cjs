@@ -27,6 +27,7 @@
 
 const fs = require("node:fs");
 const crypto = require("node:crypto");
+const path = require("node:path");
 const { ethers } = require("ethers");
 
 /** JSON stringifier that turns BigInt values into decimal strings. */

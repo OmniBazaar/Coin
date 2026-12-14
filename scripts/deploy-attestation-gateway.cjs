@@ -28,6 +28,7 @@
 
 const fs = require("node:fs");
 const crypto = require("node:crypto");
+const path = require("node:path");
 const { ethers } = require("ethers");
 
 const DEFAULT_RPC = "https://rpc.omnicoin.net";
