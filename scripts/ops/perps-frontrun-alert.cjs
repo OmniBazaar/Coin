@@ -16,8 +16,11 @@
  * USAGE
  *   node scripts/ops/perps-frontrun-alert.cjs [--blocks 5000] [--window-blocks 2]
  *     [--rpc https://rpc.omnicoin.net] [--contract 0x...] [--json]
+ *     [--fixture events.json]   (run the detector over a planted event list)
  *
  * Exit codes: 0 = no suspects, 1 = suspects found, 2 = the scan itself failed.
+ * `--fixture` exists so the alert path can be proven on demand: same code path,
+ * same exit code, same sentryAlert line, no waiting for a real front-run.
  * Run it from cron every 5 minutes; the scan is read-only.
  */
 
@@ -148,68 +151,88 @@ async function main() {
   const windowBlocks = Number(
     arg("--window-blocks", String(DEFAULT_WINDOW_BLOCKS)),
   );
-  if (!ethers.isAddress(contractAddress)) {
-    throw new Error(`not an address: ${contractAddress}`);
-  }
-  if (!Number.isInteger(blocks) || blocks <= 0 || blocks > 100_000) {
-    throw new Error("--blocks must be an integer 1..100000");
-  }
   if (!Number.isInteger(windowBlocks) || windowBlocks <= 0) {
     throw new Error("--window-blocks must be a positive integer");
   }
 
-  const provider = new ethers.JsonRpcProvider(rpc, undefined, {
-    staticNetwork: true,
-  });
-  const contract = new ethers.Contract(contractAddress, EVENT_ABI, provider);
-  const head = await provider.getBlockNumber();
-  const fromBlock = Math.max(0, head - blocks + 1);
+  // `--fixture <file>` runs the detector over a planted event list instead of
+  // the chain. It exists so the alert path can be proven on demand (and in CI)
+  // without waiting for a real front-run: the CLI contract, the exit code and
+  // the sentryAlert line are identical either way.
+  const fixture = arg("--fixture", null);
+  let events;
+  let head;
+  let fromBlock;
+  let suspects;
 
-  const [marks, opens, closes] = await Promise.all([
-    contract.queryFilter(
-      contract.filters.MarkPriceSubmitted(),
-      fromBlock,
-      head,
-    ),
-    contract.queryFilter(contract.filters.PositionOpened(), fromBlock, head),
-    contract.queryFilter(contract.filters.PositionClosed(), fromBlock, head),
-  ]);
+  if (fixture !== null) {
+    events = JSON.parse(fs.readFileSync(fixture, "utf8"));
+    if (!Array.isArray(events)) {
+      throw new Error("--fixture must contain a JSON array of events");
+    }
+    const blocksSeen = events.map((e) => Number(e.blockNumber) || 0);
+    head = Math.max(0, ...blocksSeen);
+    fromBlock = Math.min(...blocksSeen);
+    suspects = detectFrontRuns(events, { windowBlocks });
+  } else {
+    if (!ethers.isAddress(contractAddress)) {
+      throw new Error(`not an address: ${contractAddress}`);
+    }
+    if (!Number.isInteger(blocks) || blocks <= 0 || blocks > 100_000) {
+      throw new Error("--blocks must be an integer 1..100000");
+    }
+    const provider = new ethers.JsonRpcProvider(rpc, undefined, {
+      staticNetwork: true,
+    });
+    const contract = new ethers.Contract(contractAddress, EVENT_ABI, provider);
+    head = await provider.getBlockNumber();
+    fromBlock = Math.max(0, head - blocks + 1);
 
-  const events = [];
-  for (const log of marks) {
-    events.push({
-      type: "mark",
-      blockNumber: log.blockNumber,
-      logIndex: log.index,
-      market: log.args.market,
-      price: log.args.price,
-    });
-  }
-  for (const log of opens) {
-    events.push({
-      type: "open",
-      blockNumber: log.blockNumber,
-      logIndex: log.index,
-      positionId: log.args.positionId,
-      trader: log.args.trader,
-      market: log.args.market,
-      side: Number(log.args.side),
-      entryPrice: log.args.entryPrice,
-    });
-  }
-  for (const log of closes) {
-    events.push({
-      type: "close",
-      blockNumber: log.blockNumber,
-      logIndex: log.index,
-      positionId: log.args.positionId,
-      trader: log.args.trader,
-      realizedPnl: log.args.realizedPnL,
-      exitPrice: log.args.exitPrice,
-    });
-  }
+    const [marks, opens, closes] = await Promise.all([
+      contract.queryFilter(
+        contract.filters.MarkPriceSubmitted(),
+        fromBlock,
+        head,
+      ),
+      contract.queryFilter(contract.filters.PositionOpened(), fromBlock, head),
+      contract.queryFilter(contract.filters.PositionClosed(), fromBlock, head),
+    ]);
 
-  const suspects = detectFrontRuns(events, { windowBlocks });
+    events = [];
+    for (const log of marks) {
+      events.push({
+        type: "mark",
+        blockNumber: log.blockNumber,
+        logIndex: log.index,
+        market: log.args.market,
+        price: log.args.price,
+      });
+    }
+    for (const log of opens) {
+      events.push({
+        type: "open",
+        blockNumber: log.blockNumber,
+        logIndex: log.index,
+        positionId: log.args.positionId,
+        trader: log.args.trader,
+        market: log.args.market,
+        side: Number(log.args.side),
+        entryPrice: log.args.entryPrice,
+      });
+    }
+    for (const log of closes) {
+      events.push({
+        type: "close",
+        blockNumber: log.blockNumber,
+        logIndex: log.index,
+        positionId: log.args.positionId,
+        trader: log.args.trader,
+        realizedPnl: log.args.realizedPnL,
+        exitPrice: log.args.exitPrice,
+      });
+    }
+    suspects = detectFrontRuns(events, { windowBlocks });
+  }
   const report = {
     contract: contractAddress,
     fromBlock,
