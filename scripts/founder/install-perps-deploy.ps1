@@ -64,5 +64,5 @@ Write-Host ""
 Write-Host "Then, when you want a change (all of these dry-run by default):"
 Write-Host "  node update-market.cjs --max-oi 5000000 --max-position 1000000 --max-account 1000000"
 Write-Host "  node propose-action.cjs status --action recover-old-proxy-fund"
-Write-Host "  node upgrade-perps-v2.cjs""
+Write-Host "  node upgrade-perps-v2.cjs"
 
