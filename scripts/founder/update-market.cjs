@@ -40,8 +40,11 @@ const DEFAULT_PROXY = "0xEE4Ad4c818c70F809Da8051E750335e599ACc355";
 const DEFAULT_ADMIN = "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e";
 const DEFAULT_MARKET = "XOMUSD";
 const GAS_PRICE = 100n;
+// The ADMIN_ROLE key is the cold successor, whose file sits in the ob-keys
+// root next to the treasury key — not in the perps-deploy subfolder the
+// installer creates. Same default as propose-guardian-pausable.cjs.
 const DEFAULT_KEY_FOLDER = process.env.OB_KEY_FOLDER
-  || path.join(process.env.USERPROFILE || os.homedir(), "ob-keys", "perps-deploy");
+  || path.join(process.env.USERPROFILE || os.homedir(), "ob-keys");
 
 const ABI = [
   "function markets(bytes32) view returns (tuple(uint256 maintenanceMarginBps,uint256 initialMarginBps,uint256 takerFeeBps,uint256 maxLeverage,uint256 maxPositionSize,uint256 maxOpenInterest,uint256 maxAccountNotional,bool active))",
