@@ -25,6 +25,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+// Works both in the repository (scripts/founder -> ../lib) and where the
+// installer puts it on the signing laptop (perps-deploy -> ./lib).
+const libDir = fs.existsSync(path.join(__dirname, "lib", "hre-standalone.cjs"))
+  ? path.join(__dirname, "lib")
+  : path.join(__dirname, "..", "lib");
+
 let hre;
 try {
   hre = require("hardhat");
@@ -39,7 +45,7 @@ try {
     typeof error.message === "string" &&
     error.message.includes("HH1");
   if (!absent && !notAProject) throw error;
-  hre = require("../lib/hre-standalone.cjs");
+  hre = require(path.join(libDir, "hre-standalone.cjs"));
   console.error("hardhat is not usable here; running from the frozen artifact bundle");
 }
 
@@ -49,13 +55,13 @@ const {
   assertPlanReady,
   executeUpgrade,
   plain,
-} = require("../lib/perps-upgrade.cjs");
+} = require(path.join(libDir, "perps-upgrade.cjs"));
 const {
   SUCCESSOR_ADMIN,
   COMPROMISED_LEGACY_DEPLOYER,
   MAINNET_CHAIN_ID,
   fail,
-} = require("../lib/perps-v2-deploy.cjs");
+} = require(path.join(libDir, "perps-v2-deploy.cjs"));
 
 const DEFAULT_KEY_FOLDER =
   process.env.OB_KEY_FOLDER ||
@@ -120,7 +126,7 @@ function discoverKey(folder, expected) {
 
 async function main() {
   const broadcast = process.argv.includes("--broadcast");
-  const bundle = hre.__bundle || require("../lib/perps-v2-artifacts.json");
+  const bundle = hre.__bundle || require(path.join(libDir, "perps-v2-artifacts.json"));
   const proxyArg = arg("--proxy");
   const keyFolder = arg("--key-folder") || DEFAULT_KEY_FOLDER;
   const expectedSigner = arg("--signer") || SUCCESSOR_ADMIN;
