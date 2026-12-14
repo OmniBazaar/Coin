@@ -93,7 +93,13 @@ function countJournal(windowMin, pattern) {
   try {
     const out = execFileSync(
       "journalctl",
-      [...units, "--since", `-${windowMin} min`, "--no-pager", "-q", "-o", "cat"],
+      // -n caps the read: five gateways are chatty, and a maxBuffer throw
+      // would turn this check into silence, which is the failure mode it
+      // exists to prevent.
+      [
+        ...units, "--since", `-${windowMin} min`, "--no-pager", "-q",
+        "-o", "cat", "-n", "40000",
+      ],
       { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 30_000 },
     );
     const re = new RegExp(pattern, "i");
