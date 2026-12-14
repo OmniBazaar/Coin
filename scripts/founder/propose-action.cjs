@@ -281,7 +281,7 @@ async function main() {
   console.log(`calldata     : ${payload.calldatas[0]}`);
   console.log(`type         : ${critical ? "CRITICAL (1)" : "ROUTINE (0)"}`);
   console.log(`timeline     : ${days(votingDelay)} delay + ${days(votingPeriod)} vote + ${days(timelockDelay)} timelock = about ${totalDays} d`);
-  console.log(`in flight    : ${existing === null ? "none — no other proposal carries this action" : `#${existing} (${existing.state})`}`);
+  console.log(`in flight    : ${existing === null ? "none — no other proposal carries this action" : `#${existing.id} (${existing.state})`}`);
 
   if (payload.followUp !== null) {
     console.log("");
