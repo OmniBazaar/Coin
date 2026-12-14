@@ -8,6 +8,8 @@ pragma solidity 0.8.24;
  *         structs, so the ABI tuple layout is unchanged.
  */
 library PerpetualTypes {
+    /// @dev Collateral, margin, notional, PnL and health values are all in
+    ///      collateral-token base units (XOM, 18 decimals).
     struct Account {
         uint256 totalCollateral;
         uint256 usedMargin;
@@ -21,6 +23,8 @@ library PerpetualTypes {
         uint256 lastUpdated;
     }
 
+    /// @dev size, notionalValue and margins are collateral-token base units
+    ///      (XOM). entryPrice is USD per XOM (18 decimals).
     struct Position {
         bytes32 market;
         address trader;

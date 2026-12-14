@@ -258,7 +258,8 @@ describeFork('PerpetualSettlement — trader-supplied price cannot mint collater
 
     // The trader signs their own fabricated entry price; the contract ignores it.
     const sigOpen = await signOpen(attacker, openPayload);
-    const expectedNotional = (size * markPrice) / 10n ** 18n;
+    // Token-denominated accounting: the position notional is the XOM size.
+    const expectedNotional = size;
     const expectedMargin = expectedNotional / marketMaxLeverage;
 
     await expect(
@@ -328,7 +329,7 @@ describeFork('PerpetualSettlement — trader-supplied price cannot mint collater
     // The open executed at the mark, not at the signed entryPrice = 1.
     expect(pos.entryPrice).to.equal(markPrice);
     expect(opened.args.entryPrice).to.equal(markPrice);
-    expect(pos.notionalValue).to.equal((size * markPrice) / 10n ** 18n);
+    expect(pos.notionalValue).to.equal(size);
     expect(pos.initialMargin).to.be.gt(0n);
 
     // The original exploit's exit: an invented 1e25 price.

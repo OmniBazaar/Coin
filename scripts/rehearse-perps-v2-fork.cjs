@@ -283,8 +283,8 @@ async function main() {
   await open(traders[3], 0, ethers.parseEther("0.5"), 100n, ethers.parseEther("10"), 1n);
   const [recoveryId] = await beh.getUserPositions(traders[3].address);
   await mark(ethers.parseEther("0.96"), 6);
-  const bondValue = (ethers.parseEther("0.5") * ethers.parseEther("0.98")) / ethers.parseEther("1");
-  const bond = (bondValue * 1000n) / BPS;
+  // Token-denominated bond: liquidatorBondBps (1000) of the liquidated XOM size.
+  const bond = (ethers.parseEther("0.5") * 1000n) / BPS;
   await collateral.mint(signer.address, bond);
   await collateral.connect(signer).approve(await beh.getAddress(), bond);
   await beh.liquidatePosition(recoveryId);

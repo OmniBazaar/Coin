@@ -254,7 +254,8 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
     }
 
     async function postBond(f: any, positionId: string) {
-        const bond = (ethers.parseEther('0.49') * 1000n) / BPS;
+        // Full liquidation of a 0.5 XOM position: bond is 1000 bps of size.
+        const bond = (ethers.parseEther('0.5') * 1000n) / BPS;
         await f.collateral.mint(f.liquidator.address, bond);
         await f.collateral.connect(f.liquidator).approve(await f.ps.getAddress(), bond);
         await f.ps.connect(f.liquidator).liquidatePosition(positionId);
@@ -317,19 +318,17 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
         await ps.connect(f.admin).setLiquidationParams(10n, 10n);
 
         // Trader deposits 0.02; at mark 0.964 the 100x LONG (size 0.5) has a
-        // -0.018 unrealized PnL → equity 0.002 < maintenance 0.0025 (liquidatable)
-        // but > fee 0.00049 (solvent).
+        // token PnL of 0.5 * (0.964 - 1) / 0.964 = -0.018672... XOM → equity
+        // 0.001328 < maintenance 0.0025 (liquidatable) and > fee 0.0005.
         await ps.connect(f.admin).submitMarkPrice(MARKET, ethers.parseEther('1'), 1, '0x00');
         await mintApproveDeposit(collateral, ps, t, ethers.parseEther('0.02'));
         await openLong(ps, t, ethers.parseEther('0.5'), 100n, 1n);
         const positionId = (await ps.getUserPositions(t.address))[0];
         await ps.connect(f.admin).submitMarkPrice(MARKET, ethers.parseEther('0.964'), 2, '0x00');
 
-        // Post the bond inline (the shared `postBond` helper hardcodes a 0.49
-        // position value; here the value is 0.5 * 0.964 = 0.482).
-        const positionValue =
-            (ethers.parseEther('0.5') * ethers.parseEther('0.964')) / ethers.parseEther('1');
-        const bond = (positionValue * 1000n) / BPS;
+        // Full liquidation of 0.5 XOM: bond is 1000 bps of the token size.
+        const liquidatedSize = ethers.parseEther('0.5');
+        const bond = (liquidatedSize * 1000n) / BPS;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);
@@ -340,13 +339,15 @@ describe('PerpetualSettlement VT-16 (mock verifier)', function () {
         const liqBefore = await collateral.balanceOf(liquidator.address);
         await ps.finalizeLiquidation(positionId);
 
-        // fee == reward == 10bps of positionValue (0.482 XOM).
-        const fee = (positionValue * 10n) / BPS;
-        const reward = (positionValue * 10n) / BPS;
+        // fee == reward == 10bps of the liquidated token size (0.0005 XOM).
+        const fee = (liquidatedSize * 10n) / BPS;
+        const reward = (liquidatedSize * 10n) / BPS;
 
         // RT-01: the fund is the counterparty, so it rises by the trader's
-        // realised loss (0.5 * (1 - 0.964) = 0.018) plus the debited fee.
-        const realisedLoss = ethers.parseEther('0.018');
+        // realised token loss 0.5 * (1 - 0.964) / 0.964 plus the debited fee.
+        const realisedLoss =
+            (ethers.parseEther('0.5') * (ethers.parseEther('1') - ethers.parseEther('0.964'))) /
+            ethers.parseEther('0.964');
         expect((await ps.getInsuranceFund()).balance).to.equal(fundBefore + realisedLoss + fee);
 
         // RT-02: the trader has equity, so the reward is paid from collateral —

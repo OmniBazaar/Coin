@@ -46,8 +46,7 @@ async function liquidatable(ps, collateral, admin, trader, liquidator) {
     });
     const [positionId] = await ps.getUserPositions(trader.address);
     await submit(ps, admin, MARKET, ethers.parseEther('0.98'), 2);
-    const positionValue = (ethers.parseEther('0.5') * ethers.parseEther('0.98')) / ethers.parseEther('1');
-    const bond = (positionValue * 1000n) / BPS;
+    const bond = (ethers.parseEther('0.5') * 1000n) / BPS;
     await collateral.mint(liquidator.address, bond);
     await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
     await ps.connect(liquidator).liquidatePosition(positionId);
@@ -105,8 +104,7 @@ describe('PerpetualSettlement v2 — MEDIUM-3 (finalize recovery + grace)', func
         expect(await collateral.balanceOf(liquidator.address)).to.be.greaterThan(before);
 
         // The position is liquidatable again at the fresh mark; post a fresh bond.
-        const value = (ethers.parseEther('0.5') * ethers.parseEther('0.98')) / ethers.parseEther('1');
-        const freshBond = (value * 1000n) / BPS;
+        const freshBond = (ethers.parseEther('0.5') * 1000n) / BPS;
         await collateral.mint(liquidator.address, freshBond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), freshBond);
         await expect(ps.connect(liquidator).liquidatePosition(positionId)).to.emit(ps, 'LiquidationProvisional');
@@ -225,8 +223,7 @@ describe('PerpetualSettlement v2 — T1d stale settlement', function () {
             openPosition(ps, trader, { size: ethers.parseEther('0.1'), entryPrice: MAX, leverage: 10n, nonce: 2n }),
         ).to.be.revertedWithCustomError(ps, 'PriceStale');
 
-        const positionValue = (ethers.parseEther('0.5') * ethers.parseEther('0.98')) / ethers.parseEther('1');
-        const bond = (positionValue * 1000n) / BPS;
+        const bond = (ethers.parseEther('0.5') * 1000n) / BPS;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await expect(ps.connect(liquidator).liquidatePosition(positionId)).to.emit(ps, 'StaleSettlement');
@@ -298,8 +295,7 @@ describe('PerpetualSettlement v2 — account margin, partial liquidation, covera
 
         const oiBefore = await ps.totalOpenInterest();
         const notionalBefore = (await ps.getPosition(positionId)).notionalValue;
-        const value = (ethers.parseEther('2') * ethers.parseEther('0.979')) / ethers.parseEther('1');
-        const bond = (value * 1000n) / BPS;
+        const bond = (ethers.parseEther('2') * 1000n) / BPS;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);
@@ -430,12 +426,12 @@ describe('PerpetualSettlement v2 — stateful fuzz invariant', function () {
                                 if (pos.size === 0n) continue;
                                 const [mark] = await ps.getMarkPrice(MARKET);
                                 const pnl = Number(pos.side) === 0
-                                    ? (pos.size * (mark - pos.entryPrice)) / ethers.parseEther('1')
-                                    : (pos.size * (pos.entryPrice - mark)) / ethers.parseEther('1');
+                                    ? (pos.size * (mark - pos.entryPrice)) / mark
+                                    : (pos.size * (pos.entryPrice - mark)) / mark;
                                 const acc = await ps.getAccount(who.address);
                                 if (BigInt(acc.accountValue) + (pnl < 0n ? pnl : 0n) <= BigInt(acc.maintenanceMarginRequired)) {
-                                    const value = (pos.size * mark) / ethers.parseEther('1');
-                                    const bond = (value * 1000n) / BPS;
+                                    // Upper bound on the bond (partial liquidation uses a slice).
+                                    const bond = (pos.size * 1000n) / BPS;
                                     await collateral.mint(liquidator.address, bond);
                                     await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
                                     await ps.connect(liquidator).liquidatePosition(id);

@@ -100,7 +100,8 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
         const [positionId] = await ps.getUserPositions(trader.address);
         const fundBefore = (await ps.getInsuranceFund()).balance;
 
-        // One legal +5% round: the raw PnL is 5.0, five times the collateral.
+        // One legal +5% round: raw token PnL is 100 * (1.05 - 1) / 1.05 =
+        // 4.7619... XOM, ~4.8x the collateral (margin 1).
         await submit(ps, admin, MARKET, ethers.parseEther('1.05'), 2);
         const receipt = await (await closePosition(ps, trader, positionId, { exitPrice: MIN })).wait();
         const closed = receipt.logs
@@ -112,7 +113,10 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
                 }
             })
             .find((e) => e && e.name === 'PositionClosed');
-        expect(closed.args.realizedPnL).to.equal(ethers.parseEther('5'));
+        const expectedPnl =
+            (ethers.parseEther('100') * (ethers.parseEther('1.05') - ethers.parseEther('1'))) /
+            ethers.parseEther('1.05');
+        expect(closed.args.realizedPnL).to.equal(expectedPnl);
 
         const acc = await ps.getAccount(trader.address);
         // Credited 1.0, not 5.0: the house never pays more than the bet.
@@ -226,14 +230,14 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
         await submit(ps, admin, MARKET, ethers.parseEther('0.9895'), 2);
         const pos = await ps.getPosition(positionId);
 
-        // ratio = 10000 - health*10000/15000; health 9000 -> 4000 bps
-        const liquidatedSize = (pos.size * 4000n) / BPS;
-        const positionValue = (liquidatedSize * ethers.parseEther('0.9895')) / ethers.parseEther('1');
-        const bond = (positionValue * 1000n) / BPS;
+        // Post a bond that covers the maximum possible slice (full size);
+        // liquidation pulls only the exact token-denominated bond.
+        const bond = (pos.size * 1000n) / BPS;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
 
         await ps.connect(liquidator).liquidatePosition(positionId);
+        const actualBond = (await ps.getProvisionalLiquidation(positionId)).bond;
         const before = await collateral.balanceOf(liquidator.address);
         await time.increaseTo((await nowTs()) + 3601n);
         await ps.finalizeLiquidation(positionId);
@@ -241,7 +245,7 @@ describe('REDTEAM REGRESSION — 2026-12-11 fixes', function () {
 
         // Bond returned PLUS a non-zero reward. Before the fix the fee consumed
         // the residual and the reward was zero.
-        expect(after - before).to.be.greaterThan(bond);
+        expect(after - before).to.be.greaterThan(actualBond);
     });
 
     it('RT-ECON-3: a deposit after the outcome cannot raise the profit cap', async function () {

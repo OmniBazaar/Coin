@@ -201,6 +201,22 @@ async function openPosition(ps, trader, opts) {
         );
 }
 
+/**
+ * P&L in collateral-token base units (XOM), converted at the exit price:
+ *   long  = size * (exit - entry) / exit
+ *   short = size * (entry - exit) / exit
+ * Both prices are USD per XOM, 18 decimals.
+ */
+function tokenPnl(side, size, entryPrice, exitPrice) {
+    const delta = Number(side) === 0 ? exitPrice - entryPrice : entryPrice - exitPrice;
+    return (size * delta) / exitPrice;
+}
+
+/** Bond for a probationary liquidation, 10 bps (1000 basis points) of size. */
+function liquidationBond(liquidatedSize, bondBps = 1000n) {
+    return (liquidatedSize * bondBps) / BPS;
+}
+
 async function closePosition(ps, trader, positionId, opts) {
     const nonce = opts.nonce === undefined ? 2n : opts.nonce;
     const deadline =

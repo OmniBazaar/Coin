@@ -139,8 +139,127 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
             })
             .find((e: any) => e && e.name === 'PositionClosed');
 
-        expect(closed.args.realizedPnL).to.equal(ethers.parseEther('0.02'));
+        // Token-denominated PnL: 1 * (1.02 - 1) / 1.02 = 0.0196078... XOM.
+        const expectedPnl =
+            (ethers.parseEther('1') * (ethers.parseEther('1.02') - ethers.parseEther('1'))) /
+            ethers.parseEther('1.02');
+        expect(closed.args.realizedPnL).to.equal(expectedPnl);
         expect(closed.args.exitPrice).to.equal(ethers.parseEther('1.02'));
+    });
+
+    it('PERPS-TOKEN-ACCOUNTING: at a live XOM price, margin, caps and PnL are all XOM base units', async function () {
+        const { ps, collateral, admin, trader, other } = await deployPerpsFixture();
+        const liveMarket = ethers.id('LIVE-XOMUSD');
+        // The live XOM mark on 2026-12-14: ~$0.0000471222 per XOM, 18 decimals.
+        const P0 = 47122179062197n;
+        const P1 = (P0 * 101n) / 100n; // +1%, inside the 100 bps deviation bound
+        const size = ethers.parseEther('10');
+        const takerFeeBps = 55n;
+        const fee = (size * takerFeeBps) / BPS;
+
+        await ps.connect(admin).configureMarket(
+            liveMarket, 500n, 1000n, takerFeeBps, 10n,
+            ethers.parseEther('1000000'),
+            ethers.parseEther('5000000'),
+            ethers.parseEther('1000000'),
+        );
+        await ps.connect(admin).setInitialMarkPrice(liveMarket, P0);
+        await ps.connect(admin).submitMarkPrice(liveMarket, P0, 1, '0x00');
+
+        // 10 XOM at 10x needs 1 XOM initial margin; with the 0.055 XOM taker
+        // fee a 1 XOM deposit is NOT enough (the old USD mix let 1 XOM back
+        // the position because notional was priced in dollars).
+        await depositMargin(collateral, ps, other, ethers.parseEther('1'));
+        await expect(
+            openPosition(ps, other, {
+                market: liveMarket,
+                size,
+                entryPrice: MAX_ACCEPTABLE,
+                leverage: 10n,
+                nonce: 1n,
+            }),
+        )
+            .to.be.revertedWithCustomError(ps, 'InsufficientMargin')
+            .withArgs(ethers.parseEther('1') + fee, ethers.parseEther('1'));
+
+        await depositMargin(collateral, ps, trader, ethers.parseEther('2'));
+        await openPosition(ps, trader, {
+            market: liveMarket,
+            size,
+            entryPrice: MAX_ACCEPTABLE,
+            leverage: 10n,
+            nonce: 1n,
+        });
+        const [positionId] = await ps.getUserPositions(trader.address);
+        const pos = await ps.getPosition(positionId);
+        expect(pos.entryPrice).to.equal(P0);
+        // Token-denominated notional equals the XOM size, not size * price.
+        expect(pos.notionalValue).to.equal(size);
+        expect(pos.initialMargin).to.equal(ethers.parseEther('1'));
+        expect(pos.maintenanceMargin).to.equal(ethers.parseEther('0.5'));
+
+        // +1% move: realized PnL is converted at the exit mark price.
+        await ps.connect(admin).submitMarkPrice(liveMarket, P1, 2, '0x00');
+        const expectedPnl = (size * (P1 - P0)) / P1;
+        await expect(
+            closePosition(ps, trader, positionId, { exitPrice: MIN_ACCEPTABLE, nonce: 2n }),
+        )
+            .to.emit(ps, 'PositionClosed')
+            .withArgs(positionId, trader.address, expectedPnl, P1);
+
+        const account = await ps.getAccount(trader.address);
+        const expectedCollateral = ethers.parseEther('2') - fee * 2n + expectedPnl;
+        expect(account.totalCollateral).to.equal(expectedCollateral);
+        expect(account.accountValue).to.equal(expectedCollateral);
+        await assertPerpsSolvent(ps, collateral, [trader.address, other.address]);
+    });
+
+    it('PERPS-COVERAGE-TOKEN: insurance coverage compares XOM open interest with the XOM fund', async function () {
+        const { ps, collateral, admin, trader } = await deployPerpsFixture();
+        const liveMarket = ethers.id('COV-XOMUSD');
+        const P0 = 47122179062197n;
+        const size = ethers.parseEther('10');
+
+        await ps.connect(admin).configureMarket(
+            liveMarket, 500n, 1000n, 0n, 10n,
+            ethers.parseEther('1000000'),
+            ethers.parseEther('5000000'),
+            ethers.parseEther('1000000'),
+        );
+        await ps.connect(admin).setInitialMarkPrice(liveMarket, P0);
+        await ps.connect(admin).submitMarkPrice(liveMarket, P0, 1, '0x00');
+
+        // Drain the fund to 0.5 XOM. A 10 XOM open needs 10% = 1 XOM coverage.
+        await ps.connect(admin).grantRole(await ps.INSURANCE_MANAGER_ROLE(), admin.address);
+        const fund = (await ps.getInsuranceFund()).balance;
+        await ps.connect(admin).withdrawInsurance(fund - ethers.parseEther('0.5'));
+        await depositMargin(collateral, ps, trader, ethers.parseEther('2'));
+
+        await expect(
+            openPosition(ps, trader, {
+                market: liveMarket,
+                size,
+                entryPrice: MAX_ACCEPTABLE,
+                leverage: 10n,
+                nonce: 1n,
+            }),
+        )
+            .to.be.revertedWithCustomError(ps, 'InsufficientInsuranceCoverage')
+            .withArgs(ethers.parseEther('1'), ethers.parseEther('0.5'));
+
+        await collateral.mint(admin.address, ethers.parseEther('1'));
+        await collateral.connect(admin).approve(await ps.getAddress(), ethers.parseEther('1'));
+        await ps.connect(admin).depositInsurance(ethers.parseEther('1'));
+        await expect(
+            openPosition(ps, trader, {
+                market: liveMarket,
+                size,
+                entryPrice: MAX_ACCEPTABLE,
+                leverage: 10n,
+                nonce: 1n,
+            }),
+        ).to.emit(ps, 'PositionOpened');
+        await assertPerpsSolvent(ps, collateral, [trader.address]);
     });
 
     // ─────────────────────────────────────────────────────────────────────
@@ -177,20 +296,24 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
         await closePosition(ps, trader, longId, { exitPrice: MIN_ACCEPTABLE, nonce: 2n });
         await closePosition(ps, other, shortId, { exitPrice: MAX_ACCEPTABLE, nonce: 2n });
 
+        // Token-denominated PnL for size 2 at 1.03: 2 * (1.03 - 1) / 1.03.
+        const pnl =
+            (ethers.parseEther('2') * (ethers.parseEther('1.03') - ethers.parseEther('1'))) /
+            ethers.parseEther('1.03');
         const longAcc = await ps.getAccount(trader.address);
         const shortAcc = await ps.getAccount(other.address);
-        expect(longAcc.totalCollateral).to.equal(ethers.parseEther('1.06'));
-        expect(shortAcc.totalCollateral).to.equal(ethers.parseEther('0.94'));
+        expect(longAcc.totalCollateral).to.equal(ethers.parseEther('1') + pnl);
+        expect(shortAcc.totalCollateral).to.equal(ethers.parseEther('1') - pnl);
 
-        // The long's +0.06 came from the fund; the short's -0.06 went back.
+        // The long's profit came from the fund; the short's loss went back.
         const fundAfter = (await ps.getInsuranceFund()).balance;
         expect(fundAfter).to.equal(fundBefore);
         await assertPerpsSolvent(ps, collateral, [trader.address, other.address]);
 
         const before = await collateral.balanceOf(trader.address);
-        await ps.connect(trader).withdrawMargin(ethers.parseEther('1.06'));
-        expect((await collateral.balanceOf(trader.address)) - before).to.equal(ethers.parseEther('1.06'));
-        await ps.connect(other).withdrawMargin(ethers.parseEther('0.94'));
+        await ps.connect(trader).withdrawMargin(ethers.parseEther('1') + pnl);
+        expect((await collateral.balanceOf(trader.address)) - before).to.equal(ethers.parseEther('1') + pnl);
+        await ps.connect(other).withdrawMargin(ethers.parseEther('1') - pnl);
         // Only the seeded fund remains in the contract.
         expect(await collateral.balanceOf(await ps.getAddress())).to.equal(fundAfter);
     });
@@ -213,8 +336,9 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
         await ps.connect(admin).withdrawInsurance(fund - ethers.parseEther('1'));
         expect((await ps.getInsuranceFund()).balance).to.equal(ethers.parseEther('1'));
 
-        // Walk the mark +5% four times: profit 10 * 0.21550625 = 2.1550625,
-        // above the 1.0 fund, so the credit is capped at 1.0.
+        // Walk the mark +5% four times: token profit is
+        // 10 * (1.21550625 - 1) / 1.21550625 = 1.772975... XOM, above the
+        // 1.0 fund, so the credit is capped at 1.0.
         for (let i = 0; i < 4; i += 1) {
             const [price] = await ps.getMarkPrice(MARKET);
             await ps.connect(admin).submitMarkPrice(
@@ -237,7 +361,8 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
             })
             .find((e: any) => e && e.name === 'ProfitCapped');
         expect(capped, 'a profit above the fund must emit ProfitCapped').to.not.equal(undefined);
-        expect(capped.args[1]).to.be.greaterThan(ethers.parseEther('2'));
+        expect(capped.args[1]).to.be.greaterThan(ethers.parseEther('1.5'));
+        expect(capped.args[1]).to.be.lessThan(ethers.parseEther('2'));
         expect(capped.args[2]).to.equal(ethers.parseEther('1'));
         expect((await ps.getAccount(trader.address)).totalCollateral).to.equal(before + ethers.parseEther('1'));
         await assertPerpsSolvent(ps, collateral, [trader.address]);
@@ -377,8 +502,9 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
         const [positionId] = await ps.getUserPositions(trader.address);
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.964'), 2, '0x00');
 
-        const positionValue = (ethers.parseEther('0.5') * ethers.parseEther('0.964')) / ethers.parseEther('1');
-        const bond = (positionValue * 1000n) / BPS;
+        // Full liquidation (size < 1e18): liquidated size is the whole 0.5.
+        // Bond is 1000 bps of the collateral-token notional.
+        const bond = (ethers.parseEther('0.5') * 1000n) / BPS;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);
@@ -411,8 +537,7 @@ describe('PerpetualSettlement — money-path invariants (v2)', function () {
         const [positionId] = await ps.getUserPositions(trader.address);
 
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.98'), 2, '0x00');
-        const positionValue = (ethers.parseEther('0.5') * ethers.parseEther('0.98')) / ethers.parseEther('1');
-        const bond = (positionValue * 1000n) / BPS;
+        const bond = (ethers.parseEther('0.5') * 1000n) / BPS;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);

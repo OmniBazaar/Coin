@@ -7,9 +7,9 @@
  * coin, and the keeper auto-approves the settlement proxy at liquidation time.
  * There was no command to move the collateral to it.
  *
- * The bond is `liquidatedSize * mark / 1e18 * liquidatorBondBps / 10000`, so at
- * the live mark a full 200,000-XOM position bonds about 0.96 XOM, and the whole
- * 1,000,000-XOM book bonds about 4.8 XOM. This script prints both balances of
+ * The bond is `liquidatedSize * liquidatorBondBps / 10000` (collateral-token
+ * units), so a full 200,000-XOM position bonds 20,000 XOM, and the whole
+ * 1,000,000-XOM book bonds 100,000 XOM. This script prints both balances of
  * the recipient so the two assets called XOM cannot be confused.
  *
  * SAFETY

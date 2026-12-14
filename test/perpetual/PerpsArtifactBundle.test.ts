@@ -56,7 +56,16 @@ describe("perps standalone artifact bundle", () => {
     expect(settlement.deployedBytecode).to.equal(artifact.deployedBytecode);
     const size = (settlement.deployedBytecode.length - 2) / 2;
     expect(size).to.be.at.most(EIP170_LIMIT);
-    expect(size).to.equal(24523);
+    expect(size).to.equal(24510);
+  });
+
+  it('pins the reviewed storage layout of the implementation', () => {
+    const bundle = readBundle();
+    // Reviewed 2026-12-14: no storage variable moved in the unit-accounting
+    // upgrade. An upgrade tool/build that changes this hash must be re-reviewed.
+    expect(bundle.contracts.PerpetualSettlement.storageLayoutKeccak).to.equal(
+      '0x76b74f141a6a29689733e48e401ad8b6272448320370202c01aeea3090bb55e5',
+    );
   });
 
   it("carries the forwarder the manifest records", () => {

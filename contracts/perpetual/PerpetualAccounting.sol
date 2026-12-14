@@ -69,6 +69,13 @@ library PerpetualAccounting {
             uint256 markPrice = mp.price > 0 ? mp.price : pos.entryPrice;
 
             int256 pnl = calculatePnL(pos.side, pos.size, pos.entryPrice, markPrice);
+            // The fund can never pay more than this position's initial margin
+            // (creditProfit's cap). Recognising unrealised profit above that
+            // would let an unrealised winner post phantom margin for new
+            // positions (audit 2026-12-14 HIGH-1).
+            if (pnl > int256(pos.initialMargin)) {
+                pnl = int256(pos.initialMargin);
+            }
             pos.unrealizedPnL = pnl;
             totalUnrealizedPnL += pnl;
             totalUsedMargin += pos.initialMargin;
@@ -90,8 +97,20 @@ library PerpetualAccounting {
             account.healthFactor = type(uint256).max;
         }
 
-        account.availableMargin = account.accountValue > totalUsedMargin
-            ? account.accountValue - totalUsedMargin
+        // New positions may be backed only by realised collateral, never by
+        // unrealised profit — and an unrealised LOSS must still reduce the
+        // backing. (audit 2026-12-14: HIGH-1 phantom profit margin; MEDIUM-2
+        // newly-open position immediately below maintenance when the loss was
+        // omitted.) Positive PnL is capped above at initialMargin for health
+        // and liquidation; here only totalCollateral less any unrealised loss,
+        // less the margin already used, is available for a new position.
+        uint256 realizedBacking = account.totalCollateral;
+        if (totalUnrealizedPnL < 0) {
+            uint256 loss = uint256(-totalUnrealizedPnL);
+            realizedBacking = realizedBacking > loss ? realizedBacking - loss : 0;
+        }
+        account.availableMargin = realizedBacking > totalUsedMargin
+            ? realizedBacking - totalUsedMargin
             : 0;
 
         account.lastUpdated = block.timestamp;
@@ -240,21 +259,34 @@ library PerpetualAccounting {
         PerpetualTypes.Account storage account = accounts[trader];
         bytes32 market = position.market;
 
+        // Capture the open-time margin before the position is scaled or, on
+        // the full-liquidation path, deleted by removePosition. The credit cap
+        // is the liquidated slice's share of that margin (audit 2026-12-14:
+        // reading position.initialMargin after deletion/scale capped full
+        // profits to zero and used the remaining margin on partial slices).
+        uint256 oldSize = position.size;
+        uint256 oldInitialMargin = position.initialMargin;
+        uint256 marginToCredit = oldSize > 0
+            ? (oldInitialMargin * liq.liquidatedSize) / oldSize
+            : 0;
+
         uint256 remainingSize = liq.remainingSize;
         uint256 markPrice = liq.markPrice;
 
         if (remainingSize > 0) {
             uint256 oldNotional = position.notionalValue;
-            uint256 reductionRatio = (remainingSize * BPS_DENOMINATOR) / position.size;
+            // Token-denominated notional equals size exactly; scale margins
+            // from the full-precision size ratio instead of an intermediate
+            // 1-bps ratio (audit 2026-12-14 LOW-2).
             position.size = remainingSize;
-            position.notionalValue = (oldNotional * reductionRatio) / BPS_DENOMINATOR;
-            position.initialMargin = (position.initialMargin * reductionRatio) / BPS_DENOMINATOR;
-            position.maintenanceMargin = (position.maintenanceMargin * reductionRatio) / BPS_DENOMINATOR;
+            position.notionalValue = remainingSize;
+            position.initialMargin = (oldInitialMargin * remainingSize) / oldSize;
+            position.maintenanceMargin = (position.maintenanceMargin * remainingSize) / oldSize;
             position.lastUpdated = block.timestamp;
             position.unrealizedPnL = calculatePnL(
                 position.side, remainingSize, position.entryPrice, markPrice
             );
-            removedOpenInterest = oldNotional - position.notionalValue;
+            removedOpenInterest = oldNotional - remainingSize;
             openInterest[market] -= removedOpenInterest;
         } else {
             (uint256 removedNotional, bytes32 removedMarket) = removePosition(
@@ -272,7 +304,7 @@ library PerpetualAccounting {
                 fund,
                 positionId,
                 uint256(liq.realizedPnl),
-                position.initialMargin
+                marginToCredit
             );
         } else {
             debited = debitLoss(account, fund, positionId, uint256(-liq.realizedPnl));
@@ -308,18 +340,29 @@ library PerpetualAccounting {
         recalculate(accounts, userPositions, positions, markPrices, trader, 0, false);
     }
 
-    /// @dev Pure PnL, kept here so the recalculate loop and the settlement
-    ///      contract share one implementation.
+    /// @dev Pure PnL in COLLATERAL TOKEN base units, kept here so the
+    ///      recalculate loop and the settlement contract share one
+    ///      implementation.
+    ///
+    ///      The USD P&L of a position of `size` XOM is
+    ///          size * (exitPrice - entryPrice) / 1e18   (long),
+    ///      with prices in USD per XOM (18 decimals). Because the contract
+    ///      settles every balance in XOM tokens, that USD amount is converted
+    ///      at the exit mark price (1 XOM = exitPrice USD):
+    ///          PnL_XOM = PnL_USD * 1e18 / exitPrice
+    ///                  = size * (exitPrice - entryPrice) / exitPrice.
+    ///      Both the realised P&L paths and {recalculate} therefore compare
+    ///      token base units with token base units (collateral, margin, fund).
     function calculatePnL(uint8 side, uint256 size, uint256 entryPrice, uint256 exitPrice)
         public
         pure
         returns (int256)
     {
-        if (exitPrice == entryPrice) return 0;
-        if (side == 0) {
-            return (int256(size) * (int256(exitPrice) - int256(entryPrice))) / 1e18;
-        }
-        return (int256(size) * (int256(entryPrice) - int256(exitPrice))) / 1e18;
+        if (exitPrice == entryPrice || exitPrice == 0) return 0;
+        int256 delta = side == 0
+            ? int256(exitPrice) - int256(entryPrice)
+            : int256(entryPrice) - int256(exitPrice);
+        return (int256(size) * delta) / int256(exitPrice);
     }
 
     /// @dev Partial-liquidation ratio for an account health factor.

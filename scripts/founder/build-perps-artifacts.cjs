@@ -92,6 +92,77 @@ function staticProvenance(record) {
   };
 }
 
+/**
+ * Strip solc's numeric type ids (e.g. `t_struct(Account)1234_storage` ->
+ * `t_struct(Account)_storage`) so the layout hash is stable across compiles.
+ * Primitive names like t_uint256 are left untouched.
+ */
+function normalizeTypeId(type) {
+  return String(type).replace(/(t_(?:struct|enum|contract)\([^)]*\))\d+/g, "$1");
+}
+
+/**
+ * Normalize a solc storageLayout to the invariants an upgrade must preserve:
+ * slot/offset/label per variable and the member layout of every struct type.
+ * AST node ids are dropped because they shift whenever source code elsewhere
+ * changes even when the storage layout is identical.
+ * @param layout - solc storageLayout object.
+ * @returns Deterministic plain object.
+ */
+function normalizeStorageLayout(layout) {
+  const storage = layout.storage.map((entry) => ({
+    label: entry.label,
+    slot: String(entry.slot),
+    offset: Number(entry.offset),
+    type: normalizeTypeId(entry.type),
+  }));
+  const types = {};
+  for (const key of Object.keys(layout.types || {}).sort((a, b) =>
+    normalizeTypeId(a).localeCompare(normalizeTypeId(b)),
+  )) {
+    const t = layout.types[key];
+    const out = {
+      encoding: t.encoding,
+      label: t.label,
+      numberOfBytes: t.numberOfBytes,
+    };
+    if (Array.isArray(t.members)) {
+      out.members = t.members.map((m) => ({
+        label: m.label,
+        slot: String(m.slot),
+        offset: Number(m.offset),
+        type: normalizeTypeId(m.type),
+      }));
+    }
+    types[normalizeTypeId(key)] = out;
+  }
+  return { storage, types };
+}
+
+/**
+ * Find the solc storageLayout for a contract in artifacts/build-info.
+ * @param sourceName - Contract source path key in build-info output.
+ * @param contractName - Contract name.
+ * @returns The storageLayout object, or null when absent.
+ */
+function findStorageLayout(sourceName, contractName) {
+  const dir = path.join(COIN_ROOT, "artifacts", "build-info");
+  const files = fs.readdirSync(dir)
+    .map((name) => ({ name, mtime: fs.statSync(path.join(dir, name)).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime);
+  for (const f of files) {
+    let info;
+    try {
+      info = JSON.parse(fs.readFileSync(path.join(dir, f.name), "utf8"));
+    } catch {
+      continue;
+    }
+    const contract = info.output?.contracts?.[sourceName]?.[contractName];
+    if (contract?.storageLayout) return contract.storageLayout;
+  }
+  return null;
+}
+
 async function main() {
   const integrationSource = fs.readFileSync(INTEGRATION, "utf8");
   const manifest = JSON.parse(
@@ -128,10 +199,21 @@ async function main() {
       // valid hex value, so the integrity hash is over its UTF-8 text.
       creationKeccak: hre.ethers.keccak256(hre.ethers.toUtf8Bytes(artifact.bytecode)),
     };
+    const layout = findStorageLayout(artifact.sourceName, artifact.contractName);
+    if (layout !== null) {
+      const normalized = normalizeStorageLayout(layout);
+      entry.storageLayout = normalized;
+      entry.storageLayoutKeccak = hre.ethers.keccak256(
+        hre.ethers.toUtf8Bytes(JSON.stringify(normalized)),
+      );
+    }
     if (name === "PerpetualSettlement") {
       entry.provenanceTemplate = staticProvenance(
         await buildProvenance({ artifact, allowUnlinkedArtifact: true }),
       );
+      if (layout === null) {
+        throw new Error("PerpetualSettlement storageLayout not found in build-info");
+      }
     }
     bundle.contracts[name] = entry;
   }
@@ -145,6 +227,7 @@ async function main() {
   console.log(`  settlement creation keccak: ${settlement.creationKeccak}`);
   console.log(`  forwarder: ${bundle.integration.OmniForwarder}`);
   console.log(`  verifier : ${bundle.integration.PerpsCommitteeVerifier}`);
+  console.log(`  settlement storageLayout keccak: ${settlement.storageLayoutKeccak}`);
   console.log(
     `  provenance: commit ${settlement.provenanceTemplate.sourceCommit}, ` +
       `solc ${settlement.provenanceTemplate.solc}, ` +

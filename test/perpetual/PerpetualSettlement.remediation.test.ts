@@ -197,7 +197,7 @@ describe('PerpetualSettlement remediation (F-33)', function () {
         const positionId = (await ps.getUserPositions(trader.address))[0];
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.98'), 2, '0x00');
 
-        const bond = (ethers.parseEther('0.49') * 1000n) / 10_000n;
+        const bond = (ethers.parseEther('0.5') * 1000n) / 10_000n;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);
@@ -280,7 +280,7 @@ describe('PerpetualSettlement remediation (F-33)', function () {
         const positionId = (await ps.getUserPositions(trader.address))[0];
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.98'), 2, '0x00');
 
-        const bond = (ethers.parseEther('0.49') * 1000n) / 10_000n;
+        const bond = (ethers.parseEther('0.5') * 1000n) / 10_000n;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);
@@ -303,7 +303,7 @@ describe('PerpetualSettlement remediation (F-33)', function () {
         const positionId = (await ps.getUserPositions(trader.address))[0];
         await ps.connect(admin).submitMarkPrice(MARKET, ethers.parseEther('0.98'), 2, '0x00');
 
-        const bond = (ethers.parseEther('0.49') * 1000n) / 10_000n;
+        const bond = (ethers.parseEther('0.5') * 1000n) / 10_000n;
         await collateral.mint(liquidator.address, bond);
         await collateral.connect(liquidator).approve(await ps.getAddress(), bond);
         await ps.connect(liquidator).liquidatePosition(positionId);

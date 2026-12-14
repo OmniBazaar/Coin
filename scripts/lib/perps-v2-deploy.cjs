@@ -64,7 +64,7 @@ const LIVE_ABI = [
   "function maxPriceDeviationBps() view returns (uint256)",
   "function getMarketCount() view returns (uint256)",
   "function marketList(uint256) view returns (bytes32)",
-  "function markets(bytes32) view returns (string name, address token, uint256 maintenanceMarginBps, uint256 initialMarginBps, uint256 takerFeeBps, uint256 makerFeeBps, uint256 maxLeverage, uint256 maxPositionSize, bool active)",
+  "function markets(bytes32) view returns (uint256 maintenanceMarginBps, uint256 initialMarginBps, uint256 takerFeeBps, uint256 maxLeverage, uint256 maxPositionSize, uint256 maxOpenInterest, uint256 maxAccountNotional, bool active)",
 ];
 
 /** The new contract's read surface used for post-deploy verification. */
@@ -307,20 +307,25 @@ async function readLiveParams(ethers, provider, liveProxy, integration) {
   for (let i = 0; i < count; i++) {
     const id = await live.marketList(i);
     const m = await live.markets(id);
+    // The v2 contract's MarketConfig has 8 fields (no name/token/makerFeeBps).
+    // The display name is the right-padded symbol in the bytes32 market id.
+    let name = id;
+    try {
+      name = ethers.decodeBytes32String(id);
+    } catch {
+      // keep the raw id when it is not a printable symbol
+    }
     params.markets.push({
       id,
-      name: m.name,
-      token: m.token,
+      name,
+      token: params.collateralToken,
       maintenanceMarginBps: m.maintenanceMarginBps,
       initialMarginBps: m.initialMarginBps,
       takerFeeBps: m.takerFeeBps,
       maxLeverage: m.maxLeverage,
       maxPositionSize: m.maxPositionSize,
-      // The old contract had no OI/account caps. Start both at the per-position
-      // cap; governance can raise them through updateMarket after the fund is
-      // seeded. This is printed by the dry run.
-      maxOpenInterest: m.maxPositionSize,
-      maxAccountNotional: m.maxPositionSize,
+      maxOpenInterest: m.maxOpenInterest,
+      maxAccountNotional: m.maxAccountNotional,
     });
   }
   return params;
@@ -495,7 +500,10 @@ async function buildPlan(ethers, {
     opsAdmin: opsAdminAddress,
     initArgs, size, artifact, initialPrice: anchor,
     takerFeeBps: feeOverride,
-    maxDeviationBps: deviationOverride,
+    // Always carry the effective deviation so --configure calls setOracleParams;
+    // initialize() defaults to 500 bps and the front-run guard must match the
+    // value the proxy will actually enforce (audit 2026-12-14 MEDIUM-4).
+    maxDeviationBps: effectiveDeviationBps,
     effectiveDeviationBps,
     maxGapBps: gapBps,
     maxOpenInterest: oiOverride,

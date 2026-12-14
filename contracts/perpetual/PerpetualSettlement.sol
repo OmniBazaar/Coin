@@ -23,6 +23,14 @@ import {PerpetualAccounting} from "./PerpetualAccounting.sol";
  *
  * ECONOMIC MODEL (read this before changing any money path)
  * ---------------------------------------------------------
+ * UNITS: every balance in this contract — collateral, margin, notional,
+ * unrealised/realised P&L, fees, the insurance fund and liquidation bonds —
+ * is denominated in collateral-token base units (XOM, 18 decimals). Prices are
+ * USD per XOM (18 decimals). A position's USD P&L is converted to XOM at the
+ * exit mark price in `PerpetualAccounting.calculatePnL`, so no ledger ever adds
+ * a USD number to an XOM balance. Market caps (`maxPositionSize`,
+ * `maxOpenInterest`, `maxAccountNotional`) are likewise XOM base units, and the
+ * coverage floor compares XOM open interest with the XOM insurance fund.
  * This contract is a **capped house book**, not a peer-to-peer matching
  * engine. There is no order book, no funding rate and no independent index
  * price on this chain, so the insurance fund is the counterparty to every
@@ -171,10 +179,11 @@ contract PerpetualSettlement is
         uint256 initialMarginBps;
         uint256 takerFeeBps;
         uint256 maxLeverage;
+        /// @dev Position size cap, collateral-token base units (XOM).
         uint256 maxPositionSize;
-        /// @dev Cap on the market's total open notional.
+        /// @dev Cap on the market's total open notional, XOM base units.
         uint256 maxOpenInterest;
-        /// @dev Cap on one account's total open notional across markets.
+        /// @dev Cap on one account's total open notional across markets, XOM base units.
         uint256 maxAccountNotional;
         bool active;
     }
@@ -701,11 +710,10 @@ contract PerpetualSettlement is
         // collateral against a frozen price and leave the fund to absorb the
         // mark-down (red-team F-1.9).
 
-        uint256 minRequired = _calculateMinimumCollateral(_msgSender());
+        uint256 required = _calculateMinimumCollateral(_msgSender());
         if (account.totalCollateral < amount) revert InsufficientCollateral(amount, account.totalCollateral);
 
         uint256 remainingCollateral = account.totalCollateral - amount;
-        uint256 required = (minRequired * (BPS_DENOMINATOR + WITHDRAWAL_HEALTH_BUFFER_BPS)) / BPS_DENOMINATOR;
         if (account.maintenanceMarginRequired > 0 && remainingCollateral < required) {
             revert InsufficientCollateral(required, remainingCollateral);
         }
@@ -887,7 +895,9 @@ contract PerpetualSettlement is
             markPrice
         );
 
-        uint256 positionValue = (liquidatedSize * markPrice) / 1e18;
+        // Liquidation amounts are paid from/received into collateral tokens
+        // (XOM), so the position value used for the bps fees is its size.
+        uint256 positionValue = liquidatedSize;
         uint256 liquidatorReward = (positionValue * liquidatorRewardBps) / BPS_DENOMINATOR;
         uint256 insuranceFee = (positionValue * liquidationFeeBps) / BPS_DENOMINATOR;
         uint256 bond = (positionValue * liquidatorBondBps) / BPS_DENOMINATOR;
@@ -1293,11 +1303,14 @@ contract PerpetualSettlement is
             revert TooManyPositions(trader, MAX_POSITIONS_PER_ACCOUNT);
         }
 
-        uint256 notionalValue = (size * entryPrice) / 1e18;
-        uint256 leverageMargin = notionalValue / leverage;
-        uint256 floorMargin = (notionalValue * marketCfg.initialMarginBps) / BPS_DENOMINATOR;
+        // Token-denominated accounting: the position's notional, margin and
+        // fee are amounts of the collateral token (XOM), so every ledger
+        // compares like units. `size` is already in XOM base units.
+        uint256 notionalValue = size;
+        uint256 leverageMargin = size / leverage;
+        uint256 floorMargin = (size * marketCfg.initialMarginBps) / BPS_DENOMINATOR;
         uint256 initialMargin = leverageMargin > floorMargin ? leverageMargin : floorMargin;
-        uint256 maintenanceMargin = (notionalValue * marketCfg.maintenanceMarginBps) / BPS_DENOMINATOR;
+        uint256 maintenanceMargin = (size * marketCfg.maintenanceMarginBps) / BPS_DENOMINATOR;
 
         if (initialMargin == 0) revert ZeroInitialMargin();
 
@@ -1305,7 +1318,11 @@ contract PerpetualSettlement is
         // equity. Without this, one deposit backs many positions each at the
         // per-position margin limit, and an already-underwater account can
         // keep opening.
-        _recalculateAccount(trader, false);
+        // requireFresh=true: a new position may not be opened against an
+        // account whose OTHER open positions sit on a stale mark (audit
+        // 2026-12-14 LOW-6). For a single-market account this is identical to
+        // the entryPrice freshness check above.
+        _recalculateAccount(trader, true);
         if (account.positionCount > 0 && account.healthFactor < HEALTH_PRECISION) {
             revert AccountUnhealthy(trader, account.healthFactor);
         }
@@ -1492,14 +1509,23 @@ contract PerpetualSettlement is
         return PerpetualAccounting.calculatePnL(side, size, entryPrice, exitPrice);
     }
 
+    /// @dev Required token collateral after a withdrawal: the larger of the
+    ///      initial-margin and maintenance-margin floors, plus the 2% buffer,
+    ///      PLUS any unrealised loss. Applying the buffer only to the larger
+    ///      floor (and not adding the loss to the initial-margin arm) let a
+    ///      losing account withdraw to below its initial margin (audit
+    ///      2026-12-14 MEDIUM-2).
     function _calculateMinimumCollateral(address trader) internal view returns (uint256) {
         PerpetualTypes.Account storage account = accounts[trader];
-        uint256 minCollateral = account.usedMargin;
-        uint256 maintenanceFloor = account.maintenanceMarginRequired;
-        if (account.unrealizedPnL < 0) {
-            maintenanceFloor += uint256(-account.unrealizedPnL);
+        uint256 base = account.usedMargin;
+        if (account.maintenanceMarginRequired > base) {
+            base = account.maintenanceMarginRequired;
         }
-        if (maintenanceFloor > minCollateral) minCollateral = maintenanceFloor;
+        uint256 minCollateral =
+            (base * (BPS_DENOMINATOR + WITHDRAWAL_HEALTH_BUFFER_BPS)) / BPS_DENOMINATOR;
+        if (account.unrealizedPnL < 0) {
+            minCollateral += uint256(-account.unrealizedPnL);
+        }
         return minCollateral;
     }
 
