@@ -1,5 +1,6 @@
 {
-  "OmniBazaarResolver": "0xe55b5be90960558663179D2f74b797A834cE0B92",
+  "OmniBazaarResolver": "0xA96790d28cef66ed3AF3a1dB00b6f8412264b9ea",
+  "OmniBazaarResolverDeployedAt": "2026-12-14T22:28:00.000Z",
   "contracts": {
     "BridgedFeeCollector": "0x85A978c95E6eb5eD69d7bc082947bDD0B1eC8Ab5",
     "CrossChainNFTMarketplaceEscrow": "0x10F816Dfc0a2B7Cf7dd6940fE5525e0a028CcFcA",
@@ -20,7 +21,7 @@
       "replacedAt": "2026-11-12T01:04:35.481Z"
     }
   },
-  "OmniBazaarResolverPrevious": "0x5d1F5F81e96071c784eE1A6D684b0333eFA865BE",
+  "OmniBazaarResolverPrevious": "0xe55b5be90960558663179D2f74b797A834cE0B92",
   "escrowV2": {
     "settlementCoin": "0x2E37f5a6D09D575e287A742062DAfEeb1A0721a2",
     "supportedTokens": [
