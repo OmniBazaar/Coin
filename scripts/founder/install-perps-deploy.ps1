@@ -16,27 +16,29 @@ $Target    = Join-Path $KeyFolder 'perps-deploy'
 $Lib       = Join-Path $Target 'lib'
 # Pinned to the commit that contains these exact bytes; a moving `main` can be
 # served from a stale cache for a few minutes after a push.
-$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/17bf1c8'
+$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/bb4727c'
 
 if (-not (Test-Path $KeyFolder)) { throw "key folder not found: $KeyFolder" }
 New-Item -ItemType Directory -Force -Path $Lib | Out-Null
 
 # path in the repo, local name, expected sha256
 $Files = @(
-  @{ Repo = 'scripts/deploy-perps-v2.cjs';              Local = 'deploy-perps-v2.cjs';                    Sha = '8af9f083a2848e9bf08407ca2dbb572dfd6195c6e0b95f3f05fba22b08267620' },
-  @{ Repo = 'scripts/lib/perps-v2-deploy.cjs';          Local = 'lib\perps-v2-deploy.cjs';                Sha = '188a46dca9df0ffdef4243c59c45a4ffa8e1ec07f147ad159c9ec43a42e3ad4c' },
-  @{ Repo = 'scripts/lib/provenance.cjs';               Local = 'lib\provenance.cjs';                     Sha = '190a1a32f82cc9be6ade6ae1bd6e5b8e427b40abbc8d8a2f3b65ef8508378438' },
-  @{ Repo = 'scripts/lib/hre-standalone.cjs';           Local = 'lib\hre-standalone.cjs';                 Sha = '8c9f6dde74a46797a0e089aae542ef77caabeadbfb1e7e0d8d9a83009dcef131' },
-  @{ Repo = 'scripts/lib/perps-v2-artifacts.json';      Local = 'lib\perps-v2-artifacts.json';            Sha = 'b7092f45511ee8314dde34e8c43d8174df6d078dd0b425cf51d71f6c7fa2881a' },
-  @{ Repo = 'scripts/lib/safe-tx.cjs';                  Local = 'lib\safe-tx.cjs';                        Sha = 'f5ebb414e588b3417e8e44e3d7dac5b2a99c088df3461b3430f9e78c90f0d76f' },
-  @{ Repo = 'scripts/founder/seed-perps-fund.cjs';      Local = 'seed-perps-fund.cjs';                    Sha = 'fe3bb1daa3b884d09c7c5266be53d7eeb062366696134962f87af50d44358fae' },
-  @{ Repo = 'scripts/founder/verify-perps-deploy.cjs';  Local = 'verify-perps-deploy.cjs';                Sha = 'd59df10aa6e67f5a7834d18e82898276a305f4f0b3b1146be5e348004a421a65' },
-  @{ Repo = 'scripts/founder/safe-exec.cjs';            Local = 'safe-exec.cjs';                          Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' },
-  @{ Repo = 'scripts/founder/send-native.cjs';          Local = 'send-native.cjs';                        Sha = 'a8eff5cf541e284ed92ab7fc23acd7f516c7aff76a412365a83b9263d0261dee' },
-  @{ Repo = 'scripts/founder/propose-guardian-pausable.cjs'; Local = 'propose-guardian-pausable.cjs';      Sha = '84092c4bdff3af9766f5ce599975706f1b5027348537892a0107ad929268688b' },
-  @{ Repo = 'scripts/founder/send-token.cjs';           Local = 'send-token.cjs';                         Sha = '2e2e4f351774b3bd28588163ee954c6adf1408686c3eae076f531a46caba2fc4' },
-  @{ Repo = 'scripts/founder/update-market.cjs';        Local = 'update-market.cjs';                      Sha = '2468b46df3a437287feb63a0ed8ca04e95a4df7892aacf071f5a5dcae1ab6143' },
-  @{ Repo = 'scripts/founder/propose-action.cjs';       Local = 'propose-action.cjs';                     Sha = '4e9d88dba1b147afaae86d413398cf752cb08019d9d3ccdfe75a7e2c05ee7c17' }
+  @{ Repo = 'scripts/deploy-perps-v2.cjs'; Local = 'deploy-perps-v2.cjs'; Sha = '8af9f083a2848e9bf08407ca2dbb572dfd6195c6e0b95f3f05fba22b08267620' },
+  @{ Repo = 'scripts/lib/perps-v2-deploy.cjs'; Local = 'lib\perps-v2-deploy.cjs'; Sha = '0fab3f78b6c5d2d2a0f1a6c04907a5457c356b03f40226ce388c87316084a66a' },
+  @{ Repo = 'scripts/lib/provenance.cjs'; Local = 'lib\provenance.cjs'; Sha = '190a1a32f82cc9be6ade6ae1bd6e5b8e427b40abbc8d8a2f3b65ef8508378438' },
+  @{ Repo = 'scripts/lib/hre-standalone.cjs'; Local = 'lib\hre-standalone.cjs'; Sha = '8c9f6dde74a46797a0e089aae542ef77caabeadbfb1e7e0d8d9a83009dcef131' },
+  @{ Repo = 'scripts/lib/perps-v2-artifacts.json'; Local = 'lib\perps-v2-artifacts.json'; Sha = '102b2c3dca2f87a0993b1e8143aed49432daf0c1037fc230ad8d7821b2ac9eba' },
+  @{ Repo = 'scripts/lib/safe-tx.cjs'; Local = 'lib\safe-tx.cjs'; Sha = 'f5ebb414e588b3417e8e44e3d7dac5b2a99c088df3461b3430f9e78c90f0d76f' },
+  @{ Repo = 'scripts/lib/perps-upgrade.cjs'; Local = 'lib\perps-upgrade.cjs'; Sha = '3f53f5b185e24900f8fb89f8ede77b2ad5819fb0b064f76eb2f58df0ce432105' },
+  @{ Repo = 'scripts/founder/seed-perps-fund.cjs'; Local = 'seed-perps-fund.cjs'; Sha = 'fe3bb1daa3b884d09c7c5266be53d7eeb062366696134962f87af50d44358fae' },
+  @{ Repo = 'scripts/founder/verify-perps-deploy.cjs'; Local = 'verify-perps-deploy.cjs'; Sha = 'd59df10aa6e67f5a7834d18e82898276a305f4f0b3b1146be5e348004a421a65' },
+  @{ Repo = 'scripts/founder/safe-exec.cjs'; Local = 'safe-exec.cjs'; Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' },
+  @{ Repo = 'scripts/founder/send-native.cjs'; Local = 'send-native.cjs'; Sha = 'a8eff5cf541e284ed92ab7fc23acd7f516c7aff76a412365a83b9263d0261dee' },
+  @{ Repo = 'scripts/founder/propose-guardian-pausable.cjs'; Local = 'propose-guardian-pausable.cjs'; Sha = '84092c4bdff3af9766f5ce599975706f1b5027348537892a0107ad929268688b' },
+  @{ Repo = 'scripts/founder/send-token.cjs'; Local = 'send-token.cjs'; Sha = '1beed497cff3dee1d0488caaaeb93e64966cb34ae43e5dacb0e3008654ddf6e2' },
+  @{ Repo = 'scripts/founder/update-market.cjs'; Local = 'update-market.cjs'; Sha = '2468b46df3a437287feb63a0ed8ca04e95a4df7892aacf071f5a5dcae1ab6143' },
+  @{ Repo = 'scripts/founder/propose-action.cjs'; Local = 'propose-action.cjs'; Sha = '4e9d88dba1b147afaae86d413398cf752cb08019d9d3ccdfe75a7e2c05ee7c17' },
+  @{ Repo = 'scripts/founder/upgrade-perps-v2.cjs'; Local = 'upgrade-perps-v2.cjs'; Sha = '399b3b9dcf51a2de29dc70be00adf8ebc271801bb13328abe0cd68717b8e5fc5' },
 )
 
 foreach ($f in $Files) {
@@ -62,3 +64,5 @@ Write-Host ""
 Write-Host "Then, when you want a change (all of these dry-run by default):"
 Write-Host "  node update-market.cjs --max-oi 5000000 --max-position 1000000 --max-account 1000000"
 Write-Host "  node propose-action.cjs status --action recover-old-proxy-fund"
+Write-Host "  node upgrade-perps-v2.cjs""
+
