@@ -16,7 +16,7 @@ $Target    = Join-Path $KeyFolder 'perps-deploy'
 $Lib       = Join-Path $Target 'lib'
 # Pinned to the commit that contains these exact bytes; a moving `main` can be
 # served from a stale cache for a few minutes after a push.
-$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/004a267'
+$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/5f24ff8'
 
 if (-not (Test-Path $KeyFolder)) { throw "key folder not found: $KeyFolder" }
 New-Item -ItemType Directory -Force -Path $Lib | Out-Null
@@ -34,7 +34,9 @@ $Files = @(
   @{ Repo = 'scripts/founder/safe-exec.cjs';            Local = 'safe-exec.cjs';                          Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' },
   @{ Repo = 'scripts/founder/send-native.cjs';          Local = 'send-native.cjs';                        Sha = 'a8eff5cf541e284ed92ab7fc23acd7f516c7aff76a412365a83b9263d0261dee' },
   @{ Repo = 'scripts/founder/propose-guardian-pausable.cjs'; Local = 'propose-guardian-pausable.cjs';      Sha = '84092c4bdff3af9766f5ce599975706f1b5027348537892a0107ad929268688b' },
-  @{ Repo = 'scripts/founder/send-token.cjs';           Local = 'send-token.cjs';                         Sha = '2e2e4f351774b3bd28588163ee954c6adf1408686c3eae076f531a46caba2fc4' }
+  @{ Repo = 'scripts/founder/send-token.cjs';           Local = 'send-token.cjs';                         Sha = '2e2e4f351774b3bd28588163ee954c6adf1408686c3eae076f531a46caba2fc4' },
+  @{ Repo = 'scripts/founder/update-market.cjs';        Local = 'update-market.cjs';                      Sha = '0a2a51632ad7ccde3b0f3d9014158adf4c2853455d7c1c25fbda8f4e5ca00a4d' },
+  @{ Repo = 'scripts/founder/propose-action.cjs';       Local = 'propose-action.cjs';                     Sha = '1b5009133eb6751d876e8798b42fef69b24547baf6c9a4126de59c54f2568666' }
 )
 
 foreach ($f in $Files) {
@@ -56,3 +58,7 @@ Write-Host "Next (read-only checks, no transaction):"
 Write-Host "  cd `"$Target`""
 Write-Host "  node deploy-perps-v2.cjs --check-key"
 Write-Host "  node safe-exec.cjs --safe 0x8333D14009345EF1Fe80b3266A845Eeac17C1a27 --check"
+Write-Host ""
+Write-Host "Then, when you want a change (all of these dry-run by default):"
+Write-Host "  node update-market.cjs --max-oi 5000000 --max-position 1000000 --max-account 1000000"
+Write-Host "  node propose-action.cjs status --action recover-old-proxy-fund"
