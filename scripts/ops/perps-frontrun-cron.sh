@@ -22,8 +22,11 @@ NODE="/usr/bin/node"
 cd "$REPO" || exit 0
 
 err_file="$(mktemp)"
+# Extra arguments are passed straight through to the detector, so the alert
+# path can be exercised end to end (`... --fixture events.json`); cron passes
+# none.
 out="$("$NODE" "$REPO/Coin/scripts/ops/perps-frontrun-alert.cjs" \
-  --contract "$PROXY" --blocks 5000 2>"$err_file")"
+  --contract "$PROXY" --blocks 5000 "$@" 2>"$err_file")"
 rc=$?
 ts="$(date -u +%FT%TZ)"
 
