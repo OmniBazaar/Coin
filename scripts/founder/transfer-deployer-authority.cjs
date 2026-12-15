@@ -30,10 +30,10 @@ const ZERO_ROLE = "0x" + "00".repeat(32);
 const CHAINS = {
   88008: { name: "omnicoin", rpc: "https://rpc.omnicoin.net", maxFeeCap: 100n },
   1: { name: "ethereum", rpc: "https://ethereum-rpc.publicnode.com" },
-  43114: { name: "avalanche", rpc: "https://avalanche-c-chain-rpc.publicnode.com" },
+  43114: { name: "avalanche", rpc: "https://avalanche-c-chain-rpc.publicnode.com", fallbackRpc: "https://api.avax.network/ext/bc/C/rpc" },
   137: { name: "polygon", rpc: "https://polygon-bor-rpc.publicnode.com", minPriorityFee: 25_000_000_000n },
   8453: { name: "base", rpc: "https://base-rpc.publicnode.com" },
-  42161: { name: "arbitrum", rpc: "https://arbitrum-one-rpc.publicnode.com" },
+  42161: { name: "arbitrum", rpc: "https://arbitrum-one-rpc.publicnode.com", fallbackRpc: "https://arb1.arbitrum.io/rpc" },
   56: { name: "bsc", rpc: "https://bsc-rpc.publicnode.com", fallbackRpc: "https://bsc-dataseed.binance.org", legacy: true },
   2632500: { name: "coti", rpc: "https://mainnet.coti.io/rpc" },
 };
@@ -306,6 +306,21 @@ async function feeFor(provider, chainId) {
   return { maxFeePerGas, maxPriorityFeePerGas: prio };
 }
 
+async function sendTransaction(signer, request) {
+  try {
+    const tx = await signer.sendTransaction(request);
+    return tx.hash;
+  } catch (e) {
+    const msg = String(e?.error?.message || e?.shortMessage || e?.message || "").toLowerCase();
+    if (msg.includes("already known") || msg.includes("transaction already exists")) {
+      const raw = e?.payload?.params?.[0];
+      assert(typeof raw === "string" && raw.startsWith("0x"), "RPC reported 'already known' without the raw transaction; rerun after the transaction confirms");
+      return ethers.keccak256(raw);
+    }
+    throw e;
+  }
+}
+
 async function waitForReceipt(provider, chainId, hash) {
   const chain = CHAINS[chainId];
   const fallback = chain.fallbackRpc
@@ -553,32 +568,32 @@ async function main() {
         ? { gasPrice: fee.gasPrice }
         : { maxFeePerGas: fee.maxFeePerGas, maxPriorityFeePerGas: fee.maxPriorityFeePerGas };
     if (shortfall > 0n) {
-      const fund = await succSigner.sendTransaction({
+      const fundHash = await sendTransaction(succSigner, {
         to: DEPLOYER,
         value: shortfall,
         gasLimit: FUND_GAS_LIMIT,
         ...overridesBase,
       });
-      console.log(`  funding deployer: ${fund.hash}`);
-      const rc = await waitForReceipt(provider, chainId, fund.hash);
+      console.log(`  funding deployer: ${fundHash}`);
+      const rc = await waitForReceipt(provider, chainId, fundHash);
       assert(rc && rc.status === 1, "funding tx failed");
-      started.push({ chain: chain.name, step: "fund deployer", hash: fund.hash, block: rc.blockNumber });
+      started.push({ chain: chain.name, step: "fund deployer", hash: fundHash, block: rc.blockNumber });
     }
 
     for (const { action, steps } of plan) {
       console.log(`  ▶ ${action.name}`);
       for (const step of steps) {
         const signer = step.from === DEPLOYER ? depSigner : succSigner;
-        const tx = await signer.sendTransaction({
+        const txHash = await sendTransaction(signer, {
           to: step.to,
           data: step.data,
           gasLimit: step.gasLimit,
           ...overridesBase,
         });
-        console.log(`    sent ${step.desc}: ${tx.hash}`);
-        const rc = await waitForReceipt(provider, chainId, tx.hash);
-        assert(rc && rc.status === 1, `${action.name} ${step.desc} reverted (hash ${tx.hash})`);
-        started.push({ chain: chain.name, action: action.name, step: step.desc, hash: tx.hash, block: rc.blockNumber });
+        console.log(`    sent ${step.desc}: ${txHash}`);
+        const rc = await waitForReceipt(provider, chainId, txHash);
+        assert(rc && rc.status === 1, `${action.name} ${step.desc} reverted (hash ${txHash})`);
+        started.push({ chain: chain.name, action: action.name, step: step.desc, hash: txHash, block: rc.blockNumber });
         grandTxs += 1;
       }
     }
