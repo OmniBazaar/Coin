@@ -34,7 +34,7 @@ const CHAINS = {
   137: { name: "polygon", rpc: "https://polygon-bor-rpc.publicnode.com" },
   8453: { name: "base", rpc: "https://base-rpc.publicnode.com" },
   42161: { name: "arbitrum", rpc: "https://arbitrum-one-rpc.publicnode.com" },
-  56: { name: "bsc", rpc: "https://bsc-rpc.publicnode.com", legacy: true },
+  56: { name: "bsc", rpc: "https://bsc-rpc.publicnode.com", fallbackRpc: "https://bsc-dataseed.binance.org", legacy: true },
   2632500: { name: "coti", rpc: "https://mainnet.coti.io/rpc" },
 };
 
@@ -303,6 +303,40 @@ async function feeFor(provider, chainId) {
   return { maxFeePerGas, maxPriorityFeePerGas: prio };
 }
 
+async function waitForReceipt(provider, chainId, hash) {
+  const chain = CHAINS[chainId];
+  const fallback = chain.fallbackRpc
+    ? new ethers.JsonRpcProvider(chain.fallbackRpc, chainId, { staticNetwork: true })
+    : null;
+  const deadline = Date.now() + 5 * 60_000;
+  let lastErr = null;
+  let warned = false;
+  while (Date.now() < deadline) {
+    try {
+      const rc = await provider.getTransactionReceipt(hash);
+      if (rc) return rc;
+      lastErr = null;
+    } catch (e) {
+      lastErr = e;
+      if (fallback) {
+        try {
+          const rc = await fallback.getTransactionReceipt(hash);
+          if (rc) return rc;
+        } catch (e2) {
+          lastErr = e2;
+        }
+      }
+      if (!warned) {
+        warned = true;
+        const msg = (lastErr.shortMessage || lastErr.message || String(lastErr)).slice(0, 140);
+        console.log(`    waiting for receipt ${hash}: RPC error (${msg}); retrying`);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error(`${chain.name}: timed out waiting for receipt ${hash}${lastErr ? ` (last error: ${lastErr.shortMessage || lastErr.message})` : ""}`);
+}
+
 async function buildPlan(provider, chainId, action, fee) {
   const kind = action.kind;
   const steps = [];
@@ -523,7 +557,7 @@ async function main() {
         ...overridesBase,
       });
       console.log(`  funding deployer: ${fund.hash}`);
-      const rc = await fund.wait();
+      const rc = await waitForReceipt(provider, chainId, fund.hash);
       assert(rc && rc.status === 1, "funding tx failed");
       started.push({ chain: chain.name, step: "fund deployer", hash: fund.hash, block: rc.blockNumber });
     }
@@ -539,7 +573,7 @@ async function main() {
           ...overridesBase,
         });
         console.log(`    sent ${step.desc}: ${tx.hash}`);
-        const rc = await tx.wait();
+        const rc = await waitForReceipt(provider, chainId, tx.hash);
         assert(rc && rc.status === 1, `${action.name} ${step.desc} reverted (hash ${tx.hash})`);
         started.push({ chain: chain.name, action: action.name, step: step.desc, hash: tx.hash, block: rc.blockNumber });
         grandTxs += 1;
