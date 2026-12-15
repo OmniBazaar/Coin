@@ -31,7 +31,7 @@ const CHAINS = {
   88008: { name: "omnicoin", rpc: "https://rpc.omnicoin.net", maxFeeCap: 100n },
   1: { name: "ethereum", rpc: "https://ethereum-rpc.publicnode.com" },
   43114: { name: "avalanche", rpc: "https://avalanche-c-chain-rpc.publicnode.com" },
-  137: { name: "polygon", rpc: "https://polygon-bor-rpc.publicnode.com" },
+  137: { name: "polygon", rpc: "https://polygon-bor-rpc.publicnode.com", minPriorityFee: 25_000_000_000n },
   8453: { name: "base", rpc: "https://base-rpc.publicnode.com" },
   42161: { name: "arbitrum", rpc: "https://arbitrum-one-rpc.publicnode.com" },
   56: { name: "bsc", rpc: "https://bsc-rpc.publicnode.com", fallbackRpc: "https://bsc-dataseed.binance.org", legacy: true },
@@ -150,7 +150,7 @@ const ACTIONS = [
   { chain: 2632500, name: "Previous PrivatePredictionMarket roles (legacy)", address: "0xf671221eea4bbf7c72b16e9328594040f7f4f628", kind: "accessGrantRenounce", roles: ["DEFAULT_ADMIN_ROLE", "ESCROW_ORACLE_ROLE", "MARKET_ORACLE_ROLE", "RELAYER_ROLE"], legacy: true },
 ];
 
-const MAX_PRIORITY_ETH = 1_000_000_000n; // 1 gwei cap
+const MAX_PRIORITY_ETH = 100_000_000_000n; // 100 gwei safety cap (Polygon needs >=25 gwei, COTI suggests 20 gwei)
 const LEGACY_MIN_GAS_PRICE = 50_000_000n; // BSC requires >= 50 Mwei legacy gasPrice
 const FALLBACK_GAS = 150_000n;
 const BUFFER_GAS = 30_000n;
@@ -296,10 +296,12 @@ async function feeFor(provider, chainId) {
   }
   const base = fee.maxFeePerGas ?? fee.gasPrice ?? 1_000_000_000n;
   // ethers already computes maxFeePerGas as 2*baseFee + priority; do not double it again.
-  const maxFeePerGas = base;
+  let maxFeePerGas = base;
   let prio = fee.maxPriorityFeePerGas ?? 0n;
   if (prio > MAX_PRIORITY_ETH) prio = MAX_PRIORITY_ETH;
-  if (prio > maxFeePerGas) prio = maxFeePerGas;
+  const minPrio = chain.minPriorityFee ?? 0n;
+  if (prio < minPrio) prio = minPrio;
+  if (prio > maxFeePerGas) maxFeePerGas = prio;
   return { maxFeePerGas, maxPriorityFeePerGas: prio };
 }
 
