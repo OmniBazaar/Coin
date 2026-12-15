@@ -28,7 +28,10 @@ import {IFeeOracle} from "./DEXSettlement.sol";
  *      authorization (≥2 distinct authorized updaters). The caller
  *      (msg.sender) must be an authorized updater, and a valid ECDSA
  *      signature from a second, distinct authorized updater over the
- *      same (traders, volumes) data must be provided.
+ *      batch (chainId, contract, nonce, deadline, traders, volumes)
+ *      must be provided. Binding the digest to the chain, contract,
+ *      single-use nonce and deadline removes cross-chain/cross-contract
+ *      replay and lets an expired or already-spent batch revert.
  *
  *      Tier changes are immediate (owner-controlled) during Pioneer
  *      Phase; a governance timelock will be added post-Pioneer.
@@ -72,6 +75,9 @@ contract VolumeDiscountOracle is IFeeOracle, Ownable2Step {
     /// @notice Maximum number of traders per updateVolumes batch
     uint256 public constant MAX_BATCH_SIZE = 200;
 
+    /// @notice Maximum future deadline accepted for a co-signed batch
+    uint256 public constant MAX_DEADLINE_WINDOW = 1 days;
+
     // ================================================================
     // STATE
     // ================================================================
@@ -84,6 +90,9 @@ contract VolumeDiscountOracle is IFeeOracle, Ownable2Step {
 
     /// @notice Addresses authorized to call `updateVolumes`
     mapping(address => bool) public authorizedUpdaters;
+
+    /// @notice Nonces already consumed by a successful batch (replay guard)
+    mapping(uint256 => bool) public usedNonces;
 
     /// @notice Ordered array of volume tiers (ascending threshold)
     VolumeTier[] public tiers;
@@ -154,6 +163,15 @@ contract VolumeDiscountOracle is IFeeOracle, Ownable2Step {
     /// @notice updateVolumes batch exceeds the maximum size
     error BatchTooLarge();
 
+    /// @notice The batch nonce has already been consumed
+    error NonceAlreadyUsed();
+
+    /// @notice The batch deadline has passed
+    error DeadlineExpired();
+
+    /// @notice The batch deadline is further ahead than MAX_DEADLINE_WINDOW
+    error DeadlineTooFar();
+
     // ================================================================
     // CONSTRUCTOR
     // ================================================================
@@ -204,13 +222,18 @@ contract VolumeDiscountOracle is IFeeOracle, Ownable2Step {
      *         second, distinct authorized updater over the same data.
      * @param traders Array of trader addresses
      * @param volumes Array of 30-day volumes (USD, 18 decimals)
+     * @param nonce Single-use batch nonce (must not have been used before)
+     * @param deadline Unix timestamp after which the batch is invalid
      * @param coSignerSignature ECDSA signature (65 bytes: r,s,v) from a
      *        second authorized updater over the Ethereum signed message
-     *        hash of keccak256(abi.encode(traders, volumes))
+     *        hash of
+     *        keccak256(abi.encode(block.chainid, address(this), nonce, deadline, traders, volumes))
      */
     function updateVolumes(
         address[] calldata traders,
         uint256[] calldata volumes,
+        uint256 nonce,
+        uint256 deadline,
         bytes calldata coSignerSignature
     ) external {
         if (!authorizedUpdaters[msg.sender]) {
@@ -222,9 +245,29 @@ contract VolumeDiscountOracle is IFeeOracle, Ownable2Step {
         if (traders.length > MAX_BATCH_SIZE) {
             revert BatchTooLarge();
         }
+        if (usedNonces[nonce]) {
+            revert NonceAlreadyUsed();
+        }
+        if (block.timestamp > deadline) {
+            revert DeadlineExpired();
+        }
+        if (deadline > block.timestamp + MAX_DEADLINE_WINDOW) {
+            revert DeadlineTooFar();
+        }
 
-        // Recover co-signer from signature
-        bytes32 digest = keccak256(abi.encode(traders, volumes));
+        // Recover co-signer from signature. The digest binds this chain, this
+        // contract, a single-use nonce and a deadline so a signature cannot be
+        // replayed on another chain, another deployment, or a later time.
+        bytes32 digest = keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                nonce,
+                deadline,
+                traders,
+                volumes
+            )
+        );
         address coSigner = _recoverSigner(
             _toEthSignedMessageHash(digest),
             coSignerSignature
@@ -236,6 +279,8 @@ contract VolumeDiscountOracle is IFeeOracle, Ownable2Step {
         if (!authorizedUpdaters[coSigner]) {
             revert InvalidSignature();
         }
+
+        usedNonces[nonce] = true;
 
         address owner_ = owner();
         uint256 now_ = block.timestamp; // solhint-disable-line not-rely-on-time

@@ -139,6 +139,13 @@ describe('EscrowV2 — per-chain settlement, in-kind fee, signed verdicts', func
    *      The draw is pseudorandom, so tests read the seats back rather than
    *      assuming which roster entries were drawn.
    */
+  /** Propose a judge and advance past the 48-hour addition delay. */
+  const addJudge = async (judge: any, admin: any = owner): Promise<void> => {
+    await escrow.connect(admin).setVerdictJudge(judge.address, true);
+    await time.increase(48 * 60 * 60 + 1);
+    await escrow.connect(admin).acceptJudgeAddition();
+  };
+
   const seat = async (escrowId: bigint): Promise<string[]> => {
     await mineBlock();
     await escrow.connect(outsider).seatPanel(escrowId);
@@ -655,7 +662,7 @@ describe('EscrowV2 — per-chain settlement, in-kind fee, signed verdicts', func
 
     beforeEach(async function () {
       for (const judge of [judgeA, judgeB, judgeC]) {
-        await escrow.connect(owner).setVerdictJudge(judge.address, true);
+        await addJudge(judge);
       }
       await createInToken(await usdc.getAddress(), USDC(100), 7 * DAY);
       id = await escrow.escrowCounter();
@@ -745,10 +752,10 @@ describe('EscrowV2 — per-chain settlement, in-kind fee, signed verdicts', func
       await expect(escrow.executeVerdict(id, true, validUntil, [one, unrostered]))
         .to.be.revertedWithCustomError(escrow, 'InvalidVerdict');
 
-      // A rostered judge may not be the buyer. The roster is unbounded now, so
-      // the buyer can simply be added; the draw never seats a party, and the
-      // signature is refused as not seated.
-      await escrow.connect(owner).setVerdictJudge(buyer.address, true);
+      // A rostered judge may not be the buyer. The roster accepts additions
+      // (after the 48-hour delay), so the buyer can simply be added; the draw
+      // never seats a party, and the signature is refused as not seated.
+      await addJudge(buyer);
       const buyerSig = await signVerdict(buyer, id, true, validUntil);
       await expect(escrow.executeVerdict(id, true, validUntil, [one, buyerSig]))
         .to.be.revertedWithCustomError(escrow, 'InvalidVerdict');
@@ -924,8 +931,8 @@ describe('EscrowV2 — per-chain settlement, in-kind fee, signed verdicts', func
       const all = await ethers.getSigners();
       const referrerSigner = all[11];
       const nodeSigner = all[12];
-      await escrow.connect(owner).setVerdictJudge(referrerSigner.address, true);
-      await escrow.connect(owner).setVerdictJudge(nodeSigner.address, true);
+      await addJudge(referrerSigner);
+      await addJudge(nodeSigner);
 
       const set = {
         referrer: referrerSigner.address,
@@ -1119,19 +1126,19 @@ describe('EscrowV2 — per-chain settlement, in-kind fee, signed verdicts', func
   describe('three-of-n panel', function () {
     let id: bigint;
 
-    /** Put exactly these accounts on the verdict roster. */
+    /** Put exactly these accounts on the verdict roster (past the 48h delay). */
     const roster = async (judges: any[]): Promise<void> => {
       for (const judge of judges) {
-        await escrow.connect(owner).setVerdictJudge(judge.address, true);
+        await addJudge(judge);
       }
     };
 
     beforeEach(async function () {
-      await createInToken(await usdc.getAddress(), USDC(100), 7 * DAY);
+      await createInToken(await usdc.getAddress(), USDC(100), 30 * DAY);
       id = await escrow.escrowCounter();
     });
 
-    it('roster is unbounded: six judges can be added and paged', async function () {
+    it('roster up to the cap: six judges can be added and paged', async function () {
       const all = await ethers.getSigners();
       const six = [judgeA, judgeB, judgeC, all[11], all[12], all[13]];
       await roster(six);
@@ -1292,6 +1299,50 @@ describe('EscrowV2 — per-chain settlement, in-kind fee, signed verdicts', func
       ];
       await escrow.connect(outsider).executeVerdict(id, true, validUntil, twoSeats);
       expect((await escrow.getEscrow(id)).resolved).to.equal(true);
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────────
+  // R-09: judge additions are delayed and the roster is capped
+  // ────────────────────────────────────────────────────────────────────────
+
+  describe('judge addition delay and roster cap', function () {
+    it('delays a judge addition by 48 hours before seating', async function () {
+      await escrow.connect(owner).setVerdictJudge(judgeA.address, true);
+      expect(await escrow.pendingJudgeAddition()).to.equal(judgeA.address);
+      expect(await escrow.verdictJudge(judgeA.address)).to.equal(false);
+
+      await expect(escrow.connect(owner).acceptJudgeAddition())
+        .to.be.revertedWithCustomError(escrow, 'JudgeAdditionDelayActive');
+
+      await time.increase(48 * 60 * 60 + 1);
+      await expect(escrow.connect(owner).acceptJudgeAddition())
+        .to.emit(escrow, 'VerdictJudgeUpdated')
+        .withArgs(judgeA.address, true);
+      expect(await escrow.verdictJudge(judgeA.address)).to.equal(true);
+      expect(await escrow.verdictJudgeCount()).to.equal(1n);
+      expect(await escrow.pendingJudgeAddition()).to.equal(ethers.ZeroAddress);
+    });
+
+    it('lets the admin cancel a pending judge addition', async function () {
+      await escrow.connect(owner).setVerdictJudge(judgeA.address, true);
+      await escrow.connect(owner).cancelJudgeAddition();
+      expect(await escrow.pendingJudgeAddition()).to.equal(ethers.ZeroAddress);
+      await time.increase(48 * 60 * 60 + 1);
+      await expect(escrow.connect(owner).acceptJudgeAddition())
+        .to.be.revertedWithCustomError(escrow, 'NoPendingJudgeAddition');
+      expect(await escrow.verdictJudge(judgeA.address)).to.equal(false);
+    });
+
+    it('refuses a 16th judge at MAX_VERDICT_JUDGES', async function () {
+      const signers = await ethers.getSigners();
+      for (let i = 0; i < 15; i += 1) {
+        await addJudge(signers[i]);
+      }
+      expect(await escrow.verdictJudgeCount()).to.equal(15n);
+      await expect(
+        escrow.connect(owner).setVerdictJudge(signers[15].address, true)
+      ).to.be.revertedWithCustomError(escrow, 'JudgeRosterFull');
     });
   });
 

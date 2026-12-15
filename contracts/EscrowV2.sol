@@ -237,9 +237,23 @@ contract EscrowV2 is ReentrancyGuard, Pausable, ERC2771Context, EIP712 {
     /// @notice Delay before a seated judge can be removed
     uint256 public constant JUDGE_REMOVAL_DELAY = 48 hours;
 
+    /// @notice Delay before a proposed judge can be seated (symmetric with removal)
+    /// @dev R-09 / Part 20 item 4: an instant add let a hostile admin stuff the
+    ///      roster in one block. Additions now wait the same 48 hours as removals.
+    uint256 public constant JUDGE_ADDITION_DELAY = 48 hours;
+
+    /// @notice Maximum number of judges on the verdict roster
+    /// @dev Caps the roster-stuffing lottery. Fifteen is far above the three
+    ///      seats a dispute needs, so it cannot strand a case.
+    uint256 public constant MAX_VERDICT_JUDGES = 15;
+
     /// @notice Judge awaiting removal (zero = none) and when it may land
     address public pendingJudgeRemoval;
     uint256 public judgeRemovalAt;
+
+    /// @notice Judge awaiting addition (zero = none) and when it may land
+    address public pendingJudgeAddition;
+    uint256 public judgeAdditionAt;
 
     // Non-immutable state variables
     /// @notice Total marketplace fees collected per token (for transparency)
@@ -481,6 +495,12 @@ contract EscrowV2 is ReentrancyGuard, Pausable, ERC2771Context, EIP712 {
     /// @notice Emitted when a pending judge removal is withdrawn
     event JudgeRemovalCancelled();
 
+    /// @notice Emitted when a judge addition is proposed
+    event JudgeAdditionProposed(address indexed judge, uint256 effectiveAt);
+
+    /// @notice Emitted when a pending judge addition is withdrawn
+    event JudgeAdditionCancelled();
+
     event BeneficiariesProposed(
         address indexed oddao,
         address indexed stakingPool,
@@ -548,6 +568,14 @@ contract EscrowV2 is ReentrancyGuard, Pausable, ERC2771Context, EIP712 {
     error JudgeRemovalDelayActive();
     /// @notice A judge removal is pending the delay
     error JudgeRemovalPending();
+    /// @notice No judge addition has been proposed
+    error NoPendingJudgeAddition();
+    /// @notice Another judge addition is already pending
+    error JudgeAdditionPending();
+    /// @notice The judge-addition delay has not elapsed
+    error JudgeAdditionDelayActive();
+    /// @notice The verdict roster is at MAX_VERDICT_JUDGES
+    error JudgeRosterFull();
     /// @notice This escrow has no seated panel yet (or the roster cannot fill one)
     /// @param eligible Roster entries that could actually be seated
     error PanelNotSeated(uint256 eligible);
@@ -2030,16 +2058,22 @@ contract EscrowV2 is ReentrancyGuard, Pausable, ERC2771Context, EIP712 {
                 emit JudgeRemovalCancelled();
             }
             if (verdictJudge[judge]) return;
-            // 🛑 The roster is UNBOUNDED, and that is safe only because the
-            // threshold is applied to the three seats drawn per dispute, never
-            // to the roster. Adding a judge adds a candidate; it never gives
-            // anyone a second route to settle a case.
-            verdictJudge[judge] = true;
-            _verdictJudges.push(judge);
-            _verdictJudgeIndex[judge] = _verdictJudges.length;
-            ++verdictJudgeCount;
-            emit VerdictJudgeUpdated(judge, true);
+            if (pendingJudgeAddition == judge) return;
+            if (pendingJudgeAddition != address(0)) revert JudgeAdditionPending();
+            if (verdictJudgeCount >= MAX_VERDICT_JUDGES) revert JudgeRosterFull();
+            // 🛑 Addition is DELAYED, symmetric with removal (R-09). A hostile
+            // admin cannot stuff the roster in one block; a proposed addition is
+            // visible for 48 hours before it can be accepted.
+            pendingJudgeAddition = judge;
+            // solhint-disable-next-line not-rely-on-time
+            judgeAdditionAt = block.timestamp + JUDGE_ADDITION_DELAY;
+            emit JudgeAdditionProposed(judge, judgeAdditionAt);
             return;
+        }
+        if (pendingJudgeAddition == judge) {
+            pendingJudgeAddition = address(0);
+            judgeAdditionAt = 0;
+            emit JudgeAdditionCancelled();
         }
         if (!verdictJudge[judge]) return;
         // 🛑 Removal is DELAYED. Substitution is the attack: drop the two
@@ -2050,6 +2084,39 @@ contract EscrowV2 is ReentrancyGuard, Pausable, ERC2771Context, EIP712 {
         // solhint-disable-next-line not-rely-on-time
         judgeRemovalAt = block.timestamp + JUDGE_REMOVAL_DELAY;
         emit JudgeRemovalProposed(judge, judgeRemovalAt);
+    }
+
+    /**
+     * @notice Withdraw a pending judge addition
+     */
+    function cancelJudgeAddition() external onlyAdmin {
+        if (pendingJudgeAddition == address(0)) revert NoPendingJudgeAddition();
+        pendingJudgeAddition = address(0);
+        judgeAdditionAt = 0;
+        emit JudgeAdditionCancelled();
+    }
+
+    /**
+     * @notice Complete a judge addition once its delay has elapsed
+     */
+    function acceptJudgeAddition() external onlyAdmin {
+        address judge = pendingJudgeAddition;
+        if (judge == address(0)) revert NoPendingJudgeAddition();
+        // solhint-disable-next-line not-rely-on-time
+        if (block.timestamp < judgeAdditionAt) revert JudgeAdditionDelayActive();
+        if (verdictJudge[judge]) {
+            pendingJudgeAddition = address(0);
+            judgeAdditionAt = 0;
+            return;
+        }
+        if (verdictJudgeCount >= MAX_VERDICT_JUDGES) revert JudgeRosterFull();
+        verdictJudge[judge] = true;
+        _verdictJudges.push(judge);
+        _verdictJudgeIndex[judge] = _verdictJudges.length;
+        ++verdictJudgeCount;
+        pendingJudgeAddition = address(0);
+        judgeAdditionAt = 0;
+        emit VerdictJudgeUpdated(judge, true);
     }
 
     /**
@@ -2411,9 +2478,11 @@ contract EscrowV2 is ReentrancyGuard, Pausable, ERC2771Context, EIP712 {
         address old = admin;
         admin = pendingAdmin;
         pendingAdmin = address(0);
-        // A pending judge removal must not be inherited by the new admin.
+        // Pending judge roster changes must not be inherited by the new admin.
         pendingJudgeRemoval = address(0);
         judgeRemovalAt = 0;
+        pendingJudgeAddition = address(0);
+        judgeAdditionAt = 0;
         emit AdminTransferred(old, admin);
     }
 
