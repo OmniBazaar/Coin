@@ -34,7 +34,7 @@ const CHAINS = {
   137: { name: "polygon", rpc: "https://polygon-bor-rpc.publicnode.com" },
   8453: { name: "base", rpc: "https://base-rpc.publicnode.com" },
   42161: { name: "arbitrum", rpc: "https://arbitrum-one-rpc.publicnode.com" },
-  56: { name: "bsc", rpc: "https://bsc-rpc.publicnode.com" },
+  56: { name: "bsc", rpc: "https://bsc-rpc.publicnode.com", legacy: true },
   2632500: { name: "coti", rpc: "https://mainnet.coti.io/rpc" },
 };
 
@@ -151,6 +151,7 @@ const ACTIONS = [
 ];
 
 const MAX_PRIORITY_ETH = 1_000_000_000n; // 1 gwei cap
+const LEGACY_MIN_GAS_PRICE = 50_000_000n; // BSC requires >= 50 Mwei legacy gasPrice
 const FALLBACK_GAS = 150_000n;
 const BUFFER_GAS = 30_000n;
 const FUND_BUFFER_WEI = 50_000_000_000_000n;
@@ -287,6 +288,12 @@ async function feeFor(provider, chainId) {
     return { maxFeePerGas: chain.maxFeeCap, maxPriorityFeePerGas: 1n };
   }
   const fee = await provider.getFeeData();
+  if (chain.legacy) {
+    // BSC rejects EIP-1559 type-2 transactions; send legacy type 0 with an explicit gasPrice.
+    let gasPrice = fee.gasPrice ?? fee.maxFeePerGas ?? LEGACY_MIN_GAS_PRICE;
+    if (gasPrice < LEGACY_MIN_GAS_PRICE) gasPrice = LEGACY_MIN_GAS_PRICE;
+    return { gasPrice };
+  }
   const base = fee.maxFeePerGas ?? fee.gasPrice ?? 1_000_000_000n;
   // ethers already computes maxFeePerGas as 2*baseFee + priority; do not double it again.
   const maxFeePerGas = base;
@@ -417,8 +424,13 @@ async function main() {
     const fee = await feeFor(provider, chainId);
     const actions = ACTIONS.filter((a) => a.chain === chainId && (args.includeLegacy || !a.legacy));
 
+    const feePrice = fee.gasPrice ?? fee.maxFeePerGas;
     console.log(`\n════════ ${chain.name.toUpperCase()} (${chainId}) block ${block} ════════`);
-    console.log(`fee: maxFeePerGas=${fee.maxFeePerGas} maxPriorityFeePerGas=${fee.maxPriorityFeePerGas}`);
+    console.log(
+      fee.gasPrice !== undefined
+        ? `fee: gasPrice=${fee.gasPrice} (legacy)`
+        : `fee: maxFeePerGas=${fee.maxFeePerGas} maxPriorityFeePerGas=${fee.maxPriorityFeePerGas}`,
+    );
 
     const plan = [];
     let simulatedError = false;
@@ -467,13 +479,13 @@ async function main() {
 
     const totalDeployerGas = deployerSteps.reduce((s, x) => s + x.gasLimit, 0n);
     const totalSuccessorGas = successorSteps.reduce((s, x) => s + x.gasLimit, 0n);
-    const deployerCost = totalDeployerGas * fee.maxFeePerGas;
-    const successorCost = totalSuccessorGas * fee.maxFeePerGas;
+    const deployerCost = totalDeployerGas * feePrice;
+    const successorCost = totalSuccessorGas * feePrice;
     const deployerBal = await provider.getBalance(DEPLOYER);
     const successorBal = await provider.getBalance(SUCCESSOR);
     const deployerTarget = deployerCost > 0n ? deployerCost + FUND_BUFFER_WEI : 0n;
     const shortfall = deployerBal < deployerTarget ? deployerTarget - deployerBal : 0n;
-    const fundGas = shortfall > 0n ? 21_000n * fee.maxFeePerGas : 0n;
+    const fundGas = shortfall > 0n ? 21_000n * feePrice : 0n;
     const successorNeed = successorCost + shortfall + fundGas;
 
     console.log(`  deployer gas total : ${totalDeployerGas} cost≤${ethers.formatUnits(deployerCost, 18)} native`);
@@ -499,7 +511,10 @@ async function main() {
     const succSigner = new NonceManager(succ.wallet.connect(provider));
     console.log(`  keys: deployer=${dep.file} successor=${succ.file} (addresses verified by derivation)`);
 
-    const overridesBase = { maxFeePerGas: fee.maxFeePerGas, maxPriorityFeePerGas: fee.maxPriorityFeePerGas };
+    const overridesBase =
+      fee.gasPrice !== undefined
+        ? { gasPrice: fee.gasPrice }
+        : { maxFeePerGas: fee.maxFeePerGas, maxPriorityFeePerGas: fee.maxPriorityFeePerGas };
     if (shortfall > 0n) {
       const fund = await succSigner.sendTransaction({
         to: DEPLOYER,
