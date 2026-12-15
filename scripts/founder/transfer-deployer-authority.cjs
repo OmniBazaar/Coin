@@ -152,6 +152,7 @@ const ACTIONS = [
 
 const MAX_PRIORITY_ETH = 100_000_000_000n; // 100 gwei safety cap (Polygon needs >=25 gwei, COTI suggests 20 gwei)
 const LEGACY_MIN_GAS_PRICE = 50_000_000n; // BSC requires >= 50 Mwei legacy gasPrice
+const FUND_GAS_LIMIT = 100_000n; // Arbitrum funding transfer needs >21,000 intrinsic gas
 const FALLBACK_GAS = 150_000n;
 const BUFFER_GAS = 30_000n;
 const FUND_BUFFER_WEI = 50_000_000_000_000n;
@@ -521,7 +522,7 @@ async function main() {
     const successorBal = await provider.getBalance(SUCCESSOR);
     const deployerTarget = deployerCost > 0n ? deployerCost + FUND_BUFFER_WEI : 0n;
     const shortfall = deployerBal < deployerTarget ? deployerTarget - deployerBal : 0n;
-    const fundGas = shortfall > 0n ? 21_000n * feePrice : 0n;
+    const fundGas = shortfall > 0n ? FUND_GAS_LIMIT * feePrice : 0n;
     const successorNeed = successorCost + shortfall + fundGas;
 
     console.log(`  deployer gas total : ${totalDeployerGas} cost≤${ethers.formatUnits(deployerCost, 18)} native`);
@@ -555,7 +556,7 @@ async function main() {
       const fund = await succSigner.sendTransaction({
         to: DEPLOYER,
         value: shortfall,
-        gasLimit: 21000n,
+        gasLimit: FUND_GAS_LIMIT,
         ...overridesBase,
       });
       console.log(`  funding deployer: ${fund.hash}`);
