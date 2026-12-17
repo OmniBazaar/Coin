@@ -156,7 +156,11 @@ async function main() {
     fail("discovered key does not derive the intended signer; refusing to sign");
   }
 
-  const sent = await token.connect(signer).transfer(to, amount);
+  // Explicit gas limit: Subnet-EVM's default estimate under-reports the
+  // reentrancy-sentry path (reverts around 85k); 300,000 is the tested floor.
+  const sent = await token.connect(signer).transfer(to, amount, {
+    gasLimit: 300_000n,
+  });
   const receipt = await sent.wait(1);
   console.log(`\ntx          : ${receipt.hash}`);
   console.log(`block       : ${receipt.blockNumber}, status ${receipt.status}`);
