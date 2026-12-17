@@ -16,7 +16,7 @@ $Target    = Join-Path $KeyFolder 'perps-deploy'
 $Lib       = Join-Path $Target 'lib'
 # Pinned to the commit that contains these exact bytes; a moving `main` can be
 # served from a stale cache for a few minutes after a push.
-$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/2df271cb4b1f9d5c193ee573096dba66da71df29'
+$Base      = 'https://raw.githubusercontent.com/OmniBazaar/Coin/c4b3551b56714d86868605bb0e6bfcab13cd66c5'
 
 if (-not (Test-Path $KeyFolder)) { throw "key folder not found: $KeyFolder" }
 New-Item -ItemType Directory -Force -Path $Lib | Out-Null
@@ -35,7 +35,7 @@ $Files = @(
   @{ Repo = 'scripts/founder/safe-exec.cjs'; Local = 'safe-exec.cjs'; Sha = '87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e' },
   @{ Repo = 'scripts/founder/send-native.cjs'; Local = 'send-native.cjs'; Sha = 'a8eff5cf541e284ed92ab7fc23acd7f516c7aff76a412365a83b9263d0261dee' },
   @{ Repo = 'scripts/founder/propose-guardian-pausable.cjs'; Local = 'propose-guardian-pausable.cjs'; Sha = '84092c4bdff3af9766f5ce599975706f1b5027348537892a0107ad929268688b' },
-  @{ Repo = 'scripts/founder/send-token.cjs'; Local = 'send-token.cjs'; Sha = '1beed497cff3dee1d0488caaaeb93e64966cb34ae43e5dacb0e3008654ddf6e2' },
+  @{ Repo = 'scripts/founder/send-token.cjs'; Local = 'send-token.cjs'; Sha = 'a39b4434dea873373870c664b14ea4053d020f276afee61d2d299197ddc5d859' },
   @{ Repo = 'scripts/founder/update-market.cjs'; Local = 'update-market.cjs'; Sha = '2468b46df3a437287feb63a0ed8ca04e95a4df7892aacf071f5a5dcae1ab6143' },
   @{ Repo = 'scripts/founder/propose-action.cjs'; Local = 'propose-action.cjs'; Sha = '14c365c8cc432cb6884ffde2188ae1aaca81788c64c2d1a3c3daf49b18544a84' },
   @{ Repo = 'scripts/founder/update-oracle-params.cjs'; Local = 'update-oracle-params.cjs'; Sha = '7e3134212797f5ee9b5f16f3b1076e0efa556f4ea0fbfa9b14fbb9917638d71a' },
