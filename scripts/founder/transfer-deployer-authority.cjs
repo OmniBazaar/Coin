@@ -279,6 +279,7 @@ const IFACES = {
   access: new ethers.Interface([
     "function hasRole(bytes32 role, address account) view returns (bool)",
     "function grantRole(bytes32 role, address account)",
+    "function revokeRole(bytes32 role, address account)",
     "function renounceRole(bytes32 role, address account)",
   ]),
 };
@@ -434,14 +435,30 @@ async function buildPlan(provider, chainId, action, fee) {
     ];
     for (const rn of renounceOrder) {
       const rh = roleId(rn);
-      // A contract may refuse to revoke its last DEFAULT_ADMIN_ROLE until the
-      // fresh grant to the successor is mined; accept that step without a
-      // pre-state simulation (it is verified on chain after the grant).
-      const dependent = rn === "DEFAULT_ADMIN_ROLE";
-      add(DEPLOYER, action.address, iface.encodeFunctionData("renounceRole", [rh, DEPLOYER]), `renounceRole(${rn}, deployer)`, {
-        simulate: !dependent,
-        gasFallback: 120000n,
-      });
+      // Some contracts (the COTI privacy contracts, audit M-04) override
+      // renounceRole to revert CannotRenounceAdmin() for DEFAULT_ADMIN_ROLE.
+      // Fall back to revokeRole(DEFAULT_ADMIN_ROLE, deployer), which the role
+      // holder may call on itself and which is not overridden. Always simulate
+      // the exact call before queueing it.
+      let fn = "renounceRole";
+      let data = iface.encodeFunctionData("renounceRole", [rh, DEPLOYER]);
+      try {
+        await provider.call({ from: DEPLOYER, to: action.address, data });
+      } catch (e) {
+        const errData = String(e?.data || e?.info?.error?.data || "").toLowerCase();
+        if (rn === "DEFAULT_ADMIN_ROLE" && errData.startsWith("0x8e3b14a6")) {
+          fn = "revokeRole";
+          data = iface.encodeFunctionData("revokeRole", [rh, DEPLOYER]);
+          try {
+            await provider.call({ from: DEPLOYER, to: action.address, data });
+          } catch (e2) {
+            throw new Error(`renounceRole(${rn}) reverts CannotRenounceAdmin and revokeRole fallback also failed: ${e2.shortMessage || e2.message}`);
+          }
+        } else {
+          throw new Error(`renounceRole(${rn}, deployer) simulation failed: ${(e.shortMessage || e.data || e.message || "").toString().slice(0, 180)}`);
+        }
+      }
+      add(DEPLOYER, action.address, data, `${fn}(${rn}, deployer)`, { simulate: true });
     }
     return { steps, done: null };
   }
