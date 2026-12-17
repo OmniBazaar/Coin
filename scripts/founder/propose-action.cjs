@@ -24,6 +24,8 @@
  *   vote        cast a for-vote on the recorded proposal
  *   queue       queue it in the timelock once voting has passed
  *   execute     execute it once the timelock delay has elapsed
+ *   withdraw    after execute, send withdrawInsurance(fund) from the treasury
+ *               key (dry run unless --execute is also passed)
  *
  * NAMED ACTIONS
  *   --action recover-old-proxy-fund
@@ -299,6 +301,43 @@ async function main() {
   }
 
   if (command === "status") return;
+
+  if (command === "withdraw") {
+    if (action !== "recover-old-proxy-fund") {
+      throw new Error("withdraw is only implemented for --action recover-old-proxy-fund");
+    }
+    const old = new ethers.Contract(OLD_PROXY, ROLE_ABI, provider);
+    const fund = await old.insuranceFund();
+    const held = await old.hasRole(INSURANCE_MANAGER_ROLE, TREASURY);
+    console.log(`\ntreasury holds INSURANCE_MANAGER_ROLE: ${held}`);
+    console.log(`old insurance fund: ${ethers.formatUnits(fund, 18)} XOM`);
+    if (!held) {
+      throw new Error("treasury does not hold INSURANCE_MANAGER_ROLE on the old proxy yet; execute proposal 28 first");
+    }
+    if (fund === 0n) throw new Error("the old proxy's insurance fund is already zero; nothing to withdraw");
+    if (!process.argv.includes("--execute")) {
+      console.log("dry run — pass --execute to send withdrawInsurance(fund) from the treasury");
+      return;
+    }
+    const hex = discoverKey(keyFolder, TREASURY);
+    const signer = new ethers.Wallet(`0x${hex}`, provider);
+    if (signer.address.toLowerCase() !== TREASURY.toLowerCase()) {
+      throw new Error("discovered key does not derive the treasury; refusing to sign");
+    }
+    const oldWithSigner = new ethers.Contract(OLD_PROXY, ROLE_ABI, signer);
+    const tx = await oldWithSigner.withdrawInsurance(fund, {
+      gasLimit: 300_000n,
+      maxFeePerGas: GAS_PRICE,
+      maxPriorityFeePerGas: 1n,
+    });
+    const receipt = await tx.wait(1);
+    if (receipt.status !== 1) throw new Error(`withdrawInsurance reverted in ${receipt.hash}`);
+    const after = await old.insuranceFund();
+    console.log(`withdraw tx   : ${receipt.hash}, block ${receipt.blockNumber}`);
+    console.log(`old fund after: ${ethers.formatUnits(after, 18)} XOM (was ${ethers.formatUnits(fund, 18)})`);
+    if (after !== 0n) throw new Error(`old insurance fund is still ${ethers.formatUnits(after, 18)} XOM after withdraw`);
+    return;
+  }
 
   if (command === "drypropose") {
     if (existing !== null) {
