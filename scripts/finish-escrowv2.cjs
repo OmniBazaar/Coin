@@ -12,13 +12,16 @@
  *
  * Dry run (no key, no transaction, nothing written):
  *   DRY_RUN=1 npx hardhat run scripts/finish-escrowv2.cjs --network mainnet --no-compile
+ *
+ * The manifest's `EscrowV2` is the source of truth: with no ESCROW_ADDRESS the
+ * script finishes that address, and an ESCROW_ADDRESS that disagrees with the
+ * manifest is refused before anything is read or written.
  */
 const fs = require("fs");
 const path = require("path");
 const hre = require("hardhat");
 const { buildProvenance, formatProvenance } = require("./lib/provenance.cjs");
 
-const ESCROW = process.env.ESCROW_ADDRESS || "0x07aE62cFfe705e004bAbdECE2a336b0F548f230b";
 const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
 const MANIFEST = path.join(__dirname, "..", "deployments", "mainnet.json");
 
@@ -28,8 +31,43 @@ const MANIFEST = path.join(__dirname, "..", "deployments", "mainnet.json");
  */
 const DRY_RUN = process.env.DRY_RUN === "1" || process.argv.includes("--dry-run");
 
+/**
+ * Resolve the escrow address this run will finish.
+ * Defaults to the manifest's `EscrowV2`; refuses an explicit ESCROW_ADDRESS
+ * that disagrees with it so the manifest cannot be rewritten to another
+ * contract by accident.
+ * @param {{contracts?: Record<string, unknown>}} manifest Parsed manifest.
+ * @returns {string} Escrow address to operate on.
+ */
+function resolveEscrowAddress(manifest) {
+  const manifestEscrow = manifest.contracts?.EscrowV2;
+  const envEscrow = process.env.ESCROW_ADDRESS;
+  if (envEscrow !== undefined && !hre.ethers.isAddress(envEscrow)) {
+    throw new Error(`ESCROW_ADDRESS is not an address: ${envEscrow}`);
+  }
+  if (manifestEscrow !== undefined && !hre.ethers.isAddress(manifestEscrow)) {
+    throw new Error(`manifest EscrowV2 is not an address: ${String(manifestEscrow)}`);
+  }
+  if (
+    envEscrow !== undefined &&
+    manifestEscrow !== undefined &&
+    envEscrow.toLowerCase() !== manifestEscrow.toLowerCase()
+  ) {
+    throw new Error(
+      `ESCROW_ADDRESS ${envEscrow} disagrees with manifest EscrowV2 ${manifestEscrow}; refusing to overwrite the manifest`,
+    );
+  }
+  const escrow = envEscrow || manifestEscrow;
+  if (!escrow) {
+    throw new Error("no EscrowV2 address in the manifest and ESCROW_ADDRESS is not set");
+  }
+  return escrow;
+}
+
 async function main() {
   const { ethers } = hre;
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
+  const ESCROW = resolveEscrowAddress(manifest);
   let deployer = null;
   if (DRY_RUN) {
     console.log("DRY RUN — no key is used, nothing is signed, the manifest is not written");
@@ -43,7 +81,6 @@ async function main() {
   if (network.chainId !== 88008n) throw new Error("wrong chain");
 
   const escrow = await ethers.getContractAt("EscrowV2", ESCROW);
-  const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const c = manifest.contracts;
 
   console.log("EscrowV2:", ESCROW);
