@@ -65,9 +65,9 @@ const CHAINS = [
   { name: "OmniCoin", chainId: 88008, rpc: "https://rpc.omnicoin.net", escrow: "0x7144B011ce241eecA38CD0c4948777B761985864" },
   { name: "Avalanche", chainId: 43114, rpc: "https://avalanche-c-chain-rpc.publicnode.com", escrow: "0xbC657fF4a6E27B3ABB8cB5AFa6a659A45CEb6eD1" },
   { name: "Ethereum", chainId: 1, rpc: "https://ethereum.publicnode.com", escrow: "0x10eAB8AB3dF628eDb6bF3B3B0Fff4B3e17e2CdF6" },
-  { name: "Arbitrum One", chainId: 42161, rpc: "https://arbitrum-one-rpc.publicnode.com", escrow: "0x9317b5c995271FE5008C8bd295f1D750Ed962664" },
-  { name: "Base", chainId: 8453, rpc: "https://base-rpc.publicnode.com", escrow: "0x006B3b87f8340B76576261003Dd716495d401679" },
-  { name: "Polygon", chainId: 137, rpc: "https://polygon-bor-rpc.publicnode.com", escrow: "0x1F57034C41B330014C6560056833B2F9c9cDce51" },
+  { name: "Arbitrum One", chainId: 42161, rpc: "https://arb1.arbitrum.io/rpc", escrow: "0x9317b5c995271FE5008C8bd295f1D750Ed962664" },
+  { name: "Base", chainId: 8453, rpc: "https://mainnet.base.org", escrow: "0x006B3b87f8340B76576261003Dd716495d401679" },
+  { name: "Polygon", chainId: 137, rpc: "https://polygon.drpc.org", escrow: "0x1F57034C41B330014C6560056833B2F9c9cDce51" },
   { name: "BNB Smart Chain", chainId: 56, rpc: "https://bsc-dataseed.binance.org", escrow: "0xf97F133b7a135212Dff206ca3CcFEFF72a72643C" },
 ];
 
@@ -152,25 +152,52 @@ async function readState(escrow, provider) {
 }
 
 async function send(writer, provider, wallet, nonceRef, label, fn, ...args) {
+  const method = fn.split(".").pop();
+  const data = writer.interface.encodeFunctionData(method, args);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const nonce = nonceRef.value ?? (await provider.getTransactionCount(wallet.address, "latest"));
-    console.log(`    sending ${label} (nonce ${nonce})…`);
+    const populated = await wallet.populateTransaction({
+      to: await writer.getAddress(),
+      data,
+      gasLimit: GAS_LIMIT,
+      nonce,
+    });
+    const raw = await wallet.signTransaction(populated);
+    const hash = ethers.keccak256(raw);
+    console.log(`    sending ${label} (nonce ${nonce}, tx ${hash})…`);
+    let broadcastOk = false;
     try {
-      const tx = await fn(...args, { gasLimit: GAS_LIMIT, nonce });
-      const receipt = await tx.wait();
-      if (!receipt || receipt.status !== 1) throw new Error(`${label} reverted in ${tx.hash}`);
-      nonceRef.value = nonce + 1;
-      console.log(`    ${label} ok — block ${receipt.blockNumber} tx ${tx.hash}`);
-      return;
+      await provider.broadcastTransaction(raw);
+      broadcastOk = true;
     } catch (error) {
-      nonceRef.value = undefined;
-      if (attempt === 2) throw error;
-      console.log(`    ${label} failed (${error instanceof Error ? error.message : String(error)}); refreshing nonce and retrying…`);
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+      const message = error instanceof Error ? error.message : String(error);
+      if (/already known|already imported|already exists/i.test(message)) {
+        broadcastOk = true;
+      } else {
+        nonceRef.value = undefined;
+        if (attempt === 2) throw error;
+        console.log(`    ${label} broadcast failed (${message}); refreshing nonce and retrying…`);
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        continue;
+      }
     }
+    if (!broadcastOk) continue;
+    let receipt = null;
+    for (let waitAttempt = 0; waitAttempt < 4 && receipt === null; waitAttempt += 1) {
+      try {
+        receipt = await provider.waitForTransaction(hash, 1, 60000);
+      } catch (error) {
+        console.log(`    ${label} wait failed (${error instanceof Error ? error.message : String(error)}); still waiting for ${hash}…`);
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
+    if (!receipt) throw new Error(`${label} not confirmed after broadcast: ${hash}`);
+    if (receipt.status !== 1) throw new Error(`${label} reverted in ${hash}`);
+    nonceRef.value = nonce + 1;
+    console.log(`    ${label} ok — block ${receipt.blockNumber} tx ${hash}`);
+    return;
   }
 }
-
 async function processChain(chain, keyInfo, execute) {
   const provider = new ethers.JsonRpcProvider(chain.rpc, chain.chainId, { staticNetwork: true });
   const net = await provider.getNetwork();
@@ -221,7 +248,7 @@ async function processChain(chain, keyInfo, execute) {
   // 1) Add canonical judges first (immediate on the live contracts).
   for (const judge of missingCanonical) {
     if (await reader.verdictJudge(judge)) continue;
-    await send(writer, provider, wallet, nonceRef, `setVerdictJudge(${judge}, true)`, writer.setVerdictJudge, judge, true);
+    await send(writer, provider, wallet, nonceRef, `setVerdictJudge(${judge}, true)`, "setVerdictJudge", judge, true);
   }
   state = await readState(reader, provider);
   if (CANONICAL.some((j) => !state.roster.some((r) => same(r, j)))) {
@@ -240,7 +267,7 @@ async function processChain(chain, keyInfo, execute) {
       );
       return { chain: chain.name, canonical: false, pendingUntil: state.removalAt };
     }
-    await send(writer, provider, wallet, nonceRef, "acceptJudgeRemoval()", writer.acceptJudgeRemoval);
+    await send(writer, provider, wallet, nonceRef, "acceptJudgeRemoval()", "acceptJudgeRemoval");
     state = await readState(reader, provider);
   }
 
@@ -251,7 +278,7 @@ async function processChain(chain, keyInfo, execute) {
     if (state.roster.length - 1 < 3) {
       throw new Error(`${chain.name}: refusing removal — roster ${state.roster.length} would drop below 3`);
     }
-    await send(writer, provider, wallet, nonceRef, `setVerdictJudge(${stillThere[0]}, false)`, writer.setVerdictJudge, stillThere[0], false);
+    await send(writer, provider, wallet, nonceRef, `setVerdictJudge(${stillThere[0]}, false)`, "setVerdictJudge", stillThere[0], false);
     state = await readState(reader, provider);
     break; // one proposal per chain per run; the 48 h clock is now running
   }
