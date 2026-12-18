@@ -57,7 +57,7 @@ const DEFAULT_KEY_FOLDER =
     : path.join(os.homedir(), "ob-keys"));
 
 const ARTIFACT_PATHS = [
-  path.join(__dirname, "..", "..", "artifacts", "contracts", "oracle", "OmniPriceOracle.sol", "OmniPriceOracle.json"),
+  path.join(__dirname, "oracle-stale-breaker-artifacts.json"),
   path.join(__dirname, "..", "..", "artifacts", "contracts", "oracle", "OmniPriceOracle.sol", "OmniPriceOracle.json"),
 ];
 

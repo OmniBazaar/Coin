@@ -46,10 +46,12 @@ const EXPECTED_DEPLOYER = "0x021868f2E3D49C059EF52B539AAa933B437e0321";
 /**
  * The three seated judges (founder accounts), used when the environment names
  * none. Two of them settle a case; the third is the check on the other two.
+ * Updated 2026-12-18 to the canonical L1 roster; the old 0x2134… and 0xB475…
+ * keys were compromised 2026-11-15 and are being removed from the EVM escrows.
  */
 const DEFAULT_JUDGES = [
-  "0x213490a7C0E1681ad4239FBbE829994aeEecd193",
-  "0xB475206e51E99a4D4905751a02A12eA5E052B94d",
+  "0xEFc0015487b4fF046981bB427553496d14D0873A",
+  "0x062A30E755cC3633EeCd3cDa505725aa50ef222C",
   "0x824b6b38E7ab95d3Cb6B132481985BAc9BD52683",
 ];
 
