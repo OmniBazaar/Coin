@@ -151,12 +151,24 @@ async function readState(escrow, provider) {
   };
 }
 
-async function send(writer, label, fn, ...args) {
-  console.log(`    sending ${label}…`);
-  const tx = await fn(...args, { gasLimit: GAS_LIMIT });
-  const receipt = await tx.wait();
-  if (!receipt || receipt.status !== 1) fail(`${label} reverted in ${tx.hash}`);
-  console.log(`    ${label} ok — block ${receipt.blockNumber} tx ${tx.hash}`);
+async function send(writer, provider, wallet, nonceRef, label, fn, ...args) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const nonce = nonceRef.value ?? (await provider.getTransactionCount(wallet.address, "latest"));
+    console.log(`    sending ${label} (nonce ${nonce})…`);
+    try {
+      const tx = await fn(...args, { gasLimit: GAS_LIMIT, nonce });
+      const receipt = await tx.wait();
+      if (!receipt || receipt.status !== 1) throw new Error(`${label} reverted in ${tx.hash}`);
+      nonceRef.value = nonce + 1;
+      console.log(`    ${label} ok — block ${receipt.blockNumber} tx ${tx.hash}`);
+      return;
+    } catch (error) {
+      nonceRef.value = undefined;
+      if (attempt === 2) throw error;
+      console.log(`    ${label} failed (${error instanceof Error ? error.message : String(error)}); refreshing nonce and retrying…`);
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+  }
 }
 
 async function processChain(chain, keyInfo, execute) {
@@ -204,11 +216,12 @@ async function processChain(chain, keyInfo, execute) {
 
   const wallet = new ethers.Wallet(keyInfo.key, provider);
   const writer = new ethers.Contract(chain.escrow, ABI, wallet);
+  const nonceRef = { value: undefined };
 
   // 1) Add canonical judges first (immediate on the live contracts).
   for (const judge of missingCanonical) {
     if (await reader.verdictJudge(judge)) continue;
-    await send(writer, `setVerdictJudge(${judge}, true)`, writer.setVerdictJudge, judge, true);
+    await send(writer, provider, wallet, nonceRef, `setVerdictJudge(${judge}, true)`, writer.setVerdictJudge, judge, true);
   }
   state = await readState(reader, provider);
   if (CANONICAL.some((j) => !state.roster.some((r) => same(r, j)))) {
@@ -227,7 +240,7 @@ async function processChain(chain, keyInfo, execute) {
       );
       return { chain: chain.name, canonical: false, pendingUntil: state.removalAt };
     }
-    await send(writer, "acceptJudgeRemoval()", writer.acceptJudgeRemoval);
+    await send(writer, provider, wallet, nonceRef, "acceptJudgeRemoval()", writer.acceptJudgeRemoval);
     state = await readState(reader, provider);
   }
 
@@ -238,7 +251,7 @@ async function processChain(chain, keyInfo, execute) {
     if (state.roster.length - 1 < 3) {
       throw new Error(`${chain.name}: refusing removal — roster ${state.roster.length} would drop below 3`);
     }
-    await send(writer, `setVerdictJudge(${stillThere[0]}, false)`, writer.setVerdictJudge, stillThere[0], false);
+    await send(writer, provider, wallet, nonceRef, `setVerdictJudge(${stillThere[0]}, false)`, writer.setVerdictJudge, stillThere[0], false);
     state = await readState(reader, provider);
     break; // one proposal per chain per run; the 48 h clock is now running
   }
@@ -279,14 +292,16 @@ async function main() {
       results.push(await processChain(chain, keyInfo, execute));
     } catch (error) {
       failures += 1;
-      console.error(`  ${chain.name}: FAILED — ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`  ${chain.name}: FAILED — ${message}`);
+      results.push({ chain: chain.name, canonical: false, pendingUntil: null, error: message });
     }
   }
 
   console.log("\n=== summary ===");
   let nextAt = null;
   for (const r of results) {
-    console.log(`  ${r.chain.padEnd(16)} canonical=${r.canonical}${r.pendingUntil ? ` pending-removal-legal-at=${new Date(r.pendingUntil * 1000).toISOString()}` : ""}`);
+    console.log(`  ${r.chain.padEnd(16)} canonical=${r.canonical}${r.pendingUntil ? ` pending-removal-legal-at=${new Date(r.pendingUntil * 1000).toISOString()}` : ""}${r.error ? ` FAILED=${r.error}` : ""}`);
     if (r.pendingUntil && (nextAt === null || r.pendingUntil > nextAt)) nextAt = r.pendingUntil;
   }
   if (nextAt !== null) {
