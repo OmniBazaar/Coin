@@ -21,14 +21,30 @@ NODE="/usr/bin/node"
 
 cd "$REPO" || exit 0
 
+# Extra arguments are passed through to the detector so a planted fixture can
+# exercise decode/detection (`... --fixture events.json`). 🛑 A fixture is
+# synthetic: it must NEVER reach the live Sentry channel. On 2026-12-14 a
+# fixture run through this wrapper paged `perps.oracle_lag_frontrun` with
+# positionId 0xabc, trader 0x…aa, blocks 100–103 (NODE-4M). Fixture mode now
+# logs locally and skips `logger` entirely; a real scan (cron passes no
+# `--fixture`) is the only path to a page.
+fixture_mode=0
+for arg in "$@"; do
+  [ "$arg" = "--fixture" ] && fixture_mode=1
+done
+
 err_file="$(mktemp)"
-# Extra arguments are passed straight through to the detector, so the alert
-# path can be exercised end to end (`... --fixture events.json`); cron passes
-# none.
 out="$("$NODE" "$REPO/Coin/scripts/ops/perps-frontrun-alert.cjs" \
   --contract "$PROXY" --blocks 5000 "$@" 2>"$err_file")"
 rc=$?
 ts="$(date -u +%FT%TZ)"
+
+if [ "$fixture_mode" = "1" ]; then
+  detail="$(tr '\n' ' ' <"$err_file")"
+  echo "$ts FIXTURE exit=$rc $out $detail" >>"$LOG"
+  rm -f "$err_file"
+  exit 0
+fi
 
 case "$rc" in
   0)

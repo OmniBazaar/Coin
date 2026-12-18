@@ -35,13 +35,22 @@ const DEFAULT_LOOKBACK = 500;
 const DEFAULT_STATE = "/var/tmp/escrow-judge-watch-state.json";
 // Some public RPCs cap eth_getLogs at 100 blocks per request.
 const MAX_CHUNK_BLOCKS = 100;
+// A chain that has been unreadable for days (the Avalanche RPC was 429ing for
+// 284 consecutive runs) would otherwise resume from a weeks-old block and need
+// thousands of 100-block calls. Cap a single catch-up at this many blocks and
+// log the skipped range; recent events are still scanned. publicnode allows
+// 5,000-block getLogs on Avalanche, so the catch-up is ~10 requests.
+const MAX_CATCHUP_BLOCKS = Number(process.env.ESCROW_WATCH_MAX_CATCHUP || 50000);
 
 /** Chains with a deployed EscrowV2, and the deployment file that records it. */
 const CHAIN_TARGETS = [
   { key: "omnicoin", chainId: 88008, file: "mainnet.json", rpc: "https://rpc.omnicoin.net" },
   { key: "ethereum", chainId: 1, file: "ethereum-mainnet.json", rpc: "https://ethereum-rpc.publicnode.com" },
   { key: "arbitrum", chainId: 42161, file: "arbitrum.json", rpc: "https://arb1.arbitrum.io/rpc" },
-  { key: "avalanche", chainId: 43114, file: "avalanche.json", rpc: "https://api.avax.network/ext/bc/C/rpc" },
+  // api.avax.network returns Cloudflare 1015/429 from this host on every tick
+  // (the scan never succeeded; Avalanche stayed unwatched). publicnode is the
+  // endpoint the founder judge-roster script uses and answers reliably.
+  { key: "avalanche", chainId: 43114, file: "avalanche.json", rpc: "https://avalanche-c-chain-rpc.publicnode.com", chunkBlocks: 5000 },
   { key: "bsc", chainId: 56, file: "bsc.json", rpc: "https://bsc-rpc.publicnode.com" },
   { key: "polygon", chainId: 137, file: "polygon.json", rpc: "https://polygon-bor-rpc.publicnode.com" },
   { key: "base", chainId: 8453, file: "base.json", rpc: "https://base-rpc.publicnode.com" },
@@ -182,9 +191,10 @@ async function scanChain(target, address, fromBlock, toBlock) {
   const rpc = process.env[`ESCROW_WATCH_RPC_${target.chainId}`] || target.rpc;
   const provider = new ethers.JsonRpcProvider(rpc, target.chainId, { staticNetwork: true });
   const events = [];
+  const chunkBlocks = target.chunkBlocks ?? MAX_CHUNK_BLOCKS;
   try {
-    for (let start = fromBlock; start <= toBlock; start += MAX_CHUNK_BLOCKS) {
-      const end = Math.min(toBlock, start + MAX_CHUNK_BLOCKS - 1);
+    for (let start = fromBlock; start <= toBlock; start += chunkBlocks) {
+      const end = Math.min(toBlock, start + chunkBlocks - 1);
       const logs = await Promise.race([
         provider.getLogs({
           address,
@@ -245,9 +255,19 @@ async function main() {
         ]);
         provider.destroy();
         const prior = Number(lastBlocks[String(target.chainId)] ?? NaN);
-        const fromBlock = Number.isFinite(prior)
-          ? Math.min(prior + 1, latest)
-          : Math.max(0, latest - lookback);
+        let fromBlock;
+        if (!Number.isFinite(prior)) {
+          fromBlock = Math.max(0, latest - lookback);
+        } else if (latest - prior > MAX_CATCHUP_BLOCKS) {
+          fromBlock = latest - MAX_CATCHUP_BLOCKS;
+          console.error(
+            `escrow-judge-watch: chain ${target.chainId} skipped ${
+              fromBlock - prior - 1
+            } blocks (${prior + 1}..${fromBlock - 1}) — RPC outage backlog exceeds ${MAX_CATCHUP_BLOCKS}`,
+          );
+        } else {
+          fromBlock = Math.min(prior + 1, latest);
+        }
         if (fromBlock <= latest) {
           const found = await scanChain(target, address, fromBlock, latest);
           events.push(...found);
