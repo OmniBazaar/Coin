@@ -6,10 +6,11 @@
   "deployer": "0x021868f2E3D49C059EF52B539AAa933B437e0321",
   "oddaoTreasury": "0x664B6347a69A22b35348D42E4640CA92e1609378",
   "deployedAt": "2026-08-17T18:53:56.694Z",
-  "lastUpdated": "2026-12-14",
+  "lastUpdated": "2026-12-18",
   "notes": {
     "OmniVotingPowerCap": "Corrected 2026-11-18. OmniGovernance.votingPowerCap() returns 0x5E5ad7D97E9b3283883d6d62C797f9F57773e7e2 and capBps(treasury) reads 700 there. The previously recorded 0xDe100e9830271B3c53F218bb3edD2cbd8e73E874 is an older deployment that still has bytecode but caps nobody (capBps reads 0 for every address measured); believing it was live is what made two remediation sessions conclude no address was capped.",
-    "RandomCommitteeVerifierV2": "Replaced 2026-12-04. The previous verifier 0xE6c069565248feBa3C211465f32D89eB42D5193c reads Bootstrap_Old_RedTeamCampaign 0x6B96a83655040aB3C315195C3cB0CabAD42C981b (last written 2026-08-14), so no newly onboarded address could ever become committee-eligible; bootstrap is immutable and the contract is not a proxy. The replacement 0x543af7B01261a561e74744f7cb0851f3FFDDb90d is byte-identical apart from its immutable pointer to the live Bootstrap 0xB7317dF915464eD08b287843b67cD750966e79F8. The KYC gateway 0x633Ae1a137A658818513f16a5C041ac20a1862Ee was repointed by setCommitteeVerifier (tx 0x0476f4b923c3be1a4b647def279607948f1d2c1d363b94e6950b4402b9f378ba). The old verifier stays deployed, verified and refreshed for rollback (one setter call)."
+    "RandomCommitteeVerifierV2": "Replaced 2026-12-04. The previous verifier 0xE6c069565248feBa3C211465f32D89eB42D5193c reads Bootstrap_Old_RedTeamCampaign 0x6B96a83655040aB3C315195C3cB0CabAD42C981b (last written 2026-08-14), so no newly onboarded address could ever become committee-eligible; bootstrap is immutable and the contract is not a proxy. The replacement 0x543af7B01261a561e74744f7cb0851f3FFDDb90d is byte-identical apart from its immutable pointer to the live Bootstrap 0xB7317dF915464eD08b287843b67cD750966e79F8. The KYC gateway 0x633Ae1a137A658818513f16a5C041ac20a1862Ee was repointed by setCommitteeVerifier (tx 0x0476f4b923c3be1a4b647def279607948f1d2c1d363b94e6950b4402b9f378ba). The old verifier stays deployed, verified and refreshed for rollback (one setter call).",
+    "OmniPriceOracleImplementation": "Reconciled 2026-12-18. The live UUPS proxy 0xB4Fc75e626f39a86E4BB023bC6f654964f354c3e points (EIP-1967 implementation slot) to 0xa605141A21BA93C4d2B2A09B45a67a492B630c83, deployed in block 56 as the proxy's initial implementation. The previously recorded 0x606F8604A749B1301679e41d7C2801143E96dFC0 was deployed later in block 948203 but never activated; it is not the live implementation. Both have the same 56-function ABI and identical 26-entry storage layout. The pending stale-aware circuit-breaker upgrade compiles the current source (matching 0x606F's bytecode apart from the UUPS __self immutable) and must go through the timelock via scheduleUpgrade + upgradeToAndCall."
   },
   "contracts": {
     "Multicall3": "0x36B7d688Ba216049c1ed5d349F9c4282920Ddd99",
@@ -30,7 +31,7 @@
     "OmniGovernance": "0xa812904860c615FeCE377F17F87670EcA0E0899c",
     "OmniGovernanceImplementation": "0x8ccB672303198b43C25f091012d01878A8bADa07",
     "OmniPriceOracle": "0xB4Fc75e626f39a86E4BB023bC6f654964f354c3e",
-    "OmniPriceOracleImplementation": "0x606F8604A749B1301679e41d7C2801143E96dFC0",
+    "OmniPriceOracleImplementation": "0xa605141A21BA93C4d2B2A09B45a67a492B630c83",
     "OmniParticipation": "0xcd54E622C4549D666b63ce89400c4cD439bf84F9",
     "OmniParticipationImplementation": "0x39960179047396Abf482596CCd002a84ea52f804",
     "OmniRewardManager": "0x3138855f8EdAA2D41f1a2Ae5Cc0C0052b61e9de3",

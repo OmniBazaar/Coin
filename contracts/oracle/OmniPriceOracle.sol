@@ -591,8 +591,10 @@ contract OmniPriceOracle is
             }
         }
 
-        // Circuit breaker: reject >threshold single-round change
-        uint256 prevPrice = latestConsensusPrice[token];
+        // Circuit breaker: reject >threshold single-round change.
+        // A previous consensus older than stalenessThreshold is treated as
+        // no previous price, so a dead oracle can recover in one round.
+        uint256 prevPrice = _previousPriceForBreaker(token);
         if (prevPrice > 0) {
             uint256 deviation =
                 _calculateDeviation(price, prevPrice);
@@ -688,8 +690,8 @@ contract OmniPriceOracle is
                 }
             }
 
-            // Circuit breaker
-            uint256 prevPrice = latestConsensusPrice[token];
+            // Circuit breaker (stale previous consensus treated as none)
+            uint256 prevPrice = _previousPriceForBreaker(token);
             if (prevPrice > 0) {
                 uint256 dev =
                     _calculateDeviation(price, prevPrice);
@@ -1220,6 +1222,11 @@ contract OmniPriceOracle is
             }
         }
 
+        // A round that replaces a stale consensus is a recovery round:
+        // its submissions skipped the cumulative gate so one submitter could
+        // not poison the anchor, and finalization anchors the recovered median.
+        bool recoveringFromStale = _isStaleRecovery(token);
+
         // Store finalized round
         priceRounds[token][round] = PriceRound({
             consensusPrice: median,
@@ -1233,8 +1240,15 @@ contract OmniPriceOracle is
         // solhint-disable-next-line not-rely-on-time
         lastUpdateTimestamp[token] = block.timestamp;
 
-        // Update anchor if expired (1 hour)
-        _updateAnchorIfExpired(token, median);
+        // Update anchor: a stale-recovery round anchors the new median;
+        // otherwise keep the existing hourly anchor behaviour.
+        if (recoveringFromStale) {
+            anchorPrice[token] = median;
+            // solhint-disable-next-line not-rely-on-time
+            anchorTimestamp[token] = block.timestamp;
+        } else {
+            _updateAnchorIfExpired(token, median);
+        }
 
         // Update TWAP
         _addTWAPObservation(token, median);
@@ -1250,6 +1264,53 @@ contract OmniPriceOracle is
     }
 
     /**
+     * @notice Whether the last consensus timestamp is within stalenessThreshold
+     * @param token Token address
+     * @return True when lastUpdateTimestamp is set and no older than the
+     *         staleness threshold (a future timestamp fails closed as fresh)
+     */
+    function _consensusIsFresh(
+        address token
+    ) internal view returns (bool) {
+        uint256 lastUpdate = lastUpdateTimestamp[token];
+        if (lastUpdate == 0) return false;
+        if (block.timestamp <= lastUpdate) return true;
+        // solhint-disable-next-line not-rely-on-time
+        return block.timestamp - lastUpdate <= stalenessThreshold;
+    }
+
+    /**
+     * @notice Whether a previously finalized consensus exists but is stale
+     * @dev Used for stale recovery: the round that replaces a stale consensus
+     *      skips the hourly anchor gate so one first submitter cannot poison
+     *      the anchor for the rest; finalization then anchors the median.
+     * @param token Token address
+     * @return True when latestConsensusPrice is set and stale
+     */
+    function _isStaleRecovery(address token) internal view returns (bool) {
+        return latestConsensusPrice[token] != 0 && !_consensusIsFresh(token);
+    }
+
+    /**
+     * @notice Return the previous consensus price only while it is fresh
+     * @dev The single-round circuit breaker compares a submission against
+     *      the last consensus price. If that consensus is older than
+     *      stalenessThreshold (or has never been timestamped), this returns
+     *      0 so the breaker treats the round as having no previous price.
+     *      Fresh consensus prices keep the breaker fully enabled.
+     * @param token Token address
+     * @return Previous consensus price, or 0 when stale/unset
+     */
+    function _previousPriceForBreaker(
+        address token
+    ) internal view returns (uint256) {
+        uint256 prevPrice = latestConsensusPrice[token];
+        if (prevPrice == 0) return 0;
+        if (!_consensusIsFresh(token)) return 0;
+        return prevPrice;
+    }
+
+    /**
      * @notice Check cumulative deviation from anchor price
      * @dev Reverts if the cumulative deviation from the anchor
      *      exceeds MAX_CUMULATIVE_DEVIATION within one hour.
@@ -1261,6 +1322,10 @@ contract OmniPriceOracle is
         address token,
         uint256 price
     ) internal {
+        // During a stale-recovery round the anchor may itself be stale or
+        // uncorrelated with the new market; defer to finalization, which
+        // anchors the median. Fresh operation keeps the hourly gate unchanged.
+        if (_isStaleRecovery(token)) return;
         uint256 anchor = anchorPrice[token];
         if (anchor == 0) {
             // First submission — set anchor
@@ -1304,6 +1369,9 @@ contract OmniPriceOracle is
         address token,
         uint256 price
     ) internal returns (bool safe) {
+        // Stale-recovery round: finalization anchors the median (see
+        // _finalizeRound); do not let a first submitter poison the anchor.
+        if (_isStaleRecovery(token)) return true;
         uint256 anchor = anchorPrice[token];
         if (anchor == 0) {
             // First submission -- set anchor
