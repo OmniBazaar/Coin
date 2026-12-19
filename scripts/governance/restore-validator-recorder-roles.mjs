@@ -1,17 +1,26 @@
 #!/usr/bin/env node
 /**
- * Restore RECORDER_ROLE to the five rotated validator signers.
+ * Restore RECORDER_ROLE to the five rotated validator gas wallets.
  *
  * Measured 2026-12-07: the gateway signer keys were rotated on 2026-12-04, but
- * ValidatorActivityLedger still authorizes the five OLD signer addresses.
- * Every recordEpochActivity call reverts AccessControlUnauthorizedAccount, so
- * no validator is marked active, no validator is paid, and no overflow is
+ * ValidatorActivityLedger still authorized the five OLD signer addresses.
+ * Every recordEpochActivity call reverted AccessControlUnauthorizedAccount, so
+ * no validator was marked active, no validator was paid, and no overflow was
  * routed. The ledger's DEFAULT_ADMIN_ROLE is the cold successor.
  *
+ * 2026-12-19: the gateway gas wallets (VALIDATOR_WALLET_PRIVATE_KEY) were
+ * rotated again on 2026-12-18 (CSW 3.2), and the five NEW gas wallets
+ * (v1 0x32055Be4…, v2 0x35336F1a…, v3 0x5967992e…, v4 0x62ef8087…,
+ * v5 0xEf718aE1…) do not hold RECORDER_ROLE. The tally now sends from the new
+ * gas wallet, so every sweep reverts 0xe2517d3f (AccessControlUnauthorizedAccount)
+ * and active validators dropped to 0 from epoch 11,981,347 (block 3,905,919,
+ * 2026-12-18T22:07Z). This script now targets the five NEW gas wallets. The
+ * old signer addresses still hold the role and can stay granted.
+ *
  * RUN IT (Windows PowerShell, from C:\Users\rickc\ob-keys):
- *   node restore-recorder.cjs
+ *   node restore-recorder.mjs
  *       -> dry run: prints the role state and whether each grant would pass
- *   node restore-recorder.cjs --execute
+ *   node restore-recorder.mjs --execute
  *       -> sends the five grants and prints each transaction hash
  *
  * The successor key is chosen BY DERIVED ADDRESS across every .pk in the
@@ -30,11 +39,11 @@ const SUCCESSOR = "0x68d002Bb315E8310c1344EeA707f9C36DdC33e1e";
 const RECORDER_ROLE = ethers.keccak256(ethers.toUtf8Bytes("RECORDER_ROLE"));
 
 const VALIDATORS = [
-  "0xBbA5f6e6A4043e900ca00C985539bCAF3e98c744", // gateway 1
-  "0x00a3854d7C2e3Fba7bB2629a8C35f98726E10f88", // gateway 2
-  "0x7644d6e04dD108E1dC83b08c89526F9D4046edB9", // gateway 3
-  "0xb5801a3ef729F142fc8a7A3610B594e2555CFB3E", // gateway 4
-  "0x45580E16Ef40dc032f1ec181FD495B9A073aD3d2", // gateway 5
+  "0x32055Be4f1df77E074CE85EEdd15C2ea11f6DfAD", // gateway 1 gas wallet (rotated 2026-12-18)
+  "0x35336F1a7312594A8240361a18E380848c62027b", // gateway 2 gas wallet
+  "0x5967992e59724797C716aA0e68eb22428b71C07e", // gateway 3 gas wallet
+  "0x62ef808707741Ed893fb4FadB4c50eF2BB0fc570", // gateway 4 gas wallet
+  "0xEf718aE12d8915A2c7d91782b16916c7b8b4a611", // gateway 5 gas wallet
 ];
 
 const ABI = [
