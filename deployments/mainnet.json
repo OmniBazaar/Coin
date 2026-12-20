@@ -6,7 +6,7 @@
   "deployer": "0x021868f2E3D49C059EF52B539AAa933B437e0321",
   "oddaoTreasury": "0x664B6347a69A22b35348D42E4640CA92e1609378",
   "deployedAt": "2026-08-17T18:53:56.694Z",
-  "lastUpdated": "2026-12-18",
+  "lastUpdated": "2026-12-20",
   "notes": {
     "OmniVotingPowerCap": "Corrected 2026-11-18. OmniGovernance.votingPowerCap() returns 0x5E5ad7D97E9b3283883d6d62C797f9F57773e7e2 and capBps(treasury) reads 700 there. The previously recorded 0xDe100e9830271B3c53F218bb3edD2cbd8e73E874 is an older deployment that still has bytecode but caps nobody (capBps reads 0 for every address measured); believing it was live is what made two remediation sessions conclude no address was capped.",
     "RandomCommitteeVerifierV2": "Replaced 2026-12-04. The previous verifier 0xE6c069565248feBa3C211465f32D89eB42D5193c reads Bootstrap_Old_RedTeamCampaign 0x6B96a83655040aB3C315195C3cB0CabAD42C981b (last written 2026-08-14), so no newly onboarded address could ever become committee-eligible; bootstrap is immutable and the contract is not a proxy. The replacement 0x543af7B01261a561e74744f7cb0851f3FFDDb90d is byte-identical apart from its immutable pointer to the live Bootstrap 0xB7317dF915464eD08b287843b67cD750966e79F8. The KYC gateway 0x633Ae1a137A658818513f16a5C041ac20a1862Ee was repointed by setCommitteeVerifier (tx 0x0476f4b923c3be1a4b647def279607948f1d2c1d363b94e6950b4402b9f378ba). The old verifier stays deployed, verified and refreshed for rollback (one setter call).",
@@ -293,6 +293,38 @@
         "markPrice": "46482847304502",
         "verifyPerpsDeploy": "17/17"
       }
+    },
+    "PreFundedTrancheFactory": "0x118e6B347e779b139E2d882D1395413e2eABD892",
+    "PreFundedTranche": "0x602DEb8941f7ed883e7ff77eb978dC5d78eaAFF8",
+    "PreFundedTrancheDeployment": {
+      "deployedAt": "2026-12-20T15:32:40.667Z",
+      "factory": "0x118e6B347e779b139E2d882D1395413e2eABD892",
+      "factoryDeployTx": "0x87bdd910b0044ed6a32977d50e5d9a5a33b864a04737b88c837f1b06dc7a6214",
+      "factoryDeployBlock": 3945184,
+      "tranche": "0x602DEb8941f7ed883e7ff77eb978dC5d78eaAFF8",
+      "trancheCreateTx": "0x05b6f20f09b96539b458fd423b559cf0b2956ebb87a8786d38219b07c165fddd",
+      "trancheCreateBlock": 3945187,
+      "seedTx": "0x1e6da20069e7903942dc600ad41e08edf5a20951c5834c1dc48652092500aa5a",
+      "seedBlock": 3945191,
+      "xomToken": "0x1eE61487F08F715055358A1F020A86c9E571ED78",
+      "lpToken": "0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5",
+      "fundingMode": "PERSONAL",
+      "allowedFunder": "0xEFc0015487b4fF046981bB427553496d14D0873A",
+      "targetAmount": "5000000000000000000000000",
+      "totalDeposited": "5000000000000000000000000",
+      "accumulationEnd": 1800372728,
+      "rewardDuration": 15552000,
+      "perWalletCapBps": 2500,
+      "eligibilityRoot": "0xf0139859a12ef4b96612d7f4660a2c7a6b5941cae85372db1ee68381608f8355",
+      "rollForwardBps": 10000,
+      "allowlistCount": 1,
+      "state": "ACCUMULATING",
+      "opened": false,
+      "runtimeBytes": 9032,
+      "factoryRuntimeBytes": 10267,
+      "source": "Coin/contracts/liquidity/PreFundedTranche.sol; Coin/contracts/liquidity/PreFundedTrancheFactory.sol",
+      "auditReport": "Coin/audit-reports/PreFundedTranche-audit-2026-12-07.md",
+      "verifiedBlock": 3945299
     }
   },
   "escrowV2": {
