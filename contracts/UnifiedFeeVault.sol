@@ -1462,10 +1462,13 @@ contract UnifiedFeeVault is
      *      The 70% ODDAO share stays in the vault, tracked in
      *      pendingBridge[token], until bridgeToTreasury() is called.
      *
-     *      The 20% and 10% shares are pushed to stakingPool and
-     *      protocolTreasury respectively. If a push fails (recipient
-     *      reverts), the share is quarantined in pendingClaims for
-     *      later pull withdrawal via claimPending() (M-03 audit fix).
+     *      XOM: the 20% and 10% shares are pushed to stakingPool and
+     *      protocolTreasury respectively. Non-XOM tokens route the 20%
+     *      staking slice to protocolTreasury (70% ODDAO / 0% staking /
+     *      30% protocol) because only XOM is a staking reward token. If
+     *      a push fails (recipient reverts), the share is quarantined in
+     *      pendingClaims for later pull withdrawal via claimPending()
+     *      (M-03 audit fix).
      *
      *      Fee Distribution Ratios:
      *        ODDAO:    70% (7000 BPS)
@@ -1498,6 +1501,10 @@ contract UnifiedFeeVault is
         // quarantine-safe pushes for reverting recipients) lives in the
         // linked library so the vault stays under the 24 KiB EIP-170
         // limit. Storage writes target the vault's slots via DELEGATECALL.
+        // Only XOM is a staking reward token: non-XOM fees route the
+        // would-be staking slice to the protocol treasury instead of
+        // pushing a non-XOM token into StakingRewardPool.
+        bool isXom = token == xomToken;
         (
             uint256 oddaoShare,
             uint256 stakingShare,
@@ -1509,12 +1516,15 @@ contract UnifiedFeeVault is
                 pendingClaims,
                 totalPendingClaims,
                 totalDistributed,
-                stakingPool,
+                isXom ? stakingPool : protocolTreasury,
                 protocolTreasury
             );
 
         emit FeesDistributed(
-            token, oddaoShare, stakingShare, protocolShare
+            token,
+            oddaoShare,
+            isXom ? stakingShare : 0,
+            isXom ? protocolShare : stakingShare + protocolShare
         );
     }
 
@@ -1846,7 +1856,7 @@ contract UnifiedFeeVault is
         // non-zero node (M-05); an empty `sellerNodeAttestation` is
         // passed since none is needed on the unattested path.
         totalFeesCollected += PrioritySettlement.settleP2P(
-            _p2pContext(false),
+            _p2pContext(false, intent.receiveToken),
             intent,
             signature,
             "",
@@ -1909,7 +1919,7 @@ contract UnifiedFeeVault is
         // `intent.seller` before settling (M-05). Behaviour is
         // byte-for-byte the prior in-vault path.
         totalFeesCollected += PrioritySettlement.settleP2P(
-            _p2pContext(true),
+            _p2pContext(true, intent.receiveToken),
             intent,
             signature,
             sellerAttestation,
@@ -1981,7 +1991,7 @@ contract UnifiedFeeVault is
                 attestationTypehash:
                     SELLER_PRIORITY_ATTESTATION_TYPEHASH,
                 nftSwapRouter: nftSwapRouter,
-                stakingPool: stakingPool,
+                stakingPool: _stakingFeeRecipient(intent.receiveToken),
                 protocolTreasury: protocolTreasury,
                 maxPriorityFeeBps: MAX_PRIORITY_FEE_BPS
             }),
@@ -2981,7 +2991,7 @@ contract UnifiedFeeVault is
             pendingClaims,
             totalPendingClaims,
             totalDistributed,
-            stakingPool,
+            _stakingFeeRecipient(token),
             protocolTreasury
         );
         // AUDIT FIX (Round 6 FEE-AP-10): Cross-contract fee accounting
@@ -3085,7 +3095,7 @@ contract UnifiedFeeVault is
         (receiveGross, fee, sellerPay, feesCollectedDelta) =
             CoinAgnosticSettlement.settle(
                 nftSwapRouter,
-                stakingPool,
+                _stakingFeeRecipient(receiveToken),
                 protocolTreasury,
                 CoinAgnosticSettlement.SettleParams({
                     buyer: buyer,
@@ -3127,20 +3137,37 @@ contract UnifiedFeeVault is
      *      domain separator, canonical typehashes, swap router, and fee
      *      recipients.
      * @param requireAttestation True on the attested path.
+     * @param receiveToken Fee token for this settlement (selects the
+     *        staking recipient: XOM -> stakingPool, other -> treasury).
      * @return ctx The populated `P2PContext`.
      */
     function _p2pContext(
-        bool requireAttestation
+        bool requireAttestation,
+        address receiveToken
     ) private view returns (PrioritySettlement.P2PContext memory ctx) {
         ctx = PrioritySettlement.P2PContext({
             domainSeparator: _domainSeparatorV4(),
             intentTypehash: BUY_P2P_TYPEHASH,
             nodeAttestationTypehash: SELLER_NODE_ATTESTATION_TYPEHASH,
             nftSwapRouter: nftSwapRouter,
-            stakingPool: stakingPool,
+            stakingPool: _stakingFeeRecipient(receiveToken),
             protocolTreasury: protocolTreasury,
             requireAttestation: requireAttestation
         });
+    }
+
+    /**
+     * @notice Recipient for the 20% "staking" fee slice of a token.
+     * @dev Only XOM is a staking reward token. Non-XOM fee tokens route the
+     *      slice to the protocol treasury so they are never pushed into
+     *      StakingRewardPool (which can only pay XOM).
+     * @param token Fee token being distributed.
+     * @return recipient `stakingPool` for XOM, `protocolTreasury` otherwise.
+     */
+    function _stakingFeeRecipient(
+        address token
+    ) private view returns (address) {
+        return token == xomToken ? stakingPool : protocolTreasury;
     }
 
     // NOTE: `BuyNFTIntent` stateless validation (buyer/seller

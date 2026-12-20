@@ -164,6 +164,12 @@ describe("UnifiedFeeVault", function () {
     // treasury, not a test signer, so the pin must be re-pointed here.
     await vault.connect(admin).setBridgeDestination(user.address);
 
+    // CSW 2.5: configure xomToken so only XOM is treated as a staking
+    // reward token; every other fee token routes its would-be staking
+    // slice to the protocol treasury. A non-zero router address is only
+    // a placeholder here — no settlement is exercised in this suite.
+    await vault.connect(admin).initializeV2(user.address, xom.target);
+
     // Mint tokens to depositor and approve vault
     await xom.mint(depositor.address, ethers.parseEther("1000000"));
     await usdc.mint(depositor.address, ethers.parseEther("1000000"));
@@ -1043,6 +1049,91 @@ describe("UnifiedFeeVault", function () {
   // ─────────────────────────────────────────────────────────────────────
 
   describe("Multi-token Support", function () {
+    it("routes XOM staking share to the staking pool and protocol share to treasury", async function () {
+      await vault
+        .connect(depositor)
+        .deposit(xom.target, DEPOSIT_AMOUNT);
+      await vault.connect(user).distribute(xom.target);
+
+      const stakingShare =
+        (DEPOSIT_AMOUNT * STAKING_BPS) / BPS_DENOMINATOR;
+      const protocolShare =
+        (DEPOSIT_AMOUNT * PROTOCOL_BPS) / BPS_DENOMINATOR;
+      expect(await xom.balanceOf(stakingPool.address)).to.equal(
+        stakingShare
+      );
+      expect(await xom.balanceOf(protocolTreasury.address)).to.equal(
+        protocolShare
+      );
+    });
+
+    it("routes non-XOM fees 70% ODDAO / 0% staking / 30% protocol (no push to StakingRewardPool)", async function () {
+      const usdcAmount = ethers.parseEther("2000");
+      await vault.connect(depositor).deposit(usdc.target, usdcAmount);
+
+      const oddaoShare = (usdcAmount * ODDAO_BPS) / BPS_DENOMINATOR;
+      const stakingShare =
+        (usdcAmount * STAKING_BPS) / BPS_DENOMINATOR;
+      const protocolShare =
+        (usdcAmount * PROTOCOL_BPS) / BPS_DENOMINATOR;
+
+      await expect(vault.connect(user).distribute(usdc.target))
+        .to.emit(vault, "FeesDistributed")
+        .withArgs(
+          usdc.target,
+          oddaoShare,
+          0n,
+          protocolShare + stakingShare
+        );
+
+      expect(await vault.pendingBridge(usdc.target)).to.equal(
+        oddaoShare
+      );
+      expect(await usdc.balanceOf(stakingPool.address)).to.equal(0n);
+      expect(await usdc.balanceOf(protocolTreasury.address)).to.equal(
+        protocolShare + stakingShare
+      );
+      expect(await vault.totalDistributed(usdc.target)).to.equal(
+        usdcAmount
+      );
+    });
+
+    it("routes a non-XOM marketplace fee's staking slice to treasury, not StakingRewardPool", async function () {
+      const saleAmount = ethers.parseEther("10000");
+      const feeAmount = saleAmount / 100n;
+      await usdc
+        .connect(depositor)
+        .approve(vault.target, feeAmount);
+
+      await vault
+        .connect(depositor)
+        .depositMarketplaceFee(
+          usdc.target,
+          saleAmount,
+          ethers.ZeroAddress,
+          ethers.ZeroAddress,
+          ethers.ZeroAddress,
+          ethers.ZeroAddress
+        );
+
+      // All four sub-splits have zero recipients, so every share except the
+      // 20%-of-transaction-fee staking slice accrues to ODDAO. That slice is
+      // routed to the protocol treasury for non-XOM tokens.
+      expect(await usdc.balanceOf(stakingPool.address)).to.equal(0n);
+      const txFee = feeAmount / 4n;
+      const expectedProtocolSlice =
+        (txFee * (STAKING_BPS + PROTOCOL_BPS)) / BPS_DENOMINATOR;
+      expect(await usdc.balanceOf(protocolTreasury.address)).to.equal(
+        expectedProtocolSlice
+      );
+      expect(await vault.pendingBridge(usdc.target)).to.equal(
+        feeAmount - expectedProtocolSlice
+      );
+      expect(await usdc.balanceOf(vault.target)).to.equal(
+        feeAmount - expectedProtocolSlice
+      );
+    });
+
     it("should track XOM and USDC independently", async function () {
       const xomAmount = ethers.parseEther("5000");
       const usdcAmount = ethers.parseEther("2000");
