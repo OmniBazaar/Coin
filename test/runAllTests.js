@@ -61,6 +61,7 @@ const testCategories = {
     'test/liquidity/LiquidityBootstrappingPool.test.js',
     'test/liquidity/LiquidityMining.test.js',
     'test/liquidity/OmniBonding.test.js',
+    'test/liquidity/OmniBondingV2.test.js',
   ],
   'NFT': [
     'test/nft/OmniNFTFactory.test.js',
