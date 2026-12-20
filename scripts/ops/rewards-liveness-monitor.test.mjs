@@ -20,8 +20,17 @@ test("healthy snapshot has no alerts", () => {
   assert.deepEqual(evaluateSnapshot(base), []);
 });
 
-test("activeValidators == 0 raises active_zero and overflow stall", () => {
+test("brief activeValidators == 0 epoch within threshold does not page", () => {
   const alerts = evaluateSnapshot({ ...base, activeAtLast: 0 });
+  assert.ok(!alerts.some((a) => a.key === "rewards.activity.active_zero"));
+});
+
+test("activeValidators == 0 persisting past threshold raises active_zero", () => {
+  const alerts = evaluateSnapshot({
+    ...base,
+    activeAtLast: 0,
+    lastActiveTs: 999_000,
+  });
   assert.ok(alerts.some((a) => a.key === "rewards.activity.active_zero"));
 });
 

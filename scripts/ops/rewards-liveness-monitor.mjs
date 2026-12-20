@@ -127,8 +127,15 @@ export function evaluateSnapshot(snapshot) {
       message: `currentEpoch=${currentEpoch} lastProcessedEpoch=${lastProcessedEpoch} pending=${currentEpoch - lastProcessedEpoch} > ${EPOCH_LAG_MAX}`,
     });
   }
-  if (activeAtLast == 0 || lastActiveTs == null || nowSec - lastActiveTs > ACTIVE_ZERO_SEC) {
-    const age = lastActiveTs == null ? "none in lookback" : `${Math.max(0, nowSec - lastActiveTs)}s`;
+  // Only page once the last active epoch is older than the threshold. A
+  // single transient activeAtLast == 0 epoch (e.g. a short RootPublished /
+  // attestation gap) must NOT page immediately — the message states the
+  // threshold, so honor it; otherwise every 10-90 s attestation gap becomes a
+  // bogus alert even though activity resumes within the same minute.
+  const activeAgeSec =
+    lastActiveTs == null ? null : Math.max(0, nowSec - lastActiveTs);
+  if (activeAgeSec == null || activeAgeSec > ACTIVE_ZERO_SEC) {
+    const age = activeAgeSec == null ? "none in lookback" : `${activeAgeSec}s`;
     alerts.push({
       key: "rewards.activity.active_zero",
       message: `activeAtLast=${activeAtLast} lastActiveEpoch=${lastActiveEpoch ?? "none"} lastActiveAge=${age} lastProcessedEpoch=${lastProcessedEpoch} (threshold ${ACTIVE_ZERO_SEC}s, lookback ${lookbackBlocks} blocks)`,
