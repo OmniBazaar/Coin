@@ -28,8 +28,13 @@ const TREASURY = "0x5169ce023c76f516710395BDad053d935C054aa2";
 const VAULT = "0xf702f60683c5AFd2351d0b0941c0AADEa62015e1";
 const EXPECTED_CURRENT_IMPL = "0xcbC4Ea2A3f1DcE8bA4250Fe1b63BEdf10B1B3C98";
 const CANONICAL_TRUSTED_FORWARDER = "0xaF8c638b69A61e28617e0C71178D4910aB4e83E5";
-const EXPECTED_RUNTIME_CODEHASH =
-  "0x539ee28f8c018e07eb8ad189a9aa9607f6f7024436fafa7038e2b3ce47d7c2b7";
+// Runtime codehash of the exact deployed implementation 0x7c6929dE2A508c88d1b81542260855Ab1B113E55
+// (tx 0xbc7eff30ba2f5cd221676816c3abf699d45a7fcc64eed6824481e47fffc211c5, block 3944279).
+// Includes the constructor-set Solidity immutables (canonical trustedForwarder
+// 0xaF8c…83E5 and the implementation's own address). The linked artifact
+// runtime with those immutable slots zeroed is 0x539ee28f…c2b7.
+const EXPECTED_IMPL_CODEHASH =
+  "0x4feaaa2941d962047378f436142c6d330bb12072aba3bbccc7f48d942415df17";
 
 const CRITICAL = 1;
 
@@ -123,7 +128,7 @@ async function main() {
   log(`timelock holds DEFAULT_ADMIN_ROLE ${timelockAdmin}`);
   log(`xomToken ${xomToken} stakingPool ${stakingPool} protocolTreasury ${protocolTreasury}`);
   log(`paused ${paused} ossified ${ossified} trustedForwarder ${trustedForwarder}`);
-  log(`impl codehash ${implCodeHash} (expected ${EXPECTED_RUNTIME_CODEHASH})`);
+  log(`impl codehash ${implCodeHash} (expected ${EXPECTED_IMPL_CODEHASH})`);
   log(`pendingBridge(XOM) ${pendingXom.toString()} totalPendingClaims(XOM) ${pendingClaimsXom.toString()}`);
 
   assert(
@@ -135,8 +140,15 @@ async function main() {
     `vault trustedForwarder ${trustedForwarder} != canonical ${CANONICAL_TRUSTED_FORWARDER}`,
   );
   assert(
-    implCodeHash === EXPECTED_RUNTIME_CODEHASH,
-    `implementation codehash ${implCodeHash} != audited ${EXPECTED_RUNTIME_CODEHASH}`,
+    implCodeHash === EXPECTED_IMPL_CODEHASH,
+    `implementation codehash ${implCodeHash} != expected deployed ${EXPECTED_IMPL_CODEHASH}`,
+  );
+  const implVault = new ethers.Contract(implAddr, ["function trustedForwarder() view returns (address)"], provider);
+  const implForwarder = await implVault.trustedForwarder();
+  log(`implementation trustedForwarder ${implForwarder}`);
+  assert(
+    implForwarder.toLowerCase() === CANONICAL_TRUSTED_FORWARDER.toLowerCase(),
+    `implementation trustedForwarder ${implForwarder} != canonical ${CANONICAL_TRUSTED_FORWARDER}`,
   );
   assert(timelockAdmin, "timelock is not DEFAULT_ADMIN_ROLE on UnifiedFeeVault");
   assert(!paused, "vault is paused");

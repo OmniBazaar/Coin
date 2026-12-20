@@ -125,6 +125,28 @@ function loadGasWallet() {
   return { wallet, source: "GOV_EXEC_GAS_KEY" };
 }
 
+/** Find the build-info immutableReferences matching the compiled artifact. */
+function findImmutableReferences() {
+  const buildDir = path.join(COIN, "artifacts/build-info");
+  const want = ARTIFACT.deployedBytecode.replace(/^0x/, "").toLowerCase();
+  for (const name of fs.readdirSync(buildDir)) {
+    let info;
+    try {
+      info = JSON.parse(fs.readFileSync(path.join(buildDir, name), "utf8"));
+    } catch {
+      continue;
+    }
+    const compiled = info.output?.contracts?.["contracts/UnifiedFeeVault.sol"]?.UnifiedFeeVault;
+    if (!compiled) continue;
+    const obj = (compiled.evm?.deployedBytecode?.object ?? "").toLowerCase();
+    if (obj !== want) continue;
+    const refs = compiled.evm?.deployedBytecode?.immutableReferences;
+    assert(refs && Object.keys(refs).length > 0, `no immutableReferences in ${name}`);
+    return refs;
+  }
+  throw new Error("no build-info file matches UnifiedFeeVault deployedBytecode");
+}
+
 async function main() {
   const { execute } = parseArgs();
   const provider = new ethers.JsonRpcProvider(RPC_URL, CHAIN_ID);
@@ -159,9 +181,13 @@ async function main() {
     `unexpected live trustedForwarder ${trustedForwarder}; expected ${CANONICAL_TRUSTED_FORWARDER}`,
   );
   const linkedRuntimeHash = ethers.keccak256(linkedRuntime);
+  // NOTE: the artifact runtime keeps zeroed placeholder slots for Solidity
+  // immutables (trustedForwarder + self-address). The audited artifact hash is
+  // the linked runtime with those slots zeroed; the deployed runtime hash
+  // includes the constructor-set immutables and is validated after deploy.
   assert(
     linkedRuntimeHash === EXPECTED_RUNTIME_CODEHASH,
-    `linked runtime codehash ${linkedRuntimeHash} != audited ${EXPECTED_RUNTIME_CODEHASH}`,
+    `linked runtime codehash ${linkedRuntimeHash} != audited artifact ${EXPECTED_RUNTIME_CODEHASH}`,
   );
   const block = await provider.getBlock("latest");
   log(`chain ${CHAIN_ID} block ${block.number} ${new Date(block.timestamp * 1000).toISOString()}`);
@@ -208,10 +234,52 @@ async function main() {
     `deployed size mismatch ${deployedBytes} vs ${runtimeBytes}`,
   );
   const deployedCodeHash = ethers.keccak256(code);
+  // Verify the deployed runtime equals the linked artifact runtime at every
+  // byte except Solidity immutable slots, and that each immutable slot holds
+  // one of the two expected values (canonical forwarder or this impl address).
+  const immutableRefs = findImmutableReferences();
+  const deployedLower = code.toLowerCase();
+  const linkedLower = linkedRuntime.toLowerCase();
+  const allowed = [
+    ethers.zeroPadValue(trustedForwarder.toLowerCase(), 32),
+    ethers.zeroPadValue(implAddr.toLowerCase(), 32),
+  ];
+  const immutableBytes = new Set();
+  for (const refs of Object.values(immutableRefs)) {
+    for (const { start, length } of refs) {
+      assert(length === 32, `unexpected immutable length ${length}`);
+      const slotHex = "0x" + deployedLower.slice(2 + start * 2, 2 + (start + length) * 2);
+      assert(
+        allowed.includes(slotHex),
+        `unexpected immutable value at byte ${start}: ${slotHex}`,
+      );
+      const linkedSlot = "0x" + linkedLower.slice(2 + start * 2, 2 + (start + length) * 2);
+      assert(
+        /^0x0+$/.test(linkedSlot),
+        `linked runtime immutable slot at byte ${start} is not zeroed: ${linkedSlot}`,
+      );
+      for (let i = 0; i < length * 2; i += 2) {
+        immutableBytes.add((start * 2) + i);
+      }
+    }
+  }
   assert(
-    deployedCodeHash === EXPECTED_RUNTIME_CODEHASH,
-    `deployed codehash ${deployedCodeHash} != audited ${EXPECTED_RUNTIME_CODEHASH}`,
+    deployedLower.length === linkedLower.length,
+    `deployed runtime length ${deployedLower.length} != linked ${linkedLower.length}`,
   );
+  let unexpectedDiff = null;
+  for (let i = 2; i < deployedLower.length; i += 2) {
+    if (deployedLower.slice(i, i + 2) !== linkedLower.slice(i, i + 2) && !immutableBytes.has(i - 2)) {
+      unexpectedDiff = { byte: (i - 2) / 2, deployed: deployedLower.slice(i, i + 2), linked: linkedLower.slice(i, i + 2) };
+      break;
+    }
+  }
+  assert(
+    unexpectedDiff === null,
+    `deployed runtime differs from linked artifact outside immutable slots: ${JSON.stringify(unexpectedDiff)}`,
+  );
+  log(`deployed runtime codehash ${deployedCodeHash} (immutables: forwarder + self ${implAddr})`);
+  log(`audited linked artifact codehash (zeroed immutables) ${EXPECTED_RUNTIME_CODEHASH}`);
   const vault = new ethers.Contract(
     VAULT,
     ["function upgradeToAndCall(address newImplementation, bytes data) payable"],
