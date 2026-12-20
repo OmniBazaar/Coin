@@ -1,5 +1,12 @@
 #!/usr/bin/env node
 /**
+ * SUPERSEDED 2026-12-20 — DO NOT BROADCAST.
+ * Founder chose to redeploy OmniBonding as OmniBondingV2 (multi-seller,
+ * market-following price) instead of pausing the old contract by governance.
+ * This script is kept only as historical record; its dry-run id 36 was never
+ * proposed. Use scripts/liquidity/deploy-bonding-v2.mjs plus
+ * scripts/governance/propose-bonding-v2-migration.mjs instead.
+ *
  * CRITICAL governance proposal to pause OmniBonding (POL).
  *
  * Why: OmniBonding's fixed contract price is $0.004 XOM, far above the live
