@@ -15,6 +15,10 @@
  * Usage (founder laptop, PowerShell, from the folder holding the .pk keys):
  *   node .\fund-bonding-v2.mjs --contract 0x<newBonding> --amount-xom 5000000
  *   node .\fund-bonding-v2.mjs --contract 0x<newBonding> --amount-xom 5000000 --execute
+ * Optional: --key-dir <folder> (default: current folder), or --key-file <path>
+ *           (repeat --key-file for keys stored in different folders).
+ * Every .pk file in the folder is scanned by derived address; a file that
+ * derives the compromised deployer 0x021868f2… is skipped and never signs.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -52,32 +56,78 @@ function parseArgs() {
   };
   const amount = get("--amount-xom");
   assert(amount && /^[0-9]+(\.[0-9]+)?$/.test(amount), "pass --amount-xom <whole XOM, e.g. 5000000>");
+  const keyFiles = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--key-file" && argv[i + 1]) keyFiles.push(argv[++i]);
+    else if (argv[i].startsWith("--key-file=")) keyFiles.push(argv[i].slice("--key-file=".length));
+  }
   return {
     execute: argv.includes("--execute"),
     contract: get("--contract"),
     amount: ethers.parseEther(amount),
     keyDir: get("--key-dir") || process.cwd(),
+    keyFiles,
     rpcUrl: get("--rpc-url") || RPC_URL,
   };
 }
 
-function findKeys(keyDir) {
+function findKeys(args) {
   const out = {};
   const seen = [];
-  for (const name of fs.readdirSync(keyDir)) {
-    if (!name.toLowerCase().endsWith(".pk")) continue;
-    const raw = fs.readFileSync(path.join(keyDir, name), "utf8").trim().replace(/^["']|["']$/g, "");
+  let candidates = [];
+  if (args.keyFiles.length > 0) {
+    candidates = args.keyFiles.map((f) => ({ path: f, name: path.basename(f) }));
+  } else {
+    let names;
+    try {
+      names = fs.readdirSync(args.keyDir);
+    } catch (e) {
+      throw new Error(`cannot read --key-dir ${args.keyDir}: ${e.message}. Use --key-dir <folder of .pk files> or --key-file <path> (repeat --key-file for each key file).`);
+    }
+    candidates = names
+      .filter((name) => name.toLowerCase().endsWith(".pk"))
+      .sort()
+      .map((name) => ({ path: path.join(args.keyDir, name), name }));
+  }
+  for (const c of candidates) {
+    let raw;
+    try {
+      raw = fs.readFileSync(c.path, "utf8").trim().replace(/^["']|["']$/g, "");
+    } catch (e) {
+      seen.push({ name: c.name, address: null, note: `unreadable: ${e.message}` });
+      continue;
+    }
     const hex = raw.startsWith("0x") ? raw : `0x${raw}`;
-    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) continue;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) {
+      seen.push({ name: c.name, address: null, note: "not a 64-hex key; skipped" });
+      continue;
+    }
     const wallet = new ethers.Wallet(hex);
     const lower = wallet.address.toLowerCase();
-    seen.push(wallet.address);
-    if (lower === COMPROMISED.toLowerCase()) throw new Error("refusing compromised deployer key");
-    if (lower === RICK.toLowerCase()) out.rick = { wallet, file: name };
-    if (lower === SUCCESSOR.toLowerCase()) out.successor = { wallet, file: name };
+    if (lower === COMPROMISED.toLowerCase()) {
+      seen.push({ name: c.name, address: wallet.address, note: "compromised deployer — SKIPPED, never signs" });
+      continue;
+    }
+    if (lower === RICK.toLowerCase()) {
+      seen.push({ name: c.name, address: wallet.address, note: "rick — selected" });
+      if (!out.rick) out.rick = { wallet, file: c.name };
+    } else if (lower === SUCCESSOR.toLowerCase()) {
+      seen.push({ name: c.name, address: wallet.address, note: "cold successor — selected" });
+      if (!out.successor) out.successor = { wallet, file: c.name };
+    } else {
+      seen.push({ name: c.name, address: wallet.address, note: "not an approved signer" });
+    }
   }
-  assert(out.rick, `no key in ${keyDir} derives rick ${RICK}; present: ${seen.join(", ")}`);
-  assert(out.successor, `no key in ${keyDir} derives successor ${SUCCESSOR}; present: ${seen.join(", ")}`);
+  for (const s of seen) {
+    log(`key candidate ${s.name}: ${s.address ?? "(no address)"}${s.note ? ` [${s.note}]` : ""}`);
+  }
+  const present = seen
+    .map((s) => `${s.address ?? s.name}${s.note ? ` (${s.note})` : ""}`)
+    .join(", ") || "(none)";
+  const source = args.keyFiles.length > 0 ? `--key-file ${args.keyFiles.join(", ")}` : `--key-dir ${args.keyDir}`;
+  const usage = "Point at the folder holding the keys with --key-dir <folder>, or list individual key files with --key-file <path> (repeat --key-file for each file). Nothing was signed.";
+  assert(out.rick, `no key in ${source} derives rick ${RICK}; derived addresses present: ${present}. ${usage}`);
+  assert(out.successor, `no key in ${source} derives successor ${SUCCESSOR}; derived addresses present: ${present}. ${usage}`);
   return out;
 }
 
@@ -104,7 +154,7 @@ async function main() {
   assert(rickBal >= args.amount, `rick XOM balance ${ethers.formatEther(rickBal)} < ${ethers.formatEther(args.amount)}`);
   assert(owner.toLowerCase() === SUCCESSOR.toLowerCase(), `owner is ${owner}, expected cold successor ${SUCCESSOR}; cannot activate without governance`);
   assert(active === ethers.ZeroAddress || active.toLowerCase() === RICK.toLowerCase(), "another seller is already active");
-  const { rick, successor } = findKeys(args.keyDir);
+  const { rick, successor } = findKeys(args);
   log(`keys matched by derived address: rick (${rick.file}), successor (${successor.file})`);
   log(`plan: rick approves ${ethers.formatEther(args.amount)} XOM -> depositXom -> successor setActiveSeller(rick)`);
   if (!args.execute) {

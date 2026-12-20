@@ -117,30 +117,60 @@ function parseArgs() {
 
 function findKey(args) {
   const candidates = [];
-  if (args.keyFile) candidates.push({ path: args.keyFile, name: path.basename(args.keyFile) });
-  else {
-    for (const name of fs.readdirSync(args.keyDir)) {
+  if (args.keyFile) {
+    candidates.push({ path: args.keyFile, name: path.basename(args.keyFile) });
+  } else {
+    let names;
+    try {
+      names = fs.readdirSync(args.keyDir);
+    } catch (e) {
+      throw new Error(`cannot read --key-dir ${args.keyDir}: ${e.message}. Use --key-dir <folder of .pk files> or --key-file <path to a .pk file>.`);
+    }
+    for (const name of names.sort()) {
       if (name.toLowerCase().endsWith(".pk")) {
         candidates.push({ path: path.join(args.keyDir, name), name });
       }
     }
   }
   const seen = [];
+  let selected = null;
   for (const c of candidates) {
-    const raw = fs.readFileSync(c.path, "utf8").trim().replace(/^["']|["']$/g, "");
+    let raw;
+    try {
+      raw = fs.readFileSync(c.path, "utf8").trim().replace(/^["']|["']$/g, "");
+    } catch (e) {
+      seen.push({ name: c.name, address: null, note: `unreadable: ${e.message}` });
+      continue;
+    }
     const hex = raw.startsWith("0x") ? raw : `0x${raw}`;
-    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) continue;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) {
+      seen.push({ name: c.name, address: null, note: "not a 64-hex key; skipped" });
+      continue;
+    }
     const wallet = new ethers.Wallet(hex);
-    seen.push(wallet.address);
-    if (wallet.address.toLowerCase() === COMPROMISED.toLowerCase()) {
-      throw new Error("refusing the compromised deployer key 0x021868f2…; select the cold successor key");
+    const lower = wallet.address.toLowerCase();
+    if (lower === COMPROMISED.toLowerCase()) {
+      seen.push({ name: c.name, address: wallet.address, note: "compromised deployer — SKIPPED, never signs" });
+      continue;
     }
-    if (wallet.address.toLowerCase() === SUCCESSOR.toLowerCase()) {
-      return { wallet, file: c.name };
+    if (lower === SUCCESSOR.toLowerCase()) {
+      seen.push({ name: c.name, address: wallet.address, note: "cold successor — selected" });
+      if (!selected) selected = { wallet, file: c.name };
+      continue;
     }
+    seen.push({ name: c.name, address: wallet.address, note: "not an approved signer" });
   }
+  for (const s of seen) {
+    log(`key candidate ${s.name}: ${s.address ?? "(no address)"}${s.note ? ` [${s.note}]` : ""}`);
+  }
+  if (selected) return selected;
+  const present = seen
+    .map((s) => `${s.address ?? s.name}${s.note ? ` (${s.note})` : ""}`)
+    .join(", ") || "(none)";
+  const source = args.keyFile ? `--key-file ${args.keyFile}` : `--key-dir ${args.keyDir}`;
   throw new Error(
-    `no key in ${args.keyDir} derives to the cold successor ${SUCCESSOR}; addresses present: ${seen.join(", ") || "(none)"}`,
+    `no key in ${source} derives to the cold successor ${SUCCESSOR}; derived addresses present: ${present}. ` +
+      `Point at the folder holding the successor key with --key-dir <folder> or at the key file with --key-file <path>. Nothing was signed.`,
   );
 }
 
