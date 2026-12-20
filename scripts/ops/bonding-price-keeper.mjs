@@ -70,6 +70,36 @@ export function computeNextPrice(current, reference, opts = {}) {
   return target;
 }
 
+export function planPriceAction({ current, reference, now, lastUpdate, lastDecrease, downwardCooldown, priceFloor, priceCeiling }) {
+  const target = computeNextPrice(current, reference, { minPrice: priceFloor, maxPrice: priceCeiling });
+  const needsRefresh = now >= lastUpdate + PRICE_MAX_AGE - REFRESH_MARGIN;
+  if (target === current && !needsRefresh) {
+    return { target, needsRefresh, sendPrice: null, reason: "within deadband or already at target — no action" };
+  }
+  if (now < lastUpdate + PRICE_COOLDOWN) {
+    return { target, needsRefresh, sendPrice: null, reason: `cooldown active until ${lastUpdate + PRICE_COOLDOWN} — no action` };
+  }
+  if (target < current && now < lastDecrease + downwardCooldown) {
+    if (!needsRefresh) {
+      return { target, needsRefresh, sendPrice: null, reason: `downward cooldown active until ${lastDecrease + downwardCooldown} — no action` };
+    }
+    // A same-price update is allowed by the contract: it skips the downward
+    // branch and only resets lastPriceUpdateTime, preventing staleness.
+    return {
+      target,
+      needsRefresh,
+      sendPrice: current,
+      reason: `downward cooldown active until ${lastDecrease + downwardCooldown} — refreshing lastPriceUpdateTime with unchanged price`,
+    };
+  }
+  return {
+    target,
+    needsRefresh,
+    sendPrice: target,
+    reason: target === current ? "refreshing lastPriceUpdateTime with unchanged price" : `updating price to ${target}`,
+  };
+}
+
 function log(m) { console.log(`[bonding-price-keeper] ${m}`); }
 function assert(cond, msg) { if (!cond) throw new Error(`STOP: ${msg}`); }
 
@@ -153,28 +183,28 @@ export async function main() {
   const reference = await readReferencePriceWei();
   const priceFloor = await contract.priceFloor();
   const priceCeiling = await contract.priceCeiling();
-  const target = computeNextPrice(current, reference, { minPrice: priceFloor, maxPrice: priceCeiling });
+  const now = BigInt(block.timestamp);
+  const plan = planPriceAction({
+    current,
+    reference,
+    now,
+    lastUpdate,
+    lastDecrease,
+    downwardCooldown,
+    priceFloor,
+    priceCeiling,
+  });
   const gapBps = current > 0n
     ? ((reference > current ? reference - current : current - reference) * 10_000n) / current
     : 0n;
-  const now = BigInt(block.timestamp);
-  const needsRefresh = now >= lastUpdate + PRICE_MAX_AGE - REFRESH_MARGIN;
   log(`block ${block.number} contract ${contractAddr}`);
-  log(`current ${current} reference ${reference} gap ${gapBps} bps target ${target} needsRefresh=${needsRefresh}`);
-  if (target === current && !needsRefresh) {
-    log("within deadband or already at target — no action");
-    return;
-  }
-  if (now < lastUpdate + PRICE_COOLDOWN) {
-    log(`cooldown active until ${lastUpdate + PRICE_COOLDOWN} — no action`);
-    return;
-  }
-  if (target < current && now < lastDecrease + downwardCooldown) {
-    log(`downward cooldown active until ${lastDecrease + downwardCooldown} — no action`);
+  log(`current ${current} reference ${reference} gap ${gapBps} bps target ${plan.target} needsRefresh=${plan.needsRefresh}`);
+  if (plan.sendPrice === null) {
+    log(plan.reason);
     return;
   }
   if (!args.execute) {
-    log("DRY RUN — nothing sent (add --execute to broadcast)");
+    log(`${plan.reason} — DRY RUN would send ${plan.sendPrice} (add --execute to broadcast)`);
     return;
   }
   const wallet = loadKey(args);
@@ -182,13 +212,13 @@ export async function main() {
   assert(authorized === true, `signer ${wallet.address} lacks priceUpdater role on ${contractAddr}`);
   log(`signing with ${wallet.address} (authorized priceUpdater)`);
   const signer = wallet.connect(provider);
-  const tx = await new ethers.Contract(contractAddr, ABI, signer).setXomPrice(target, {
+  const tx = await new ethers.Contract(contractAddr, ABI, signer).setXomPrice(plan.sendPrice, {
     gasPrice: 2n,
     gasLimit: 300_000,
   });
   const receipt = await tx.wait();
   assert(receipt && receipt.status === 1, "setXomPrice reverted");
-  log(`updated price to ${target} tx ${tx.hash} block ${receipt.blockNumber}`);
+  log(`updated price to ${plan.sendPrice} tx ${tx.hash} block ${receipt.blockNumber}`);
 }
 
 const isMain = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
