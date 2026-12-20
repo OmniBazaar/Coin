@@ -74,6 +74,7 @@ async function main() {
     ['EscrowV2', c.EscrowV2],
     ['UpdateRegistry', c.UpdateRegistry],
     ['OmniBonding', c.OmniBonding],
+    ['OmniBondingV2', c.OmniBondingV2],
     ['ValidatorActivityLedger', c.ValidatorActivityLedger],
     ['EmergencyGuardian', c.EmergencyGuardian],
     ['OmniTimelockController', c.OmniTimelockController],

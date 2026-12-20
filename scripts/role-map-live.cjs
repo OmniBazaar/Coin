@@ -33,6 +33,7 @@ const CONTRACTS = {
   EmergencyGuardian: '0x60752E5762C4eC606730bad3806a1139825BC2e6',
   OmniTimelockController: '0x4f78386cA05E333639151fe0508b21D893CaD222',
   OmniBonding: '0xdC6F422daF15575D8FDbB633B929C0333212f168',
+  OmniBondingV2: '0x74C85dC607ea3a495da139d5E2e5b74fe6D96315',
 };
 
 // keccak256 of the role name, for the standard OpenZeppelin roles plus ours.
