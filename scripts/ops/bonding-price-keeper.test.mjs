@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { computeNextPrice, planPriceAction } from "./bonding-price-keeper.mjs";
+import {
+  computeL1SpotPriceWei,
+  computeNextPrice,
+  planPriceAction,
+  spotGapBps,
+  validateCanonicalReference,
+} from "./bonding-price-keeper.mjs";
 
 const P = 50_500_000_000_000n; // $0.0000505
 // Within deadband -> unchanged
@@ -92,4 +98,32 @@ const lowerRef = (P * 9_600n) / 10_000n; // ~4% below, outside deadband
   });
   assert.equal(plan.sendPrice, lowerRef);
 }
-console.log("bonding-price-keeper: 6 computeNextPrice + 11 planPriceAction assertions passed");
+// Canonical reference API validation: source, freshness (≤300s), priceWei.
+{
+  const now = 1_800_000_000_000;
+  const good = {
+    source: "OmniCoin L1 XOM/USDC pair 30-minute TWAP",
+    updatedAt: new Date(now - 30_000).toISOString(),
+    priceWei: "50749690837450",
+    priceUSD: 0.00005074969083745,
+  };
+  const ok = validateCanonicalReference(good, now);
+  assert.equal(ok.priceWei, 50749690837450n);
+  // Stale beyond 300s -> rejected.
+  assert.throws(() =>
+    validateCanonicalReference({ ...good, updatedAt: new Date(now - 301_000).toISOString() }, now),
+  );
+  // LFJ/legacy source -> rejected.
+  assert.throws(() =>
+    validateCanonicalReference({ ...good, source: "LFJ BridgedXOM/WAVAX pair, Avalanche C-Chain" }, now),
+  );
+  // Missing priceWei -> rejected.
+  assert.throws(() => validateCanonicalReference({ ...good, priceWei: undefined }, now));
+  // L1 spot formula + gap sanity (same reserves as live 23:12 UTC).
+  const spot = computeL1SpotPriceWei(5123725721115653946319706n, 259664405n);
+  assert.equal(spot, 50678826138152n);
+  assert.equal(spotGapBps(50749690837450n, spot), 13n);
+  // A >500 bps gap is detected.
+  assert.ok(spotGapBps(50678826138152n, (spot * 106n) / 100n) > 500n);
+}
+console.log("bonding-price-keeper: 6 computeNextPrice + 11 planPriceAction + 9 canonical-reference assertions passed");

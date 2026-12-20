@@ -1,5 +1,10 @@
 #!/usr/bin/env node
 /**
+ * align-l1-price.mjs — RETIRED as a recurring price-alignment subsidy
+ * (founder decision 2026-12-20). The canonical XOM reference now follows the
+ * OmniCoin L1 XOM/USDC pair's 30-minute TWAP; --execute is refused on purpose.
+ * Dry-run output is kept for historical reference only.
+ *
  * align-l1-price.mjs — one-way USDC -> XOM swap on the L1 RWAAMM to move the
  * thin XOM/USDC AMM price up toward the live public reference. Personal funds
  * only (default maker: rick 0xEFc0…873A). Dry run by default; --execute signs.
@@ -123,6 +128,13 @@ async function freshNonce(provider, address) {
 
 async function main() {
   const execute = has("--execute");
+  if (execute) {
+    throw new Error(
+      "RETIRED as a recurring price-alignment subsidy (founder decision 2026-12-20): " +
+        "the canonical XOM reference now follows the L1 XOM/USDC 30-minute TWAP. " +
+        "Do not run alignment swaps; dry-run remains read-only.",
+    );
+  }
   const keyDir = arg("--key-dir", process.cwd());
   const maker = arg("--maker", DEFAULT_MAKER);
   if (!/^0x[0-9a-fA-F]{40}$/.test(maker)) throw new Error(`invalid --maker ${maker}`);
