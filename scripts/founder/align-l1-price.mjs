@@ -31,7 +31,11 @@
  *   --key-dir <dir>      folder of .pk files; signer is found by derived address
  *                        (default: current directory; file names are ignored)
  *   --maker <address>    expected signer (default: rick 0xEFc0…873A)
- *   --amount-usdc <n>    USDC to spend (default 69.046366)
+ *   --amount-usdc <n>    USDC to spend (default 43.5318; at the 2026-12-20
+ *                        17:27 UTC reserves this lands the AMM at the live
+ *                        reference. Re-run the dry run and read the projected
+ *                        post-swap gap before executing — 69.046366 USDC now
+ *                        overshoots the reference by ~2,059 bps.)
  *   --slippage-bps <n>   max slippage from live quote (default 100 = 1%)
  *   --deadline-secs <n>  tx deadline from now (default 600)
  *
@@ -122,7 +126,7 @@ async function main() {
   const keyDir = arg("--key-dir", process.cwd());
   const maker = arg("--maker", DEFAULT_MAKER);
   if (!/^0x[0-9a-fA-F]{40}$/.test(maker)) throw new Error(`invalid --maker ${maker}`);
-  const amountUsdc = ethers.parseUnits(arg("--amount-usdc", "69.046366"), 6);
+  const amountUsdc = ethers.parseUnits(arg("--amount-usdc", "43.5318"), 6);
   const slippageBps = BigInt(arg("--slippage-bps", "100"));
   const deadlineSecs = Number(arg("--deadline-secs", "600"));
   if (slippageBps < 0n || slippageBps > 1000n) throw new Error("--slippage-bps must be between 0 and 1000");
@@ -169,6 +173,17 @@ async function main() {
   if (ref) log(`reference API: $${ref.priceUsd.toExponential(6)} (updated ${ref.updatedAt})`);
   log(`amountIn: ${ethers.formatUnits(amountUsdc, 6)} USDC`);
   log(`quote: ${ethers.formatUnits(quoteOut, 18)} XOM (protocolFee ${ethers.formatUnits(quote.protocolFee, 6)} USDC, priceImpact ${quote.priceImpact} bps)`);
+  let projectedGapBps = null;
+  if (pairXom > quoteOut && pairUsdc > 0n) {
+    const postXom = Number(ethers.formatUnits(pairXom - quoteOut, 18));
+    const postUsdc = Number(ethers.formatUnits(pairUsdc + amountUsdc - quote.protocolFee, 6));
+    const postPrice = postUsdc / postXom;
+    projectedGapBps = ref ? Math.round(Math.abs((postPrice - ref.priceUsd) / ref.priceUsd) * 10000) : null;
+    log(`projected post-swap price: $${postPrice.toExponential(6)}${projectedGapBps !== null ? ` (gap vs reference ${projectedGapBps} bps; bot gate 500 bps)` : ""}`);
+  }
+  if (execute && projectedGapBps !== null && projectedGapBps > 500) {
+    throw new Error(`projected post-swap gap ${projectedGapBps} bps exceeds the 500 bps gate — re-run the dry run and adjust --amount-usdc`);
+  }
   log(`minOut: ${ethers.formatUnits(minOut, 18)} XOM (slippage ${slippageBps} bps)`);
   log(`deadline: ${new Date(Number(deadline) * 1000).toISOString()}`);
   log(`maker balances: ${ethers.formatUnits(balUsdc, 6)} USDC, ${ethers.formatUnits(balXom, 18)} XOM, native ${ethers.formatEther(await provider.getBalance(maker))} XOM`);
