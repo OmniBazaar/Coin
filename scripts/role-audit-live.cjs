@@ -26,6 +26,11 @@ const RETIRED = new Set([
   '0x213490a7c0e1681ad4239fbb829994aeeecd193'.toLowerCase(), // omnirick legacy
   '0x54d67a9b90adceb7e92f7b22a9af24b834d1cd3d'.toLowerCase(), // processor legacy
   '0xe1190cec2a601c181e98d863fa4dbae38fb39bfc'.toLowerCase(), // referrer legacy
+  '0xa1e8114f119568f544b17e971b8e385d51e6ec94'.toLowerCase(), // validator-1 staking key (retired 2026-11-15)
+  '0x70578755d55734155720295d89e5d5b8a0cb1e53'.toLowerCase(), // validator-2 staking key (retired 2026-11-15)
+  '0xde1292e1d0da189b97e5dcbfa030a5e402748c3a'.toLowerCase(), // validator-3 staking key (retired 2026-11-15)
+  '0xe7cdd15c675594c0b21f9e50c73e6d33288a90d1'.toLowerCase(), // validator-4 staking key (retired 2026-11-15)
+  '0x1eba49e6dd1d52663339ab071bf770f97ffd8a3c'.toLowerCase(), // validator-5 staking key (retired 2026-11-15)
 ]);
 
 const ABI = [
@@ -42,6 +47,8 @@ const ABI = [
   'function CANCELLER_ROLE() view returns (bytes32)',
   'function TIMELOCK_ADMIN_ROLE() view returns (bytes32)',
   'function OPERATOR_ROLE() view returns (bytes32)',
+  'function getValidators() view returns (address[])',
+  'function requiredSignatures() view returns (uint256)',
 ];
 
 // AccessControl-style role names we want to expand on timelock-like contracts.
@@ -75,6 +82,7 @@ async function main() {
     ['UpdateRegistry', c.UpdateRegistry],
     ['OmniBonding', c.OmniBonding],
     ['OmniBondingV2', c.OmniBondingV2],
+    ['LegacyBalanceClaim', c.LegacyBalanceClaim],
     ['ValidatorActivityLedger', c.ValidatorActivityLedger],
     ['EmergencyGuardian', c.EmergencyGuardian],
     ['OmniTimelockController', c.OmniTimelockController],
@@ -114,6 +122,21 @@ async function main() {
       console.log(
         `  ${roleName.padEnd(20)} ${members.map((m) => m + (m && RETIRED.has(m.toLowerCase()) ? '*' : '')).join(', ') || '(none)'}`,
       );
+    }
+    // LegacyBalanceClaim authorizes an explicit validator array (not AccessControl).
+    if (name === 'LegacyBalanceClaim') {
+      const validators = await tryCall(ct, 'getValidators');
+      const requiredSigs = await tryCall(ct, 'requiredSignatures');
+      if (Array.isArray(validators)) {
+        const rendered = validators.map((m) => m + (RETIRED.has(m.toLowerCase()) ? '*' : ''));
+        console.log(`  validators(${validators.length})  ${rendered.join(', ')}`);
+        console.log(`  requiredSignatures ${requiredSigs ?? '?'}`);
+        for (const m of validators) {
+          if (RETIRED.has(m.toLowerCase())) {
+            flagged.push(`${name}.validators includes retired key ${m}`);
+          }
+        }
+      }
     }
     // Timelock generic: dump role counts by scanning well-known role constants only.
     console.log('');
