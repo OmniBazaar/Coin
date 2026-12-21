@@ -12,12 +12,16 @@
  *     or otherwise broadcast without --execute.
  *   - Personal wallet only (default rick 0xEFc0…873A). The protocol treasury,
  *     the compromised old deployer and the cold successor are refused.
- *   - Max ask commitment: 15 USDC notional (3 levels × $5), sized in XOM at
+ *   - Max ask commitment: 6 USDC notional (3 levels × $2), sized in XOM at
  *     each ask price so the sell side matches the buy wedge instead of forming
- *     a sell wall. A hard 500,000 XOM inventory ceiling backs the notional cap
- *     (founder decision 2026-12-20; previously 2,500,000 XOM flat).
- *   - Max bid commitment: 15 USDC (3 levels × $5; founder decision 2026-12-20,
- *     reduced from 125 USDC to stop subsidizing the reference).
+ *     a sell wall. A hard 500,000 XOM inventory ceiling backs the notional cap.
+ *   - Max bid commitment: 6 USDC (3 levels × $2; founder decision 2026-12-21,
+ *     reduced from $5/level to make a CLOB fill move size comparable to the
+ *     same swap in the retired pool 6; previously 125 USDC).
+ *   - Easy size-cap control: `--level-usd <usd>` (or MM_LEVEL_USD) sets the
+ *     USDC budget per level on BOTH sides; side cap = level × levelsPerSide.
+ *     Default $2/level → $6/side; pass e.g. `--level-usd 5` to restore the
+ *     prior $15/side window or `--level-usd 1` to shrink it.
  *   - Max open orders: 6 (3 per side).
  *   - Loss cap: $25 (10% of the pilot's USDC side). Stop quoting and cancel
  *     when the pilot inventory's mark-to-market drawdown exceeds the cap.
@@ -42,6 +46,7 @@
  *   node personal-clob-market-maker.mjs --key-dir . --approve --execute
  *   node personal-clob-market-maker.mjs --key-dir . --cancel-all --execute
  *   node personal-clob-market-maker.mjs --key-dir . --replace --execute
+ *   node personal-clob-market-maker.mjs --key-dir . --level-usd 5 --dry-run
  *
  * The key is found by RICK_KEY_FILE / MM_KEY_FILE, MM_PRIVATE_KEY, --key-file,
  * or by deriving the address from every key file in --key-dir until one
@@ -122,9 +127,9 @@ export const DEFAULT_CONFIG = {
   maker: DEFAULT_MAKER,
   pilotXom: 5_000_000,
   pilotUsdc: 250,
-  maxUsdcAskCommit: 15, // ask notional budget: 3 levels × $5
+  maxUsdcAskCommit: 6, // ask notional budget: 3 levels × $2
   maxXomAskCommit: 500_000, // hard inventory ceiling (≈$25 at current reference)
-  maxUsdcBidCommit: 15,
+  maxUsdcBidCommit: 6, // bid notional budget: 3 levels × $2
   maxOpenOrders: 6,
   levelsPerSide: 3,
   spreadBps: 300, // first level is ±3% from reference
@@ -136,6 +141,29 @@ export const DEFAULT_CONFIG = {
 };
 
 // ───────────────────────────── pure helpers ─────────────────────────────
+
+/**
+ * Resolve a per-side USDC commitment cap from a per-level budget.
+ * `--level-usd` / `MM_LEVEL_USD` use this so raising or lowering the size cap
+ * is one number in one place on both sides.
+ * @param levelUsd - USDC budget per level (positive number).
+ * @param levelsPerSide - Number of quote levels on each side.
+ * @returns Total USDC cap for one side, rounded to USDC 6-decimal precision.
+ */
+export function resolveUsdcSideCap(
+  levelUsd,
+  levelsPerSide = DEFAULT_CONFIG.levelsPerSide,
+) {
+  const perLevel = Number(levelUsd);
+  const levels = Number(levelsPerSide);
+  if (!Number.isFinite(perLevel) || perLevel <= 0) {
+    throw new Error(`--level-usd must be a positive number (got ${JSON.stringify(levelUsd)})`);
+  }
+  if (!Number.isFinite(levels) || !Number.isInteger(levels) || levels <= 0) {
+    throw new Error(`levelsPerSide must be a positive integer (got ${JSON.stringify(levelsPerSide)})`);
+  }
+  return Number((perLevel * levels).toFixed(6));
+}
 
 /** Convert USD-per-XOM into the signed CLOB integer (1e8 units). */
 export function toClobPriceInt(usdPerXom) {
@@ -588,9 +616,22 @@ async function main() {
     ...DEFAULT_CONFIG,
     maker: argValue(argv, "--maker") || process.env.MM_MAKER || DEFAULT_CONFIG.maker,
   };
+  const levelUsdRaw =
+    argValue(argv, "--level-usd") ?? process.env.MM_LEVEL_USD;
+  let levelUsd = DEFAULT_CONFIG.maxUsdcBidCommit / DEFAULT_CONFIG.levelsPerSide;
+  if (levelUsdRaw !== undefined && levelUsdRaw !== "") {
+    levelUsd = Number(levelUsdRaw);
+    if (!Number.isFinite(levelUsd) || levelUsd <= 0 || levelUsd > 1000) {
+      throw new Error(`--level-usd / MM_LEVEL_USD must be a positive number up to 1000 (got ${JSON.stringify(levelUsdRaw)})`);
+    }
+    const sideCap = resolveUsdcSideCap(levelUsd, config.levelsPerSide);
+    config.maxUsdcAskCommit = sideCap;
+    config.maxUsdcBidCommit = sideCap;
+  }
   const killSwitch = existsSync(killFile);
 
-  log(`mode=${execute ? "EXECUTE" : "DRY-RUN"}${cancelAll ? " cancel-all" : ""}${replace ? " replace" : ""} maker=${config.maker} api=${API_URL}`);
+  log(`mode=${execute ? "EXECUTE" : "DRY-RUN"}${cancelAll ? " cancel-all" : ""}${replace ? " replace" : ""} maker=${config.maker} api=${API_URL} levelUsd=$${levelUsd} sideCap=$${config.maxUsdcBidCommit}`);
+  log(`USDC cap: $${levelUsd} per level × ${config.levelsPerSide} levels = $${config.maxUsdcBidCommit} per side (use --level-usd to change both sides)`);
   if (killSwitch) log(`KILL SWITCH PRESENT: ${killFile}`);
 
   // 1. Signer/key (optional in dry-run).

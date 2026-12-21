@@ -16,6 +16,7 @@ import {
   evaluateBlockers,
   gapBps,
   priceIntToString,
+  resolveUsdcSideCap,
   toClobPriceInt,
 } from "./personal-clob-market-maker.mjs";
 
@@ -30,6 +31,12 @@ test("1e8 CLOB price convention represents sub-cent prices", () => {
 });
 
 test("quote plan is two-sided, capped, and non-crossing", () => {
+  assert.equal(DEFAULT_CONFIG.maxUsdcBidCommit, 6);
+  assert.equal(DEFAULT_CONFIG.maxUsdcAskCommit, 6);
+  assert.equal(resolveUsdcSideCap(2, 3), 6);
+  assert.equal(resolveUsdcSideCap(5, 3), 15);
+  assert.equal(resolveUsdcSideCap(1.5, 3), 4.5);
+  assert.throws(() => resolveUsdcSideCap(0, 3));
   const plan = buildQuotePlan({ referenceUsd: REF });
   assert.equal(plan.length, 6);
   const bids = plan.filter((o) => o.side === "BUY");
@@ -43,7 +50,15 @@ test("quote plan is two-sided, capped, and non-crossing", () => {
   assert.ok(askUsd <= DEFAULT_CONFIG.maxUsdcAskCommit + 0.01);
   assert.ok(Math.abs(askUsd - DEFAULT_CONFIG.maxUsdcAskCommit) < 0.01);
   for (const a of asks) {
-    assert.ok(Math.abs(a.notionalUsd - DEFAULT_CONFIG.maxUsdcAskCommit / 3) < 0.01);
+    assert.ok(Math.abs(a.notionalUsd - 2) < 0.01);
+  }
+  // Raising the cap is one config number: 3 levels × $5 = $15/side.
+  const wider = buildQuotePlan({
+    referenceUsd: REF,
+    config: { ...DEFAULT_CONFIG, maxUsdcAskCommit: 15, maxUsdcBidCommit: 15 },
+  });
+  for (const o of wider) {
+    assert.ok(Math.abs(o.notionalUsd - 5) < 0.01);
   }
   assert.ok(bidUsd <= DEFAULT_CONFIG.maxUsdcBidCommit + 0.01);
   for (const b of bids) for (const a of asks) {
