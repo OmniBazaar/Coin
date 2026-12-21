@@ -275,6 +275,7 @@ export function evaluateBlockers({
   balances,
   allowances,
   openOrders = [],
+  openOrdersReplaced = false,
   planOrders,
   killSwitch = false,
   pilotPnlUsd = 0,
@@ -308,10 +309,13 @@ export function evaluateBlockers({
     push("L1_PRICE_UNAVAILABLE", "could not read L1 AMM reserves");
   }
 
-  // Existing open order commitments.
+  // Existing open order commitments. In --replace mode the existing orders
+  // are cancelled before the planned quotes are placed, so they must not
+  // consume the order-count or commitment caps.
+  const activeOpenOrders = openOrdersReplaced ? [] : openOrders;
   let openAskXom = 0;
   let openBidUsdc = 0;
-  for (const o of openOrders) {
+  for (const o of activeOpenOrders) {
     const qty = Number(o.remaining || o.quantity || 0);
     const price = Number(o.price || 0);
     if (!Number.isFinite(qty) || qty <= 0) continue;
@@ -331,8 +335,8 @@ export function evaluateBlockers({
   if (plannedBidUsdc > cfg.maxUsdcBidCommit + 0.01) {
     push("BID_CAP", `planned bids $${plannedBidUsdc.toFixed(4)} > cap $${cfg.maxUsdcBidCommit}`);
   }
-  if (openOrders.length + planOrders.length > cfg.maxOpenOrders) {
-    push("ORDER_COUNT_CAP", `open ${openOrders.length} + planned ${planOrders.length} > ${cfg.maxOpenOrders}`);
+  if (activeOpenOrders.length + planOrders.length > cfg.maxOpenOrders) {
+    push("ORDER_COUNT_CAP", `open ${activeOpenOrders.length} + planned ${planOrders.length} > ${cfg.maxOpenOrders}`);
   }
   // Balances are checked against planned (fresh) orders; in dry-run they are
   // informational because the bot is not placing. In execute mode they block.
@@ -803,6 +807,7 @@ async function main() {
     balances,
     allowances,
     openOrders,
+    openOrdersReplaced: replace,
     planOrders: executablePlan,
     killSwitch,
     pilotPnlUsd: pilotPnlUsd,

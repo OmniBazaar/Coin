@@ -140,6 +140,11 @@ test("evaluateBlockers passes clean preconditions and stops on every safety gate
   assert.ok(codes({ planOrders: overBid, balances: { xom: 10_000_000, usdc: 999 }, allowances: { xom: 10_000_000, usdc: 999 } }).includes("BID_CAP"));
   const sevenOrders = Array.from({ length: 7 }, () => ({ ...plan[0], baseQty: "1", notionalUsd: 0.01 }));
   assert.ok(codes({ planOrders: sevenOrders }).includes("ORDER_COUNT_CAP"));
+  // --replace cancels the existing book before placing, so old orders must
+  // not consume the order-count cap.
+  const threeOpen = Array.from({ length: 3 }, () => ({ side: "SELL", remaining: "1", price: "0.00005" }));
+  assert.ok(codes({ openOrders: threeOpen }).includes("ORDER_COUNT_CAP"));
+  assert.deepEqual(codes({ openOrders: threeOpen, openOrdersReplaced: true }), []);
 });
 
 test("fills and pilot PnL math", () => {
