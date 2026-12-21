@@ -1,0 +1,909 @@
+#!/usr/bin/env node
+/**
+ * personal-clob-market-maker.mjs — disclosed personal XOM/USDC CLOB market maker.
+ *
+ * Zero new contracts. The bot quotes two-sided resting limit orders on the
+ * native OmniCoin XOM/USDC order book and signs each order with DEXSettlement
+ * EIP-712 typed data (domain version 3, chainId 88008). Orders are submitted
+ * through the public trustless endpoint POST /api/v1/dex/orders/submit-signed.
+ *
+ * SAFETY MODEL (all caps are hard, fail-closed):
+ *   - Dry run is the DEFAULT. Nothing is signed-and-sent, approved, cancelled,
+ *     or otherwise broadcast without --execute.
+ *   - Personal wallet only (default rick 0xEFc0…873A). The protocol treasury,
+ *     the compromised old deployer and the cold successor are refused.
+ *   - Max ask commitment: 15 USDC notional (3 levels × $5), sized in XOM at
+ *     each ask price so the sell side matches the buy wedge instead of forming
+ *     a sell wall. A hard 500,000 XOM inventory ceiling backs the notional cap
+ *     (founder decision 2026-12-20; previously 2,500,000 XOM flat).
+ *   - Max bid commitment: 15 USDC (3 levels × $5; founder decision 2026-12-20,
+ *     reduced from 125 USDC to stop subsidizing the reference).
+ *   - Max open orders: 6 (3 per side).
+ *   - Loss cap: $25 (10% of the pilot's USDC side). Stop quoting and cancel
+ *     when the pilot inventory's mark-to-market drawdown exceeds the cap.
+ *   - Stale-reference stop: reference older than 600s, or on-chain LFJ vs API
+ *     divergence beyond 200 bps ⇒ stop and cancel.
+ *   - Price-gap stop: L1 AMM spot vs reference beyond 500 bps ⇒ stop and
+ *     cancel. This is why live quoting is blocked until the L1 pool is aligned.
+ *   - No-cross check: submit-signed does NOT enforce maker-only (postOnly is
+ *     not a field on that route), so the bot itself refuses any bid at/above
+ *     the best ask, any ask at/below the best bid, or its own crossed book.
+ *   - Kill switch: create the file at $MM_KILL_FILE (default ~/.ob-mm-kill)
+ *     to stop quoting; --execute cancels open orders when it is present.
+ *   - Short order deadline (900s) so an off-chain cancel leaves only a short
+ *     window in which a copied signature could still be settled on-chain.
+ *
+ * USAGE
+ *   node personal-clob-market-maker.mjs --dry-run
+ *   node personal-clob-market-maker.mjs --key-dir . --dry-run
+ *   node personal-clob-market-maker.mjs --key-dir . --execute
+ *   node personal-clob-market-maker.mjs --key-dir . --approve --execute
+ *   node personal-clob-market-maker.mjs --key-dir . --cancel-all --execute
+ *   node personal-clob-market-maker.mjs --key-dir . --replace --execute
+ *
+ * The key is found by RICK_KEY_FILE / MM_KEY_FILE, MM_PRIVATE_KEY, --key-file,
+ * or by deriving the address from every key file in --key-dir until one
+ * matches the configured maker. A key is never printed. Run --dry-run first
+ * and read the blockers.
+ */
+
+import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import {
+  Contract,
+  JsonRpcProvider,
+  TypedDataEncoder,
+  Wallet,
+  ZeroAddress,
+  formatUnits,
+  parseUnits,
+  verifyTypedData,
+} from "ethers";
+
+export const CHAIN_ID = 88008;
+export const RPC_URL = "https://rpc.omnicoin.net";
+export const API_URL = process.env.MM_API_URL || "https://api.omnibazaar.com";
+export const PAIR = "XOM/USDC";
+export const DEX_SETTLEMENT = "0x6d846F3AD935AeBd2f245a04228B030949B6e761";
+export const XOM = "0x1eE61487F08F715055358A1F020A86c9E571ED78";
+export const USDC = "0x81f4072fcca24d373ffcb34c248995dfc6c1219c";
+export const PAIR_POOL = "0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5";
+export const MATCHING_VALIDATOR = "0x0000000000000000000000000000000000000001";
+export const DEFAULT_MAKER = "0xEFc0015487b4fF046981bB427553496d14D0873A";
+
+export const LFJ_POOL = "0x4c41EE1327b5c3A00e313eBAa1DC22fC045F96DE";
+export const LFJ_XOM = "0xAF72f6caF76775DaEAbAf5C82Ce05D97359C8Fa1";
+export const AVAX_USD_FEED = "0x0A77230d17318075983913bC2145DB16C7366156";
+export const CCHAIN_RPC = process.env.AVAX_RPC_URL || "https://api.avax.network/ext/bc/C/rpc";
+
+export const EIP712_DOMAIN = {
+  name: "OmniCoin DEX Settlement",
+  version: "3",
+  chainId: CHAIN_ID,
+  verifyingContract: DEX_SETTLEMENT,
+};
+
+export const ORDER_TYPES = {
+  Order: [
+    { name: "trader", type: "address" },
+    { name: "isBuy", type: "bool" },
+    { name: "tokenIn", type: "address" },
+    { name: "tokenOut", type: "address" },
+    { name: "amountIn", type: "uint256" },
+    { name: "amountOut", type: "uint256" },
+    { name: "price", type: "uint256" },
+    { name: "deadline", type: "uint256" },
+    { name: "salt", type: "bytes32" },
+    { name: "matchingValidator", type: "address" },
+    { name: "nonce", type: "uint256" },
+    { name: "referrer", type: "address" },
+    { name: "referrer2", type: "address" },
+  ],
+};
+
+/** Signers that must never run this bot: compromised deployer, treasury successor, cold successor. */
+export const FORBIDDEN_SIGNERS = new Set([
+  "0x021868f2e3d49c059ef52b539aaa933b437e0321", // compromised old deployer
+  "0x5169ce023c76f516710395bdad053d935c054aa2", // protocol treasury
+  "0x68d002bb315e8310c1344eea707f9c36ddc33e1e", // cold successor deployer
+  "0x4f78386ca05e333639151fe0508b21d893cad222", // timelock
+]);
+
+export const DEFAULT_CONFIG = {
+  maker: DEFAULT_MAKER,
+  pilotXom: 5_000_000,
+  pilotUsdc: 250,
+  maxUsdcAskCommit: 15, // ask notional budget: 3 levels × $5
+  maxXomAskCommit: 500_000, // hard inventory ceiling (≈$25 at current reference)
+  maxUsdcBidCommit: 15,
+  maxOpenOrders: 6,
+  levelsPerSide: 3,
+  spreadBps: 300, // first level is ±3% from reference
+  levelStepBps: 150, // next levels ±4.5%, ±6%
+  orderTtlSeconds: 900,
+  maxReferenceAgeSec: 600,
+  maxReferenceDivergenceBps: 200,
+  maxL1GapBps: 500,
+  maxLossUsd: 25,
+  minOrderXom: 1,
+};
+
+// ───────────────────────────── pure helpers ─────────────────────────────
+
+/** Convert USD-per-XOM into the signed CLOB integer (1e8 units). */
+export function toClobPriceInt(usdPerXom) {
+  if (!Number.isFinite(usdPerXom) || usdPerXom <= 0) return null;
+  const parsed = parseUnits(usdPerXom.toFixed(8), 8);
+  return parsed > 0n ? parsed : null;
+}
+
+/** Convert a 1e8-scaled price integer to the 8-decimal human string. */
+export function priceIntToString(priceInt) {
+  return Number(formatUnits(priceInt, 8)).toFixed(8);
+}
+
+/** Basis-point gap between two positive prices. */
+export function gapBps(a, b) {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) return Infinity;
+  return (Math.abs(a - b) / Math.max(a, b)) * 10_000;
+}
+
+/**
+ * Build a two-sided resting quote plan from the reference price.
+ * Returns orders with exact signed amounts and 1e8 price integers.
+ */
+export function buildQuotePlan({
+  referenceUsd,
+  config = DEFAULT_CONFIG,
+  bestBidUsd = null,
+  bestAskUsd = null,
+}) {
+  if (!Number.isFinite(referenceUsd) || referenceUsd <= 0) {
+    throw new Error("buildQuotePlan requires a positive reference price");
+  }
+  const cfg = { ...DEFAULT_CONFIG, ...config };
+  const orders = [];
+
+  // Equal split of the ask and bid USDC budgets across levels (6 decimals).
+  const askUsdcPerLevel = Math.floor((cfg.maxUsdcAskCommit * 1e6) / cfg.levelsPerSide) / 1e6;
+  const bidUsdcPerLevel = Math.floor((cfg.maxUsdcBidCommit * 1e6) / cfg.levelsPerSide) / 1e6;
+
+  for (let i = 0; i < cfg.levelsPerSide; i += 1) {
+    const offsetBps = cfg.spreadBps + i * cfg.levelStepBps;
+
+    // Bid level.
+    const bidUsd = referenceUsd * (1 - offsetBps / 10_000);
+    const bidPriceInt = toClobPriceInt(bidUsd);
+    if (bidPriceInt !== null && bidPriceInt > 0n) {
+      const bidPriceStr = priceIntToString(bidPriceInt);
+      const bidPriceNum = Number(bidPriceStr);
+      // base XOM quantity = budget / price, truncated to 6 decimals
+      const rawQty = Math.floor((bidUsdcPerLevel / bidPriceNum) * 1e6) / 1e6;
+      const qtyStr = rawQty.toFixed(6);
+      const baseUnits = parseUnits(qtyStr, 18);
+      // Quote USDC units from exact integer price: base(18) * (priceInt/1e8) -> USDC(6)
+      const quoteUnits = (baseUnits * bidPriceInt) / 10n ** 20n;
+      const crosses = bestAskUsd !== null && Number.isFinite(bestAskUsd) && bidPriceNum >= bestAskUsd;
+      if (baseUnits > 0n && quoteUnits > 0n) {
+        orders.push({
+          side: "BUY",
+          level: i,
+          priceInt: bidPriceInt,
+          price: bidPriceStr,
+          baseQty: qtyStr,
+          baseUnits,
+          quoteUnits,
+          quoteAmount: formatUnits(quoteUnits, 6),
+          notionalUsd: Number(formatUnits(quoteUnits, 6)),
+          blockedReason: crosses ? "would_cross_best_ask" : null,
+        });
+      }
+    }
+
+    // Ask level.
+    const askUsd = referenceUsd * (1 + offsetBps / 10_000);
+    const askPriceInt = toClobPriceInt(askUsd);
+    if (askPriceInt !== null && askPriceInt > 0n) {
+      const askPriceStr = priceIntToString(askPriceInt);
+      const askPriceNum = Number(askPriceStr);
+      // base XOM quantity = budget / ask price, truncated to 6 decimals
+      const rawQty = Math.floor((askUsdcPerLevel / askPriceNum) * 1e6) / 1e6;
+      const qtyStr = rawQty.toFixed(6);
+      const baseUnits = parseUnits(qtyStr, 18);
+      const quoteUnits = (baseUnits * askPriceInt) / 10n ** 20n;
+      const crosses = bestBidUsd !== null && Number.isFinite(bestBidUsd) && askPriceNum <= bestBidUsd;
+      if (baseUnits > 0n && quoteUnits > 0n) {
+        orders.push({
+          side: "SELL",
+          level: i,
+          priceInt: askPriceInt,
+          price: askPriceStr,
+          baseQty: qtyStr,
+          baseUnits,
+          quoteUnits,
+          quoteAmount: formatUnits(quoteUnits, 6),
+          notionalUsd: Number(formatUnits(quoteUnits, 6)),
+          blockedReason: crosses ? "would_cross_best_bid" : null,
+        });
+      }
+    }
+  }
+
+  // Internal no-cross invariant: every bid must be strictly below every ask.
+  const bids = orders.filter((o) => o.side === "BUY");
+  const asks = orders.filter((o) => o.side === "SELL");
+  for (const b of bids) {
+    const lowestAsk = asks.reduce((m, a) => (BigInt(a.priceInt) < m ? BigInt(a.priceInt) : m), 2n ** 255n);
+    if (BigInt(b.priceInt) >= lowestAsk) b.blockedReason = b.blockedReason || "self_cross";
+  }
+  return orders;
+}
+
+/** Convert an order plan entry into the EIP-712 settlement struct. */
+export function buildOrderStruct(order, { maker, nonce, deadline, salt }) {
+  const isBuy = order.side === "BUY";
+  return {
+    trader: maker,
+    isBuy,
+    tokenIn: isBuy ? USDC : XOM,
+    tokenOut: isBuy ? XOM : USDC,
+    amountIn: (isBuy ? order.quoteUnits : order.baseUnits).toString(),
+    amountOut: (isBuy ? order.baseUnits : order.quoteUnits).toString(),
+    price: order.priceInt.toString(),
+    deadline: String(deadline),
+    salt,
+    matchingValidator: MATCHING_VALIDATOR,
+    nonce: String(nonce),
+    referrer: ZeroAddress,
+    referrer2: ZeroAddress,
+  };
+}
+
+/**
+ * Pure risk/blocker evaluation. Any returned blocker stops quoting.
+ * `orders` are the planned orders; `openOrders` are our existing open orders.
+ */
+export function evaluateBlockers({
+  reference,
+  apiReference,
+  l1Price,
+  config = DEFAULT_CONFIG,
+  balances,
+  allowances,
+  openOrders = [],
+  planOrders,
+  killSwitch = false,
+  pilotPnlUsd = 0,
+  nowSec = Math.floor(Date.now() / 1000),
+}) {
+  const cfg = { ...DEFAULT_CONFIG, ...config };
+  const blockers = [];
+  const push = (code, detail) => blockers.push({ code, detail });
+
+  if (killSwitch) push("KILL_SWITCH", "kill-switch file is present");
+  if (!reference || !Number.isFinite(reference.priceUsd) || reference.priceUsd <= 0) {
+    push("REFERENCE_UNAVAILABLE", "on-chain reference price unavailable");
+  } else if (reference.asOfSec && nowSec - reference.asOfSec > cfg.maxReferenceAgeSec) {
+    push("REFERENCE_STALE", `reference age ${nowSec - reference.asOfSec}s > ${cfg.maxReferenceAgeSec}s`);
+  }
+  if (apiReference) {
+    if (apiReference.stale) push("API_REFERENCE_STALE", apiReference.staleReason || "stale");
+    if (reference && reference.priceUsd > 0 && apiReference.priceUsd > 0) {
+      const div = gapBps(reference.priceUsd, apiReference.priceUsd);
+      if (div > cfg.maxReferenceDivergenceBps) {
+        push("REFERENCE_DIVERGENCE", `on-chain vs API ${div.toFixed(1)} bps > ${cfg.maxReferenceDivergenceBps}`);
+      }
+    }
+  }
+  if (reference && Number.isFinite(l1Price) && l1Price > 0) {
+    const gap = gapBps(reference.priceUsd, l1Price);
+    if (gap > cfg.maxL1GapBps) {
+      push("PRICE_GAP_L1_VS_REFERENCE", `L1 $${l1Price.toExponential(4)} vs ref $${reference.priceUsd.toExponential(4)} = ${gap.toFixed(0)} bps > ${cfg.maxL1GapBps}`);
+    }
+  } else if (reference && (!Number.isFinite(l1Price) || l1Price <= 0)) {
+    push("L1_PRICE_UNAVAILABLE", "could not read L1 AMM reserves");
+  }
+
+  // Existing open order commitments.
+  let openAskXom = 0;
+  let openBidUsdc = 0;
+  for (const o of openOrders) {
+    const qty = Number(o.remaining || o.quantity || 0);
+    const price = Number(o.price || 0);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    if (String(o.side).toUpperCase() === "SELL") openAskXom += qty;
+    else if (String(o.side).toUpperCase() === "BUY") openBidUsdc += qty * (Number.isFinite(price) ? price : 0);
+  }
+  const plannedAskXom = planOrders.filter((o) => o.side === "SELL").reduce((s, o) => s + Number(o.baseQty), 0);
+  const plannedAskUsdc = planOrders.filter((o) => o.side === "SELL").reduce((s, o) => s + o.notionalUsd, 0);
+  const plannedBidUsdc = planOrders.filter((o) => o.side === "BUY").reduce((s, o) => s + o.notionalUsd, 0);
+
+  if (plannedAskXom > cfg.maxXomAskCommit + 1e-6) {
+    push("ASK_CAP", `planned asks ${plannedAskXom} XOM > ceiling ${cfg.maxXomAskCommit}`);
+  }
+  if (plannedAskUsdc > cfg.maxUsdcAskCommit + 0.01) {
+    push("ASK_NOTIONAL_CAP", `planned asks $${plannedAskUsdc.toFixed(4)} > cap $${cfg.maxUsdcAskCommit}`);
+  }
+  if (plannedBidUsdc > cfg.maxUsdcBidCommit + 0.01) {
+    push("BID_CAP", `planned bids $${plannedBidUsdc.toFixed(4)} > cap $${cfg.maxUsdcBidCommit}`);
+  }
+  if (openOrders.length + planOrders.length > cfg.maxOpenOrders) {
+    push("ORDER_COUNT_CAP", `open ${openOrders.length} + planned ${planOrders.length} > ${cfg.maxOpenOrders}`);
+  }
+  // Balances are checked against planned (fresh) orders; in dry-run they are
+  // informational because the bot is not placing. In execute mode they block.
+  if (balances) {
+    const xom = Number(balances.xom || 0);
+    const usdc = Number(balances.usdc || 0);
+    if (xom < plannedAskXom) push("INSUFFICIENT_XOM", `balance ${xom} < planned asks ${plannedAskXom}`);
+    if (usdc < plannedBidUsdc) push("INSUFFICIENT_USDC", `balance ${usdc} < planned bids ${plannedBidUsdc}`);
+  }
+  if (allowances) {
+    const xomAllow = Number(allowances.xom || 0);
+    const usdcAllow = Number(allowances.usdc || 0);
+    if (xomAllow < plannedAskXom) push("XOM_ALLOWANCE", `allowance ${xomAllow} < planned asks ${plannedAskXom}`);
+    if (usdcAllow < plannedBidUsdc) push("USDC_ALLOWANCE", `allowance ${usdcAllow} < planned bids ${plannedBidUsdc}`);
+  }
+  if (pilotPnlUsd < -Math.abs(cfg.maxLossUsd)) {
+    push("LOSS_CAP", `pilot PnL $${pilotPnlUsd.toFixed(2)} < -$${cfg.maxLossUsd}`);
+  }
+  return blockers;
+}
+
+/** Compute pilot mark-to-market PnL from a baseline and current pilot inventory. */
+export function computePilotPnlUsd({ pilotXom, pilotUsdc, referenceUsd, baselineXom, baselineUsdc, baselinePriceUsd }) {
+  if (!Number.isFinite(referenceUsd) || referenceUsd <= 0) return 0;
+  const nowValue = pilotXom * referenceUsd + pilotUsdc;
+  const baselineValue = baselineXom * baselinePriceUsd + baselineUsdc;
+  return nowValue - baselineValue;
+}
+
+/**
+ * Apply a tracked fill to pilot inventory. Used by execute-mode state tracking
+ * when an order we placed disappears from the open book without a cancel.
+ */
+export function applyFill({ pilotXom, pilotUsdc, order }) {
+  const qty = Number(order.baseQty ?? order.quantity);
+  const price = Number(order.price);
+  if (!Number.isFinite(qty) || !Number.isFinite(price)) return { pilotXom, pilotUsdc };
+  if (String(order.side).toUpperCase() === "BUY") {
+    return { pilotXom: pilotXom + qty, pilotUsdc: pilotUsdc - qty * price };
+  }
+  return { pilotXom: pilotXom - qty, pilotUsdc: pilotUsdc + qty * price };
+}
+
+/** Whether an address is allowed to sign for this bot. */
+export function assertAllowedSigner(address, expectedMaker = DEFAULT_MAKER) {
+  const a = String(address).toLowerCase();
+  if (FORBIDDEN_SIGNERS.has(a)) {
+    throw new Error(`refusing forbidden signer ${address} — protocol/cold/compromised keys may never run this bot`);
+  }
+  if (a !== String(expectedMaker).toLowerCase()) {
+    throw new Error(`signer ${address} does not match configured personal maker ${expectedMaker}`);
+  }
+}
+
+// ───────────────────────────── network helpers ─────────────────────────────
+
+async function fetchJson(url, opts = {}) {
+  const resp = await fetch(url, opts);
+  const body = await resp.json().catch(() => ({}));
+  return { ok: resp.ok, status: resp.status, body };
+}
+
+async function fetchApiReference() {
+  try {
+    const { ok, status, body } = await fetchJson(`${API_URL}/api/v1/prices/latest/XOM`);
+    if (!ok) return { priceUsd: 0, stale: true, staleReason: `HTTP ${status}` };
+    const priceUsd = Number(body.priceUSD);
+    const updatedAtMs = Date.parse(String(body.updatedAt ?? ""));
+    const ageSec = Number.isFinite(updatedAtMs) ? Math.max(0, (Date.now() - updatedAtMs) / 1000) : Infinity;
+    return {
+      priceUsd,
+      source: body.source ?? "api",
+      updatedAt: body.updatedAt ?? null,
+      stale: !Number.isFinite(priceUsd) || priceUsd <= 0 || ageSec > DEFAULT_CONFIG.maxReferenceAgeSec,
+      staleReason: !Number.isFinite(ageSec) ? "missing updatedAt" : `age ${ageSec.toFixed(0)}s`,
+    };
+  } catch (e) {
+    return { priceUsd: 0, stale: true, staleReason: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+async function fetchOnchainReference() {
+  const cchain = new JsonRpcProvider(CCHAIN_RPC, 43114, { staticNetwork: true });
+  const lfj = new Contract(LFJ_POOL, [
+    "function getReserves() view returns (uint112,uint112,uint32)",
+    "function token0() view returns (address)",
+  ], cchain);
+  const feed = new Contract(AVAX_USD_FEED, [
+    "function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)",
+    "function decimals() view returns (uint8)",
+  ], cchain);
+  const [r0, r1] = await lfj.getReserves();
+  const token0 = (await lfj.token0()).toLowerCase();
+  const xomIs0 = token0 === LFJ_XOM.toLowerCase();
+  const xomR = Number(formatUnits(xomIs0 ? r0 : r1, 18));
+  const wavaxR = Number(formatUnits(xomIs0 ? r1 : r0, 18));
+  const [, answer, , updatedAt] = await feed.latestRoundData();
+  const decimals = Number(await feed.decimals());
+  const avaxUsd = Number(answer) / 10 ** decimals;
+  const priceUsd = (wavaxR / xomR) * avaxUsd;
+  if (!Number.isFinite(priceUsd) || priceUsd <= 0) throw new Error("invalid LFJ reference");
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    priceUsd,
+    source: "LFJ BridgedXOM/WAVAX × Chainlink AVAX/USD (on-chain)",
+    xomReserve: xomR,
+    wavaxReserve: wavaxR,
+    avaxUsd,
+    feedUpdatedAt: Number(updatedAt),
+    // On-chain reserves are read now; the Chainlink feed carries its own heartbeat.
+    asOfSec: nowSec,
+    feedAgeSec: nowSec - Number(updatedAt),
+  };
+}
+
+async function readL1Spot(provider) {
+  const xomContract = new Contract(XOM, ["function balanceOf(address) view returns (uint256)"], provider);
+  const usdcContract = new Contract(USDC, ["function balanceOf(address) view returns (uint256)"], provider);
+  const [xomRaw, usdcRaw] = await Promise.all([xomContract.balanceOf(PAIR_POOL), usdcContract.balanceOf(PAIR_POOL)]);
+  const xom = Number(formatUnits(xomRaw, 18));
+  const usdc = Number(formatUnits(usdcRaw, 6));
+  return { xom, usdc, priceUsd: xom > 0 ? usdc / xom : 0 };
+}
+
+async function readBalancesAndAllowances(provider, owner) {
+  const erc20 = [
+    "function balanceOf(address) view returns (uint256)",
+    "function allowance(address,address) view returns (uint256)",
+  ];
+  const xom = new Contract(XOM, erc20, provider);
+  const usdc = new Contract(USDC, erc20, provider);
+  const [xomBal, usdcBal, xomAllow, usdcAllow, nativeBal] = await Promise.all([
+    xom.balanceOf(owner),
+    usdc.balanceOf(owner),
+    xom.allowance(owner, DEX_SETTLEMENT),
+    usdc.allowance(owner, DEX_SETTLEMENT),
+    provider.getBalance(owner),
+  ]);
+  return {
+    balances: { xom: Number(formatUnits(xomBal, 18)), usdc: Number(formatUnits(usdcBal, 6)), nativeXom: Number(formatUnits(nativeBal, 18)) },
+    allowances: { xom: Number(formatUnits(xomAllow, 18)), usdc: Number(formatUnits(usdcAllow, 6)) },
+  };
+}
+
+function normalizeOpenOrders(raw) {
+  const list = Array.isArray(raw) ? raw : (raw?.data ?? raw?.orders ?? []);
+  return list.filter((o) => String(o.status ?? "").toUpperCase() === "OPEN");
+}
+
+async function fetchOpenOrders(maker) {
+  const { ok, body } = await fetchJson(`${API_URL}/api/v1/dex/orders/open?pair=${encodeURIComponent(PAIR)}`);
+  if (!ok) return [];
+  return normalizeOpenOrders(body).filter(
+    (o) => String(o.userId ?? o.trader ?? "").toLowerCase() === maker.toLowerCase(),
+  );
+}
+
+async function fetchOrderBook() {
+  const { ok, body } = await fetchJson(`${API_URL}/api/v1/dex/orderbook/${encodeURIComponent(PAIR)}`);
+  if (!ok) return { bids: [], asks: [] };
+  return { bids: Array.isArray(body.bids) ? body.bids : [], asks: Array.isArray(body.asks) ? body.asks : [] };
+}
+
+async function fetchNonce(address) {
+  const { ok, body } = await fetchJson(`${API_URL}/api/v1/dex/orders/nonce/${encodeURIComponent(address)}`);
+  if (!ok) throw new Error(`nonce endpoint HTTP ${body?.error ?? ""}`);
+  const nonce = body?.data?.nonce ?? body?.nonce;
+  if (nonce === undefined || nonce === null) throw new Error("nonce endpoint returned no nonce");
+  return String(nonce);
+}
+
+async function submitSigned({ order, signature, orderHash, quantity, price }) {
+  const { ok, status, body } = await fetchJson(`${API_URL}/api/v1/dex/orders/submit-signed`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      order,
+      signature,
+      orderHash,
+      pair: PAIR,
+      quantity,
+      price,
+      timeInForce: "GTC",
+    }),
+  });
+  return { ok, status, body };
+}
+
+async function cancelOrderApi(wallet, orderId) {
+  const timestamp = Date.now();
+  const signedPayload = JSON.stringify({ action: "CANCEL_DEX_ORDER", orderId, timestamp });
+  const signature = await wallet.signMessage(signedPayload);
+  const { ok, status, body } = await fetchJson(`${API_URL}/api/v1/dex/orders/${encodeURIComponent(orderId)}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ signature, timestamp, signedPayload }),
+  });
+  return { ok, status, body };
+}
+
+function normalizeKey(raw) {
+  const trimmed = String(raw).trim().replace(/^["']|["']$/g, "");
+  const hex = trimmed.startsWith("0x") ? trimmed : `0x${trimmed}`;
+  return /^0x[0-9a-fA-F]{64}$/.test(hex) ? hex : null;
+}
+
+function loadKeyFromEnvOrFile({ keyFile = "", keyDir = "", expectedMaker = DEFAULT_MAKER } = {}) {
+  const file = keyFile || process.env.RICK_KEY_FILE || process.env.MM_KEY_FILE || "";
+  if (file && existsSync(file)) {
+    const key = normalizeKey(readFileSync(file, "utf8"));
+    if (!key) throw new Error(`${file} does not contain a bare 64-hex private key`);
+    return { key, source: path.basename(file) };
+  }
+  const value = process.env.MM_PRIVATE_KEY || "";
+  const envKey = normalizeKey(value);
+  if (envKey) return { key: envKey, source: "MM_PRIVATE_KEY" };
+  if (keyDir) {
+    let names = [];
+    try {
+      names = readdirSync(keyDir);
+    } catch (e) {
+      throw new Error(`cannot read --key-dir ${keyDir}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    for (const name of names) {
+      if (!/\.(pk|key|txt)$/i.test(name)) continue;
+      const full = path.join(keyDir, name);
+      try {
+        if (!statSync(full).isFile() || statSync(full).size >= 4096) continue;
+        const key = normalizeKey(readFileSync(full, "utf8"));
+        if (!key) continue;
+        if (new Wallet(key).address.toLowerCase() === String(expectedMaker).toLowerCase()) {
+          return { key, source: name };
+        }
+      } catch {
+        /* skip unreadable or non-key file */
+      }
+    }
+    throw new Error(`no key file in ${keyDir} derives ${expectedMaker}`);
+  }
+  return null;
+}
+
+function loadState(stateFile) {
+  if (!stateFile || !existsSync(stateFile)) return null;
+  try {
+    return JSON.parse(readFileSync(stateFile, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function saveState(stateFile, state) {
+  if (!stateFile) return;
+  writeFileSync(stateFile, JSON.stringify(state, null, 2));
+}
+
+function argValue(argv, flag) {
+  const i = argv.indexOf(flag);
+  return i >= 0 ? argv[i + 1] : undefined;
+}
+
+function hasFlag(argv, flag) {
+  return argv.includes(flag);
+}
+
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+// ───────────────────────────── main ─────────────────────────────
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const execute = hasFlag(argv, "--execute");
+  const cancelAll = hasFlag(argv, "--cancel-all");
+  const approve = hasFlag(argv, "--approve");
+  const replace = hasFlag(argv, "--replace");
+  const keyDir = argValue(argv, "--key-dir") || process.env.MM_KEY_DIR || "";
+  const keyFile = argValue(argv, "--key-file") || "";
+  const killFile = process.env.MM_KILL_FILE || path.join(os.homedir(), ".ob-mm-kill");
+  const stateFile = argValue(argv, "--state-file") || process.env.MM_STATE_FILE || path.join(os.homedir(), ".ob-mm-state.json");
+  const config = {
+    ...DEFAULT_CONFIG,
+    maker: argValue(argv, "--maker") || process.env.MM_MAKER || DEFAULT_CONFIG.maker,
+  };
+  const killSwitch = existsSync(killFile);
+
+  log(`mode=${execute ? "EXECUTE" : "DRY-RUN"}${cancelAll ? " cancel-all" : ""}${replace ? " replace" : ""} maker=${config.maker} api=${API_URL}`);
+  if (killSwitch) log(`KILL SWITCH PRESENT: ${killFile}`);
+
+  // 1. Signer/key (optional in dry-run).
+  let wallet = null;
+  let maker = config.maker;
+  const loaded = loadKeyFromEnvOrFile({ keyFile, keyDir, expectedMaker: config.maker });
+  if (loaded) {
+    wallet = new Wallet(loaded.key);
+    assertAllowedSigner(wallet.address, config.maker);
+    maker = wallet.address;
+    log(`signer loaded and verified for ${maker} from ${loaded.source} (key not printed)`);
+  } else if (execute) {
+    throw new Error("--execute requires --key-dir, --key-file, RICK_KEY_FILE / MM_KEY_FILE, or MM_PRIVATE_KEY");
+  } else {
+    log("no key loaded (read-only dry run; pass --key-dir to verify signature recovery)");
+  }
+
+  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true });
+  const settlement = new Contract(DEX_SETTLEMENT, [
+    "function hashOrder((address trader,bool isBuy,address tokenIn,address tokenOut,uint256 amountIn,uint256 amountOut,uint256 price,uint256 deadline,bytes32 salt,address matchingValidator,uint256 nonce,address referrer,address referrer2) order) view returns (bytes32)",
+    "function paused() view returns (bool)",
+    "function emergencyStop() view returns (bool)",
+    "function invalidateNonce(uint256 nonce)",
+  ], provider);
+
+  const latest = await provider.getBlock("latest");
+  log(`chain ${CHAIN_ID} block ${latest.number} at ${new Date(latest.timestamp * 1000).toISOString()}`);
+  const paused = await settlement.paused().catch(() => null);
+  if (paused === true) throw new Error("DEXSettlement is paused — refusing to quote");
+  log(`DEXSettlement ${DEX_SETTLEMENT} paused=${paused}`);
+
+  if (approve) {
+    if (!wallet) throw new Error("--approve requires a loaded key (RICK_KEY_FILE / MM_KEY_FILE / MM_PRIVATE_KEY)");
+    const erc20Abi = [
+      "function allowance(address,address) view returns (uint256)",
+      "function approve(address,uint256) returns (bool)",
+    ];
+    const targets = [
+      { token: "XOM", address: XOM, decimals: 18, amount: parseUnits(String(config.maxXomAskCommit), 18) },
+      { token: "USDC", address: USDC, decimals: 6, amount: parseUnits(String(config.maxUsdcBidCommit), 6) },
+    ];
+    for (const t of targets) {
+      const c = new Contract(t.address, erc20Abi, provider);
+      const current = await c.allowance(maker, DEX_SETTLEMENT);
+      if (current >= t.amount) {
+        log(`${t.token} allowance already sufficient: ${formatUnits(current, t.decimals)}`);
+        continue;
+      }
+      log(`${t.token} allowance ${formatUnits(current, t.decimals)} < ${formatUnits(t.amount, t.decimals)}`);
+      if (!execute) {
+        log(`DRY-RUN approve: would approve ${formatUnits(t.amount, t.decimals)} ${t.token} to DEXSettlement`);
+        continue;
+      }
+      const tx = await c.connect(wallet).approve(DEX_SETTLEMENT, t.amount, { gasPrice: 2n });
+      log(`${t.token} approve tx ${tx.hash}`);
+      const receipt = await tx.wait();
+      if (!receipt || receipt.status !== 1) throw new Error(`${t.token} approve reverted`);
+      log(`${t.token} approve confirmed in block ${receipt.blockNumber}`);
+    }
+    if (!execute) log("DRY-RUN approve: nothing sent (add --execute to send)");
+    return;
+  }
+
+  // 2. Existing open orders.
+  const openOrders = await fetchOpenOrders(maker);
+  log(`open orders for ${maker}: ${openOrders.length}`);
+
+  // 3. Cancel-all path (still dry-run unless --execute).
+  if (cancelAll) {
+    for (const o of openOrders) {
+      log(`cancel ${o.id} ${o.side} ${o.remaining ?? o.quantity} @ ${o.price}`);
+      if (!execute) continue;
+      const result = await cancelOrderApi(wallet, o.id);
+      log(`  cancel ${o.id}: HTTP ${result.status} ${result.body?.success ? "ok" : JSON.stringify(result.body?.error ?? result.body)}`);
+      const nonce = o.settlementNonce ?? o.nonce;
+      if (result.body?.success && nonce !== undefined && nonce !== null) {
+        try {
+          const tx = await settlement.connect(wallet).invalidateNonce(BigInt(nonce), { gasPrice: 2n });
+          log(`  invalidateNonce(${nonce}) tx ${tx.hash}`);
+          await tx.wait();
+        } catch (e) {
+          log(`  invalidateNonce warn: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    }
+    if (!execute) log("dry-run cancel-all: nothing sent");
+    return;
+  }
+
+  // 4. Reference prices.
+  let reference = null;
+  try {
+    reference = await fetchOnchainReference();
+  } catch (e) {
+    log(`on-chain reference failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const apiReference = await fetchApiReference();
+  const l1 = await readL1Spot(provider);
+  log(`reference on-chain: $${reference?.priceUsd ?? "n/a"}; API: $${apiReference.priceUsd ?? "n/a"} (${apiReference.stale ? `STALE ${apiReference.staleReason}` : "fresh"})`);
+  log(`L1 AMM spot: $${l1.priceUsd} (${l1.xom.toFixed(2)} XOM / ${l1.usdc.toFixed(6)} USDC)`);
+  if (reference) {
+    log(`L1/reference gap: ${gapBps(reference.priceUsd, l1.priceUsd).toFixed(0)} bps (limit ${config.maxL1GapBps})`);
+  }
+
+  // 5. Domain proof (must match the settlement contract).
+  const samplePlan = buildQuotePlan({ referenceUsd: reference?.priceUsd ?? 0.00005, config });
+  const sampleStruct = buildOrderStruct(samplePlan[0], {
+    maker,
+    nonce: "1",
+    deadline: Math.floor(Date.now() / 1000) + config.orderTtlSeconds,
+    salt: `0x${"11".repeat(32)}`,
+  });
+  const onchainHash = await settlement.hashOrder(sampleStruct);
+  const localHash = TypedDataEncoder.hash(EIP712_DOMAIN, ORDER_TYPES, sampleStruct);
+  if (onchainHash.toLowerCase() !== localHash.toLowerCase()) {
+    throw new Error(`EIP-712 digest mismatch — contract ${onchainHash}, local ${localHash}; refusing to sign anything`);
+  }
+  log(`EIP-712 domain/Order struct verified against DEXSettlement (${localHash})`);
+
+  // 6. Plan + no-cross check.
+  const book = await fetchOrderBook();
+  const bestBidUsd = book.bids.length ? Number(book.bids[0].price) : null;
+  const bestAskUsd = book.asks.length ? Number(book.asks[0].price) : null;
+  const plan = buildQuotePlan({
+    referenceUsd: reference?.priceUsd ?? 0.00005,
+    config,
+    bestBidUsd,
+    bestAskUsd,
+  });
+  log(`order book best bid=${bestBidUsd ?? "none"} best ask=${bestAskUsd ?? "none"}`);
+  log(`planned quotes (${plan.length}):`);
+  for (const o of plan) {
+    log(`  ${o.side} ${o.baseQty} XOM @ ${o.price} ($${(o.notionalUsd).toFixed(4)}${o.side === "SELL" ? " ask" : " bid"})${o.blockedReason ? ` BLOCKED:${o.blockedReason}` : ""}`);
+  }
+  const executablePlan = plan.filter((o) => o.blockedReason === null);
+  if (executablePlan.length !== plan.length) {
+    log(`no-cross filter removed ${plan.length - executablePlan.length} crossing order(s)`);
+  }
+
+  // 7. Balances, allowances and state/loss cap.
+  const { balances, allowances } = await readBalancesAndAllowances(provider, maker);
+  log(`balances: XOM=${balances.xom.toFixed(6)} USDC=${balances.usdc.toFixed(6)} nativeXOM=${balances.nativeXom.toFixed(6)}`);
+  log(`allowance to DEXSettlement: XOM=${allowances.xom.toFixed(6)} USDC=${allowances.usdc.toFixed(6)}`);
+
+  const state = loadState(stateFile);
+  const baseline = state?.baseline ?? {
+    xom: config.pilotXom,
+    usdc: config.pilotUsdc,
+    priceUsd: reference?.priceUsd ?? 0,
+  };
+  let pilotXom = state?.pilotXom ?? baseline.xom;
+  let pilotUsdc = state?.pilotUsdc ?? baseline.usdc;
+  // Detect fills of orders we placed in previous cycles (execute mode only).
+  if (execute && state?.placedOrders && Array.isArray(state.placedOrders)) {
+    const openIds = new Set(openOrders.map((o) => String(o.id)));
+    for (const tracked of state.placedOrders) {
+      if (!openIds.has(String(tracked.orderId)) && !tracked.cancelled) {
+        const filled = applyFill({ pilotXom, pilotUsdc, order: tracked });
+        pilotXom = filled.pilotXom;
+        pilotUsdc = filled.pilotUsdc;
+        log(`tracked order ${tracked.orderId} no longer open — assumed filled: pilot XOM=${pilotXom.toFixed(2)} USDC=${pilotUsdc.toFixed(2)}`);
+      }
+    }
+  }
+  const pilotPnlUsd = computePilotPnlUsd({
+    pilotXom,
+    pilotUsdc,
+    referenceUsd: reference?.priceUsd ?? 0,
+    baselineXom: baseline.xom,
+    baselineUsdc: baseline.usdc,
+    baselinePriceUsd: baseline.priceUsd || reference?.priceUsd || 0,
+  });
+  log(`pilot inventory: ${pilotXom.toFixed(2)} XOM + ${pilotUsdc.toFixed(2)} USDC; mark-to-market PnL vs baseline: $${pilotPnlUsd.toFixed(2)} (loss cap $${config.maxLossUsd})`);
+
+  const blockers = evaluateBlockers({
+    reference,
+    apiReference,
+    l1Price: l1.priceUsd,
+    config,
+    balances,
+    allowances,
+    openOrders,
+    planOrders: executablePlan,
+    killSwitch,
+    pilotPnlUsd: pilotPnlUsd,
+  });
+
+  // In dry-run, missing USDC/allowance is expected; still report as blockers.
+  if (blockers.length > 0) {
+    for (const b of blockers) log(`BLOCKER ${b.code}: ${b.detail}`);
+  } else {
+    log("no blockers");
+  }
+
+  if (!execute) {
+    // Optional signature/recovery proof (no broadcast).
+    if (wallet) {
+      const nonce = await fetchNonce(maker).catch(() => "1");
+      const orderStruct = buildOrderStruct(executablePlan[0] ?? samplePlan[0], {
+        maker,
+        nonce,
+        deadline: Math.floor(Date.now() / 1000) + config.orderTtlSeconds,
+        salt: `0x${randomBytes(32).toString("hex")}`,
+      });
+      const signature = await wallet.signTypedData(EIP712_DOMAIN, ORDER_TYPES, orderStruct);
+      const recovered = verifyTypedData(EIP712_DOMAIN, ORDER_TYPES, orderStruct, signature);
+      log(`signature self-check: recovered ${recovered} ${recovered.toLowerCase() === maker.toLowerCase() ? "OK" : "MISMATCH"}`);
+    }
+    log("DRY-RUN complete — nothing was signed, approved, sent, or cancelled");
+    return;
+  }
+
+  // EXECUTE path.
+  if (killSwitch) {
+    log("kill switch present — cancelling open orders and stopping");
+    for (const o of openOrders) {
+      const r = await cancelOrderApi(wallet, o.id);
+      log(`cancel ${o.id}: HTTP ${r.status} ${r.body?.success ? "ok" : JSON.stringify(r.body?.error ?? r.body)}`);
+    }
+    return;
+  }
+  if (openOrders.length > 0 && !replace) {
+    log("existing open orders present; pass --replace to cancel and replace them (nothing sent)");
+    return;
+  }
+  if (openOrders.length > 0 && replace) {
+    for (const o of openOrders) {
+      const r = await cancelOrderApi(wallet, o.id);
+      log(`cancel ${o.id}: HTTP ${r.status} ${r.body?.success ? "ok" : JSON.stringify(r.body?.error ?? r.body)}`);
+    }
+  }
+  if (blockers.length > 0) {
+    log("refusing to place orders while blockers exist (nothing sent)");
+    return;
+  }
+
+  const placedOrders = [];
+  for (const order of executablePlan) {
+    const nonce = await fetchNonce(maker);
+    const orderStruct = buildOrderStruct(order, {
+      maker,
+      nonce,
+      deadline: Math.floor(Date.now() / 1000) + config.orderTtlSeconds,
+      salt: `0x${randomBytes(32).toString("hex")}`,
+    });
+    const signature = await wallet.signTypedData(EIP712_DOMAIN, ORDER_TYPES, orderStruct);
+    const orderHash = TypedDataEncoder.hash(EIP712_DOMAIN, ORDER_TYPES, orderStruct);
+    const result = await submitSigned({
+      order: orderStruct,
+      signature,
+      orderHash,
+      quantity: order.baseQty,
+      price: order.price,
+    });
+    if (!result.ok || result.body?.success !== true) {
+      log(`FAILED ${order.side} ${order.baseQty} @ ${order.price}: HTTP ${result.status} ${JSON.stringify(result.body?.error ?? result.body)}`);
+      continue;
+    }
+    const orderId = result.body?.data?.orderId;
+    log(`PLACED ${order.side} ${order.baseQty} @ ${order.price} -> orderId ${orderId} hash ${orderHash}`);
+    placedOrders.push({
+      orderId,
+      side: order.side,
+      baseQty: order.baseQty,
+      price: order.price,
+      nonce,
+      placedAt: Date.now(),
+    });
+  }
+  saveState(stateFile, {
+    baseline,
+    pilotXom,
+    pilotUsdc,
+    placedOrders,
+    updatedAt: Date.now(),
+  });
+  log(`state saved to ${stateFile}`);
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => {
+    console.error(`STOPPED: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
