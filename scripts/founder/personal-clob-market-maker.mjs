@@ -497,7 +497,11 @@ async function fetchOpenOrders(maker) {
 async function fetchOrderBook() {
   const { ok, body } = await fetchJson(`${API_URL}/api/v1/dex/orderbook/${encodeURIComponent(PAIR)}`);
   if (!ok) return { bids: [], asks: [] };
-  return { bids: Array.isArray(body.bids) ? body.bids : [], asks: Array.isArray(body.asks) ? body.asks : [] };
+  // The encoded-slash route wraps its snapshot in `{ success, data }`;
+  // the unencoded route returns the levels at top level. Accept both so the
+  // bot's no-cross guard actually sees the live book.
+  const payload = body?.data ?? body;
+  return { bids: Array.isArray(payload?.bids) ? payload.bids : [], asks: Array.isArray(payload?.asks) ? payload.asks : [] };
 }
 
 async function fetchNonce(address) {
