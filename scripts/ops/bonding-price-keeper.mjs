@@ -2,15 +2,13 @@
 /**
  * OmniBondingV2 price keeper.
  *
- * Keeps fixedXomPrice tracking the canonical XOM/USD reference: the
- * 30-minute TWAP of the OmniCoin L1 XOM/USDC pair, served by
- * GET /api/v1/prices/latest/XOM. The keeper also reads the L1 pair spot
- * directly on chain and refuses to act when the two differ by more than
- * 500 bps.
+ * Keeps fixedXomPrice tracking the canonical XOM/USD reference served by
+ * GET /api/v1/prices/latest/XOM: the OmniBazaar CLOB XOM/USDC 30-minute
+ * trade TWAP, or the labelled LFJ BridgedXOM/WAVAX fallback while the CLOB
+ * has no settled trades in the window. Pool 6 is retired and is not read.
  *
  * Safety:
- *   - reference freshness ≤300 s and canonical source required;
- *   - L1 spot sanity within 500 bps of the canonical reference;
+ *   - reference freshness ≤300 s and an allowed canonical source required;
  *   - deadband: no tx while within 100 bps of reference;
  *   - contract-enforced cooldown (5 minutes) and max single move (10%);
  *     this script caps each step at 9.5% and walks toward the reference over
@@ -39,12 +37,11 @@ const RPC_URL = process.env.OMNICOIN_RPC_URL || "https://rpc.omnicoin.net";
 const CHAIN_ID = 88008;
 const REFERENCE_API_URL =
   process.env.BONDING_REFERENCE_API_URL || "https://api.omnibazaar.com";
-const XOM_USDC_PAIR_L1 = "0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5";
-const XOM_L1 = "0x1eE61487F08F715055358A1F020A86c9E571ED78";
-const USDC_L1 = "0x81f4072fCca24d373FFCB34c248995DFC6c1219C";
-const REQUIRE_SOURCE = "OmniCoin L1 XOM/USDC pair 30-minute TWAP";
+const CANONICAL_SOURCES = new Set([
+  "OmniBazaar CLOB XOM/USDC 30-minute trade TWAP",
+  "LFJ BridgedXOM/WAVAX pair, Avalanche C-Chain",
+]);
 const MAX_REFERENCE_AGE_SECONDS = 300;
-const MAX_SPOT_GAP_BPS = 500n;
 const FUTURE_CLOCK_SKEW_SECONDS = 60;
 const DEADBAND_BPS = 100n;
 const MAX_STEP_BPS = 950n; // below the contract's 10% limit
@@ -130,18 +127,6 @@ function parseArgs() {
   };
 }
 
-/** USD-per-XOM in 18-decimal wei from L1 pair reserves (XOM 18 dec, USDC 6 dec). */
-export function computeL1SpotPriceWei(xomReserveWei, usdcReserveWei) {
-  if (xomReserveWei <= 0n || usdcReserveWei <= 0n) return 0n;
-  return (usdcReserveWei * 10n ** 30n) / xomReserveWei;
-}
-
-export function spotGapBps(referenceWei, spotWei) {
-  if (referenceWei <= 0n || spotWei <= 0n) return 10n ** 6n;
-  const diff = referenceWei > spotWei ? referenceWei - spotWei : spotWei - referenceWei;
-  return (diff * 10_000n) / referenceWei;
-}
-
 /**
  * Validate the canonical reference API response.
  * Requires the canonical source, a fresh updatedAt (≤300 s old), and a
@@ -151,7 +136,7 @@ export function validateCanonicalReference(body, nowMs = Date.now()) {
   assert(body && typeof body === "object", "reference API returned no body");
   const source = typeof body.source === "string" ? body.source : "";
   assert(
-    source === REQUIRE_SOURCE || source.includes("OmniCoin L1 XOM/USDC pair 30-minute TWAP"),
+    CANONICAL_SOURCES.has(source),
     `unexpected reference source: ${JSON.stringify(source)}`,
   );
   const asOfMs = Date.parse(body.updatedAt);
@@ -179,39 +164,6 @@ async function readCanonicalReference(apiUrl, nowMs = Date.now()) {
   assert(resp.ok, `reference API HTTP ${resp.status}`);
   const body = await resp.json();
   return validateCanonicalReference(body, nowMs);
-}
-
-async function readL1SpotPriceWei(provider) {
-  const pair = new ethers.Contract(
-    XOM_USDC_PAIR_L1,
-    [
-      "function getReserves() view returns (uint112,uint112,uint32)",
-      "function token0() view returns (address)",
-      "function token1() view returns (address)",
-    ],
-    provider,
-  );
-  const [[r0, r1], token0, token1] = await Promise.all([
-    pair.getReserves(),
-    pair.token0(),
-    pair.token1(),
-  ]);
-  const t0 = token0.toLowerCase();
-  const t1 = token1.toLowerCase();
-  let xomReserveWei;
-  let usdcReserveWei;
-  if (t0 === XOM_L1.toLowerCase() && t1 === USDC_L1.toLowerCase()) {
-    xomReserveWei = BigInt(r0);
-    usdcReserveWei = BigInt(r1);
-  } else if (t1 === XOM_L1.toLowerCase() && t0 === USDC_L1.toLowerCase()) {
-    xomReserveWei = BigInt(r1);
-    usdcReserveWei = BigInt(r0);
-  } else {
-    throw new Error(`XOM/USDC pair token order mismatch (${t0}/${t1})`);
-  }
-  const spot = computeL1SpotPriceWei(xomReserveWei, usdcReserveWei);
-  assert(spot > 0n, "L1 XOM/USDC pair has an empty reserve");
-  return spot;
 }
 
 function loadKey(args) {
@@ -257,13 +209,7 @@ export async function main() {
     const ref = await readCanonicalReference(args.referenceApiUrl);
     reference = ref.priceWei;
     referenceSource = ref.source;
-    const spot = await readL1SpotPriceWei(provider);
-    const sanityBps = spotGapBps(reference, spot);
-    log(`canonical reference ${reference} source="${referenceSource}" L1 spot ${spot} gap ${sanityBps} bps`);
-    assert(
-      sanityBps <= MAX_SPOT_GAP_BPS,
-      `reference vs L1 spot gap ${sanityBps} bps exceeds ${MAX_SPOT_GAP_BPS} bps`,
-    );
+    log(`canonical reference ${reference} source="${referenceSource}"`);
   } catch (error) {
     log(`reference unavailable or rejected (${error.shortMessage || error.message || error}) — no action`);
     return;

@@ -69,7 +69,11 @@ export const L1_BLOCKCHAIN_ID =
 export const C_BLOCKCHAIN_ID =
   "0x0427d4b22a2a78bcddd456742caf91b56badbff985ee19aef14573e7343fd652";
 export const DEFAULT_MAKER = "0xEFc0015487b4fF046981bB427553496d14D0873A";
-export const CANONICAL_SOURCE = "OmniCoin L1 XOM/USDC pair 30-minute TWAP";
+export const CANONICAL_SOURCE =
+  "OmniBazaar CLOB XOM/USDC 30-minute trade TWAP";
+export const CANONICAL_FALLBACK_SOURCE =
+  "LFJ BridgedXOM/WAVAX pair, Avalanche C-Chain";
+export const CANONICAL_SOURCES = [CANONICAL_SOURCE, CANONICAL_FALLBACK_SOURCE];
 
 export const FORBIDDEN_SIGNERS = new Set([
   "0x021868f2e3d49c059ef52b539aaa933b437e0321", // compromised old deployer
@@ -232,7 +236,7 @@ async function readChainlinkAvaxUsd(cProvider, nowSec) {
 
 export function validateCanonicalReference(body, nowMs = Date.now(), maxAgeSec = 300) {
   if (!body || typeof body !== "object") throw new Error("reference API returned no body");
-  if (body.source !== CANONICAL_SOURCE) throw new Error(`unexpected reference source: ${body.source}`);
+  if (!CANONICAL_SOURCES.includes(body.source)) throw new Error(`unexpected reference source: ${body.source}`);
   const asOfMs = Date.parse(body.updatedAt);
   if (!Number.isFinite(asOfMs)) throw new Error("reference updatedAt invalid");
   const age = Math.floor(nowMs / 1000) - Math.floor(asOfMs / 1000);

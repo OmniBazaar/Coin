@@ -21,13 +21,12 @@
  *   - Max open orders: 6 (3 per side).
  *   - Loss cap: $25 (10% of the pilot's USDC side). Stop quoting and cancel
  *     when the pilot inventory's mark-to-market drawdown exceeds the cap.
- *   - Reference price: the canonical OmniCoin L1 XOM/USDC 30-minute TWAP
- *     from /api/v1/prices/latest/XOM. Source must match, priceWei positive,
- *     and updatedAt fresh.
+ *   - Reference price: the canonical OmniBazaar CLOB XOM/USDC 30-minute
+ *     trade TWAP (or the labelled LFJ fallback while the CLOB has no settled
+ *     trades) from /api/v1/prices/latest/XOM. Source must be in the allowed
+ *     list, priceWei positive, and updatedAt fresh.
  *   - Stale-reference stop: canonical reference older than 600s, wrong source,
- *     or invalid payload ⇒ stop and cancel.
- *   - Price-gap stop: L1 AMM spot vs canonical reference beyond 500 bps ⇒ stop
- *     and cancel.
+ *     or invalid payload ⇒ stop and cancel. Pool 6 is retired and not read.
  *   - No-cross check: submit-signed does NOT enforce maker-only (postOnly is
  *     not a field on that route), so the bot itself refuses any bid at/above
  *     the best ask, any ask at/below the best bid, or its own crossed book.
@@ -74,11 +73,17 @@ export const PAIR = "XOM/USDC";
 export const DEX_SETTLEMENT = "0x6d846F3AD935AeBd2f245a04228B030949B6e761";
 export const XOM = "0x1eE61487F08F715055358A1F020A86c9E571ED78";
 export const USDC = "0x81f4072fcca24d373ffcb34c248995dfc6c1219c";
-export const PAIR_POOL = "0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5";
 export const MATCHING_VALIDATOR = "0x0000000000000000000000000000000000000001";
 export const DEFAULT_MAKER = "0xEFc0015487b4fF046981bB427553496d14D0873A";
 
-export const CANONICAL_XOM_SOURCE = "OmniCoin L1 XOM/USDC pair 30-minute TWAP";
+export const CANONICAL_XOM_SOURCE =
+  "OmniBazaar CLOB XOM/USDC 30-minute trade TWAP";
+export const CANONICAL_XOM_FALLBACK_SOURCE =
+  "LFJ BridgedXOM/WAVAX pair, Avalanche C-Chain";
+export const CANONICAL_XOM_SOURCES = [
+  CANONICAL_XOM_SOURCE,
+  CANONICAL_XOM_FALLBACK_SOURCE,
+];
 
 export const EIP712_DOMAIN = {
   name: "OmniCoin DEX Settlement",
@@ -126,7 +131,6 @@ export const DEFAULT_CONFIG = {
   levelStepBps: 150, // next levels ±4.5%, ±6%
   orderTtlSeconds: 900,
   maxReferenceAgeSec: 600,
-  maxL1GapBps: 500,
   maxLossUsd: 25,
   minOrderXom: 1,
 };
@@ -268,7 +272,6 @@ export function buildOrderStruct(order, { maker, nonce, deadline, salt }) {
  */
 export function evaluateBlockers({
   reference,
-  l1Price,
   config = DEFAULT_CONFIG,
   balances,
   allowances,
@@ -287,7 +290,7 @@ export function evaluateBlockers({
   if (!reference || !Number.isFinite(reference.priceUsd) || reference.priceUsd <= 0) {
     push("REFERENCE_UNAVAILABLE", "canonical reference price unavailable");
   } else {
-    if (reference.source !== CANONICAL_XOM_SOURCE) {
+    if (!CANONICAL_XOM_SOURCES.includes(reference.source)) {
       push("REFERENCE_SOURCE", `unexpected reference source: ${reference.source ?? "missing"}`);
     }
     if (reference.stale) {
@@ -298,15 +301,6 @@ export function evaluateBlockers({
       push("REFERENCE_STALE", "reference timestamp is in the future");
     }
   }
-  if (reference && Number.isFinite(l1Price) && l1Price > 0) {
-    const gap = gapBps(reference.priceUsd, l1Price);
-    if (gap > cfg.maxL1GapBps) {
-      push("PRICE_GAP_L1_VS_REFERENCE", `L1 $${l1Price.toExponential(4)} vs ref $${reference.priceUsd.toExponential(4)} = ${gap.toFixed(0)} bps > ${cfg.maxL1GapBps}`);
-    }
-  } else if (reference && (!Number.isFinite(l1Price) || l1Price <= 0)) {
-    push("L1_PRICE_UNAVAILABLE", "could not read L1 AMM reserves");
-  }
-
   // Existing open order commitments. In --replace mode the existing orders
   // are cancelled before the planned quotes are placed, so they must not
   // consume the order-count or commitment caps.
@@ -414,7 +408,7 @@ async function fetchCanonicalReference() {
     }
     const reasons = [];
     if (!Number.isFinite(priceUsd) || priceUsd <= 0) reasons.push("priceUSD invalid");
-    if (source !== CANONICAL_XOM_SOURCE) reasons.push(`source mismatch: ${source || "missing"}`);
+    if (!CANONICAL_XOM_SOURCES.includes(source)) reasons.push(`source mismatch: ${source || "missing"}`);
     if (!Number.isFinite(ageSec)) reasons.push("missing updatedAt");
     else if (ageSec > DEFAULT_CONFIG.maxReferenceAgeSec) reasons.push(`age ${ageSec}s > ${DEFAULT_CONFIG.maxReferenceAgeSec}s`);
     else if (ageSec < -60) reasons.push("timestamp in future");
@@ -431,15 +425,6 @@ async function fetchCanonicalReference() {
   } catch (e) {
     return { priceUsd: 0, source: null, stale: true, staleReason: e instanceof Error ? e.message : String(e) };
   }
-}
-
-async function readL1Spot(provider) {
-  const xomContract = new Contract(XOM, ["function balanceOf(address) view returns (uint256)"], provider);
-  const usdcContract = new Contract(USDC, ["function balanceOf(address) view returns (uint256)"], provider);
-  const [xomRaw, usdcRaw] = await Promise.all([xomContract.balanceOf(PAIR_POOL), usdcContract.balanceOf(PAIR_POOL)]);
-  const xom = Number(formatUnits(xomRaw, 18));
-  const usdc = Number(formatUnits(usdcRaw, 6));
-  return { xom, usdc, priceUsd: xom > 0 ? usdc / xom : 0 };
 }
 
 async function readBalancesAndAllowances(provider, owner) {
@@ -695,14 +680,10 @@ async function main() {
     return;
   }
 
-  // 4. Reference price: canonical OmniCoin L1 XOM/USDC 30-minute TWAP.
+  // 4. Reference price: canonical CLOB trade TWAP (LFJ fallback accepted
+  // while the CLOB has no settled fills). Pool 6 is retired and not read.
   const reference = await fetchCanonicalReference();
-  const l1 = await readL1Spot(provider);
-  log(`reference canonical L1 TWAP: $${reference.priceUsd ?? "n/a"} source="${reference.source ?? "n/a"}" (${reference.stale ? `STALE ${reference.staleReason}` : "fresh"})`);
-  log(`L1 AMM spot: $${l1.priceUsd} (${l1.xom.toFixed(2)} XOM / ${l1.usdc.toFixed(6)} USDC)`);
-  if (reference) {
-    log(`L1/reference gap: ${gapBps(reference.priceUsd, l1.priceUsd).toFixed(0)} bps (limit ${config.maxL1GapBps})`);
-  }
+  log(`reference canonical CLOB TWAP: $${reference.priceUsd ?? "n/a"} source="${reference.source ?? "n/a"}" (${reference.stale ? `STALE ${reference.staleReason}` : "fresh"})`);
 
   // 5. Domain proof (must match the settlement contract).
   const samplePlan = buildQuotePlan({ referenceUsd: reference?.priceUsd ?? 0.00005, config });
@@ -776,7 +757,6 @@ async function main() {
 
   const blockers = evaluateBlockers({
     reference,
-    l1Price: l1.priceUsd,
     config,
     balances,
     allowances,

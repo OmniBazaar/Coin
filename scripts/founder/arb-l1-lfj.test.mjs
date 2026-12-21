@@ -76,13 +76,14 @@ test("gapBps and canonical reference validation", () => {
   assert.equal(gapBps(100, 101), 99.00990099009901);
   const now = 1_800_000_000_000;
   const good = {
-    source: "OmniCoin L1 XOM/USDC pair 30-minute TWAP",
+    source: "OmniBazaar CLOB XOM/USDC 30-minute trade TWAP",
     updatedAt: new Date(now - 30_000).toISOString(),
     priceUSD: 0.00005,
     priceWei: "50000000000000",
   };
   assert.equal(validateCanonicalReference(good, now).priceUsd, 0.00005);
-  assert.throws(() => validateCanonicalReference({ ...good, source: "LFJ" }, now));
+  assert.throws(() => validateCanonicalReference({ ...good, source: "OmniCoin L1 XOM/USDC pair 30-minute TWAP" }, now));
+  assert.equal(validateCanonicalReference({ ...good, source: "LFJ BridgedXOM/WAVAX pair, Avalanche C-Chain" }, now).priceUsd, 0.00005);
   assert.throws(() => validateCanonicalReference({ ...good, updatedAt: new Date(now - 301_000).toISOString() }, now));
   assert.throws(() => validateCanonicalReference({ ...good, priceWei: "0" }, now));
 });
