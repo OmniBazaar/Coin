@@ -21,10 +21,13 @@
  *   - Max open orders: 6 (3 per side).
  *   - Loss cap: $25 (10% of the pilot's USDC side). Stop quoting and cancel
  *     when the pilot inventory's mark-to-market drawdown exceeds the cap.
- *   - Stale-reference stop: reference older than 600s, or on-chain LFJ vs API
- *     divergence beyond 200 bps ⇒ stop and cancel.
- *   - Price-gap stop: L1 AMM spot vs reference beyond 500 bps ⇒ stop and
- *     cancel. This is why live quoting is blocked until the L1 pool is aligned.
+ *   - Reference price: the canonical OmniCoin L1 XOM/USDC 30-minute TWAP
+ *     from /api/v1/prices/latest/XOM. Source must match, priceWei positive,
+ *     and updatedAt fresh.
+ *   - Stale-reference stop: canonical reference older than 600s, wrong source,
+ *     or invalid payload ⇒ stop and cancel.
+ *   - Price-gap stop: L1 AMM spot vs canonical reference beyond 500 bps ⇒ stop
+ *     and cancel.
  *   - No-cross check: submit-signed does NOT enforce maker-only (postOnly is
  *     not a field on that route), so the bot itself refuses any bid at/above
  *     the best ask, any ask at/below the best bid, or its own crossed book.
@@ -75,10 +78,7 @@ export const PAIR_POOL = "0xc2aab143574099d7420A7a4cE4dc6c91a2a0fDf5";
 export const MATCHING_VALIDATOR = "0x0000000000000000000000000000000000000001";
 export const DEFAULT_MAKER = "0xEFc0015487b4fF046981bB427553496d14D0873A";
 
-export const LFJ_POOL = "0x4c41EE1327b5c3A00e313eBAa1DC22fC045F96DE";
-export const LFJ_XOM = "0xAF72f6caF76775DaEAbAf5C82Ce05D97359C8Fa1";
-export const AVAX_USD_FEED = "0x0A77230d17318075983913bC2145DB16C7366156";
-export const CCHAIN_RPC = process.env.AVAX_RPC_URL || "https://api.avax.network/ext/bc/C/rpc";
+export const CANONICAL_XOM_SOURCE = "OmniCoin L1 XOM/USDC pair 30-minute TWAP";
 
 export const EIP712_DOMAIN = {
   name: "OmniCoin DEX Settlement",
@@ -126,7 +126,6 @@ export const DEFAULT_CONFIG = {
   levelStepBps: 150, // next levels ±4.5%, ±6%
   orderTtlSeconds: 900,
   maxReferenceAgeSec: 600,
-  maxReferenceDivergenceBps: 200,
   maxL1GapBps: 500,
   maxLossUsd: 25,
   minOrderXom: 1,
@@ -269,7 +268,6 @@ export function buildOrderStruct(order, { maker, nonce, deadline, salt }) {
  */
 export function evaluateBlockers({
   reference,
-  apiReference,
   l1Price,
   config = DEFAULT_CONFIG,
   balances,
@@ -287,17 +285,17 @@ export function evaluateBlockers({
 
   if (killSwitch) push("KILL_SWITCH", "kill-switch file is present");
   if (!reference || !Number.isFinite(reference.priceUsd) || reference.priceUsd <= 0) {
-    push("REFERENCE_UNAVAILABLE", "on-chain reference price unavailable");
-  } else if (reference.asOfSec && nowSec - reference.asOfSec > cfg.maxReferenceAgeSec) {
-    push("REFERENCE_STALE", `reference age ${nowSec - reference.asOfSec}s > ${cfg.maxReferenceAgeSec}s`);
-  }
-  if (apiReference) {
-    if (apiReference.stale) push("API_REFERENCE_STALE", apiReference.staleReason || "stale");
-    if (reference && reference.priceUsd > 0 && apiReference.priceUsd > 0) {
-      const div = gapBps(reference.priceUsd, apiReference.priceUsd);
-      if (div > cfg.maxReferenceDivergenceBps) {
-        push("REFERENCE_DIVERGENCE", `on-chain vs API ${div.toFixed(1)} bps > ${cfg.maxReferenceDivergenceBps}`);
-      }
+    push("REFERENCE_UNAVAILABLE", "canonical reference price unavailable");
+  } else {
+    if (reference.source !== CANONICAL_XOM_SOURCE) {
+      push("REFERENCE_SOURCE", `unexpected reference source: ${reference.source ?? "missing"}`);
+    }
+    if (reference.stale) {
+      push("REFERENCE_STALE", reference.staleReason || "canonical reference stale");
+    } else if (reference.asOfSec && nowSec - reference.asOfSec > cfg.maxReferenceAgeSec) {
+      push("REFERENCE_STALE", `reference age ${nowSec - reference.asOfSec}s > ${cfg.maxReferenceAgeSec}s`);
+    } else if (reference.asOfSec && reference.asOfSec - nowSec > 60) {
+      push("REFERENCE_STALE", "reference timestamp is in the future");
     }
   }
   if (reference && Number.isFinite(l1Price) && l1Price > 0) {
@@ -399,57 +397,40 @@ async function fetchJson(url, opts = {}) {
   return { ok: resp.ok, status: resp.status, body };
 }
 
-async function fetchApiReference() {
+async function fetchCanonicalReference() {
   try {
     const { ok, status, body } = await fetchJson(`${API_URL}/api/v1/prices/latest/XOM`);
-    if (!ok) return { priceUsd: 0, stale: true, staleReason: `HTTP ${status}` };
+    if (!ok) return { priceUsd: 0, source: null, stale: true, staleReason: `HTTP ${status}` };
+    const source = String(body.source ?? "");
     const priceUsd = Number(body.priceUSD);
     const updatedAtMs = Date.parse(String(body.updatedAt ?? ""));
-    const ageSec = Number.isFinite(updatedAtMs) ? Math.max(0, (Date.now() - updatedAtMs) / 1000) : Infinity;
+    const nowMs = Date.now();
+    const ageSec = Number.isFinite(updatedAtMs) ? Math.floor((nowMs - updatedAtMs) / 1000) : Infinity;
+    let priceWeiOk = false;
+    try {
+      priceWeiOk = BigInt(String(body.priceWei ?? "")) > 0n;
+    } catch {
+      priceWeiOk = false;
+    }
+    const reasons = [];
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) reasons.push("priceUSD invalid");
+    if (source !== CANONICAL_XOM_SOURCE) reasons.push(`source mismatch: ${source || "missing"}`);
+    if (!Number.isFinite(ageSec)) reasons.push("missing updatedAt");
+    else if (ageSec > DEFAULT_CONFIG.maxReferenceAgeSec) reasons.push(`age ${ageSec}s > ${DEFAULT_CONFIG.maxReferenceAgeSec}s`);
+    else if (ageSec < -60) reasons.push("timestamp in future");
+    if (!priceWeiOk) reasons.push("priceWei invalid");
     return {
       priceUsd,
-      source: body.source ?? "api",
+      source,
       updatedAt: body.updatedAt ?? null,
-      stale: !Number.isFinite(priceUsd) || priceUsd <= 0 || ageSec > DEFAULT_CONFIG.maxReferenceAgeSec,
-      staleReason: !Number.isFinite(ageSec) ? "missing updatedAt" : `age ${ageSec.toFixed(0)}s`,
+      asOfSec: Number.isFinite(updatedAtMs) ? Math.floor(updatedAtMs / 1000) : 0,
+      ageSec,
+      stale: reasons.length > 0,
+      staleReason: reasons.join("; "),
     };
   } catch (e) {
-    return { priceUsd: 0, stale: true, staleReason: e instanceof Error ? e.message : String(e) };
+    return { priceUsd: 0, source: null, stale: true, staleReason: e instanceof Error ? e.message : String(e) };
   }
-}
-
-async function fetchOnchainReference() {
-  const cchain = new JsonRpcProvider(CCHAIN_RPC, 43114, { staticNetwork: true });
-  const lfj = new Contract(LFJ_POOL, [
-    "function getReserves() view returns (uint112,uint112,uint32)",
-    "function token0() view returns (address)",
-  ], cchain);
-  const feed = new Contract(AVAX_USD_FEED, [
-    "function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)",
-    "function decimals() view returns (uint8)",
-  ], cchain);
-  const [r0, r1] = await lfj.getReserves();
-  const token0 = (await lfj.token0()).toLowerCase();
-  const xomIs0 = token0 === LFJ_XOM.toLowerCase();
-  const xomR = Number(formatUnits(xomIs0 ? r0 : r1, 18));
-  const wavaxR = Number(formatUnits(xomIs0 ? r1 : r0, 18));
-  const [, answer, , updatedAt] = await feed.latestRoundData();
-  const decimals = Number(await feed.decimals());
-  const avaxUsd = Number(answer) / 10 ** decimals;
-  const priceUsd = (wavaxR / xomR) * avaxUsd;
-  if (!Number.isFinite(priceUsd) || priceUsd <= 0) throw new Error("invalid LFJ reference");
-  const nowSec = Math.floor(Date.now() / 1000);
-  return {
-    priceUsd,
-    source: "LFJ BridgedXOM/WAVAX × Chainlink AVAX/USD (on-chain)",
-    xomReserve: xomR,
-    wavaxReserve: wavaxR,
-    avaxUsd,
-    feedUpdatedAt: Number(updatedAt),
-    // On-chain reserves are read now; the Chainlink feed carries its own heartbeat.
-    asOfSec: nowSec,
-    feedAgeSec: nowSec - Number(updatedAt),
-  };
 }
 
 async function readL1Spot(provider) {
@@ -714,16 +695,10 @@ async function main() {
     return;
   }
 
-  // 4. Reference prices.
-  let reference = null;
-  try {
-    reference = await fetchOnchainReference();
-  } catch (e) {
-    log(`on-chain reference failed: ${e instanceof Error ? e.message : String(e)}`);
-  }
-  const apiReference = await fetchApiReference();
+  // 4. Reference price: canonical OmniCoin L1 XOM/USDC 30-minute TWAP.
+  const reference = await fetchCanonicalReference();
   const l1 = await readL1Spot(provider);
-  log(`reference on-chain: $${reference?.priceUsd ?? "n/a"}; API: $${apiReference.priceUsd ?? "n/a"} (${apiReference.stale ? `STALE ${apiReference.staleReason}` : "fresh"})`);
+  log(`reference canonical L1 TWAP: $${reference.priceUsd ?? "n/a"} source="${reference.source ?? "n/a"}" (${reference.stale ? `STALE ${reference.staleReason}` : "fresh"})`);
   log(`L1 AMM spot: $${l1.priceUsd} (${l1.xom.toFixed(2)} XOM / ${l1.usdc.toFixed(6)} USDC)`);
   if (reference) {
     log(`L1/reference gap: ${gapBps(reference.priceUsd, l1.priceUsd).toFixed(0)} bps (limit ${config.maxL1GapBps})`);
@@ -801,7 +776,6 @@ async function main() {
 
   const blockers = evaluateBlockers({
     reference,
-    apiReference,
     l1Price: l1.priceUsd,
     config,
     balances,

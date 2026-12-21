@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseUnits } from "ethers";
 import {
+  CANONICAL_XOM_SOURCE,
   DEFAULT_CONFIG,
   DEFAULT_MAKER,
   USDC,
@@ -103,8 +104,7 @@ test("evaluateBlockers passes clean preconditions and stops on every safety gate
   const plan = buildQuotePlan({ referenceUsd: REF });
   const nowSec = 1_800_000_000;
   const clean = {
-    reference: { priceUsd: REF, asOfSec: nowSec - 10 },
-    apiReference: { priceUsd: REF, stale: false },
+    reference: { priceUsd: REF, asOfSec: nowSec - 10, source: CANONICAL_XOM_SOURCE },
     l1Price: REF * 1.001,
     config: DEFAULT_CONFIG,
     balances: { xom: 10_000_000, usdc: 300 },
@@ -120,9 +120,10 @@ test("evaluateBlockers passes clean preconditions and stops on every safety gate
   const codes = (patch) =>
     evaluateBlockers({ ...clean, ...patch, config: { ...DEFAULT_CONFIG, ...(patch.config ?? {}) } }).map((b) => b.code);
   assert.ok(codes({ killSwitch: true }).includes("KILL_SWITCH"));
-  assert.ok(codes({ reference: { priceUsd: REF, asOfSec: nowSec - 9999 } }).includes("REFERENCE_STALE"));
-  assert.ok(codes({ apiReference: { priceUsd: REF, stale: true, staleReason: "old" } }).includes("API_REFERENCE_STALE"));
-  assert.ok(codes({ reference: { priceUsd: REF, asOfSec: nowSec - 5 }, apiReference: { priceUsd: REF * 1.05, stale: false } }).includes("REFERENCE_DIVERGENCE"));
+  assert.ok(codes({ reference: { priceUsd: REF, asOfSec: nowSec - 9999, source: CANONICAL_XOM_SOURCE } }).includes("REFERENCE_STALE"));
+  assert.ok(codes({ reference: { priceUsd: REF, asOfSec: nowSec - 10, source: CANONICAL_XOM_SOURCE, stale: true, staleReason: "old" } }).includes("REFERENCE_STALE"));
+  assert.ok(codes({ reference: { priceUsd: REF, asOfSec: nowSec - 10, source: "LFJ BridgedXOM/WAVAX" } }).includes("REFERENCE_SOURCE"));
+  assert.ok(codes({ reference: { priceUsd: REF, asOfSec: nowSec + 600, source: CANONICAL_XOM_SOURCE } }).includes("REFERENCE_STALE"));
   assert.ok(codes({ l1Price: REF * 0.5 }).includes("PRICE_GAP_L1_VS_REFERENCE"));
   assert.ok(codes({ balances: { xom: 0, usdc: 0 } }).includes("INSUFFICIENT_XOM"));
   assert.ok(codes({ balances: { xom: 10_000_000, usdc: 0 } }).includes("INSUFFICIENT_USDC"));
