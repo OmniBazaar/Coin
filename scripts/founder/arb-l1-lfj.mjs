@@ -41,6 +41,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 
 export const L1_CHAIN_ID = 88008;
@@ -672,7 +673,7 @@ async function main() {
   log(`cycle complete realized $${realizedPnlUsd.toFixed(4)}; cumulative $${state.cumulativePnlUsd.toFixed(4)} trades=${state.trades}`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main().catch((e) => {
     console.error(`[arb-l1-lfj] FAIL ${e.shortMessage || e.message || e}`);
