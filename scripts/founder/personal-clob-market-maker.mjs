@@ -216,8 +216,14 @@ export function buildQuotePlan({
       const rawQty = Math.floor((bidUsdcPerLevel / bidPriceNum) * 1e6) / 1e6;
       const qtyStr = rawQty.toFixed(6);
       const baseUnits = parseUnits(qtyStr, 18);
-      // Quote USDC units from exact integer price: base(18) * (priceInt/1e8) -> USDC(6)
-      const quoteUnits = (baseUnits * bidPriceInt) / 10n ** 20n;
+      // Quote USDC units from exact integer price: base(18) * (priceInt/1e8) -> USDC(6).
+      // Round UP for a BUY (maker pays USDC): the signed amountIn/amountOut
+      // ratio must not sit below the displayed bid price, or a taker selling
+      // at that displayed price cannot satisfy DEXSettlement's maker-rate
+      // proportionality check in integer units. Rounding up stays <= budget
+      // because baseQty = floor(budget / price * 1e6) / 1e6.
+      const quoteUnits =
+        (baseUnits * bidPriceInt + 10n ** 20n - 1n) / 10n ** 20n;
       const crosses = bestAskUsd !== null && Number.isFinite(bestAskUsd) && bidPriceNum >= bestAskUsd;
       if (baseUnits > 0n && quoteUnits > 0n) {
         orders.push({

@@ -109,11 +109,16 @@ test("order struct uses L1 tokens, 1e8 price, and exact amounts", () => {
   assert.equal(sSell.tokenOut, USDC);
   assert.equal(sSell.amountIn, sell.baseUnits.toString());
   assert.equal(sSell.amountOut, sell.quoteUnits.toString());
-  // Reconstructing quote units from the signed base*price stays within 1 USDC unit.
-  const recomputed = (sell.baseUnits * sell.priceInt) / 10n ** 20n;
-  assert.equal(recomputed, sell.quoteUnits);
-  const buyRecomputed = (buy.baseUnits * buy.priceInt) / 10n ** 20n;
-  assert.equal(buyRecomputed, buy.quoteUnits);
+  // SELL ask rounds its quote leg DOWN (effective ask <= displayed price);
+  // BUY bid rounds its quote leg UP (effective bid >= displayed price) so
+  // integer settlement proportionality can satisfy both signed orders.
+  const sellFloor = (sell.baseUnits * sell.priceInt) / 10n ** 20n;
+  assert.equal(sell.quoteUnits, sellFloor);
+  const buyCeil =
+    (buy.baseUnits * buy.priceInt + 10n ** 20n - 1n) / 10n ** 20n;
+  assert.equal(buy.quoteUnits, buyCeil);
+  assert.ok(buy.quoteUnits >= (buy.baseUnits * buy.priceInt) / 10n ** 20n);
+  assert.ok(sell.quoteUnits <= (sell.baseUnits * sell.priceInt) / 10n ** 20n);
 });
 
 test("evaluateBlockers passes clean preconditions and stops on every safety gate", () => {
