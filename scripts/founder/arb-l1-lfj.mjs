@@ -246,7 +246,7 @@ export function validateCanonicalReference(body, nowMs = Date.now(), maxAgeSec =
   if (!(priceUsd > 0)) throw new Error("reference priceUSD <= 0");
   const priceWei = BigInt(body.priceWei);
   if (priceWei <= 0n) throw new Error("reference priceWei <= 0");
-  return { priceUsd, priceWei, ageSeconds: age };
+  return { priceUsd, priceWei, ageSeconds: age, source: body.source };
 }
 
 async function readCanonicalReference(apiUrl = CANONICAL_API_URL) {
@@ -528,7 +528,7 @@ async function main() {
   if (lfjSpotUsd) {
     log(`LFJ pair spot $${lfjSpotUsd.toExponential(6)} gap ${gapBps(l1PriceUsd, lfjSpotUsd).toFixed(1)} bps`);
   }
-  log(`reference $${reference?.priceUsd?.toExponential(6) ?? "n/a"} (age ${reference?.ageSeconds ?? "n/a"}s source=${CANONICAL_SOURCE})`);
+  log(`reference $${reference?.priceUsd?.toExponential(6) ?? "n/a"} (age ${reference?.ageSeconds ?? "n/a"}s source=${reference?.source ?? "n/a"})`);
   log(`AVAX/USD $${avaxUsd} (age ${avaxInfo?.ageSeconds ?? "n/a"}s) feeBps=${feeBps.toString()} paused=${paused} poolStatus=${poolStatus}`);
   for (const q of quotes) {
     log(`${q.direction}: start $${q.startUsd.toFixed(4)} → end $${q.rawEndUsd.toFixed(4)} gross $${q.grossProfitUsd.toFixed(4)} gas $${q.gasCostUsd.toFixed(4)} buffer $${q.bufferUsd.toFixed(4)} NET $${q.netProfitUsd.toFixed(4)}`);
