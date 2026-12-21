@@ -92,3 +92,7 @@ bin/
 # Separate Safe v1.4.1 build (hardhat.safe.config.js)
 cache-safe/
 artifacts-safe/
+
+# Python bytecode (local tool cache)
+__pycache__/
+*.pyc
