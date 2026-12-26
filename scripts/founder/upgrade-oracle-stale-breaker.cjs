@@ -287,16 +287,26 @@ async function main() {
     const signer = new ethers.Wallet(found.key, provider);
     const balance = await provider.getBalance(signer.address);
     console.log(`signer balance   : ${ethers.formatEther(balance)} XOM`);
+    // Estimate the creation gas from the live chain. A fixed 3,000,000 limit was
+    // too low: the 2026-12-26 broadcast used exactly 3,000,000 gas and reverted
+    // (tx 0x9197b67e…1a8a, block 4106003); eth_estimateGas returns ~3,132,460.
+    let estimate;
+    try {
+      estimate = await provider.estimateGas({ from: signer.address, data: artifact.bytecode });
+    } catch (e) {
+      fail(`deployment gas estimate failed: ${e.shortMessage || e.message}`);
+    }
+    const gasLimit = (estimate * 125n) / 100n + 50_000n;
+    console.log(`estimated deploy gas  : ${estimate.toString()} (gasLimit ${gasLimit.toString()}, gas price ${GAS_PRICE} wei)`);
     if (!broadcast) {
       const feeData = await provider.getFeeData().catch(() => null);
-      console.log(`estimated deploy gas  : 2,000,000 (gas price override ${GAS_PRICE} wei)`);
       console.log(`fee data available    : ${feeData ? "yes" : "no"}`);
       console.log("\nDry run complete — re-run with --broadcast to deploy the implementation.");
       return;
     }
     const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, signer);
     const contract = await factory.deploy({
-      gasLimit: 3_000_000n,
+      gasLimit,
       maxFeePerGas: GAS_PRICE,
       maxPriorityFeePerGas: 1n,
     });
