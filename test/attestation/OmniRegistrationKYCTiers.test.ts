@@ -670,6 +670,26 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
             // user2 has no Tier 4 attestation.
             expect(await kycTiers.hasKycTier4(user2.address)).to.equal(false);
         });
+
+        it('adminUnregister clears the Tier-4 canonical head', async function () {
+            const { timestamp, nonce, deadline, sig } = await buildTier4Sig(
+                user1.address, 't4-unreg',
+            );
+            await kycTiers.connect(admin).submitThirdPartyKYCFor(
+                user1.address, provider1.address,
+                ethers.ZeroHash, timestamp, nonce, deadline, sig,
+            );
+            const thirdPartyT = await kycTiers.THIRD_PARTY_KYC_TYPEHASH();
+            expect(await kycTiers.currentCanonical(user1.address, thirdPartyT))
+                .to.not.equal(ethers.ZeroHash);
+
+            await registration.connect(owner).adminUnregister(user1.address);
+
+            expect(await kycTiers.currentCanonical(user1.address, thirdPartyT))
+                .to.equal(ethers.ZeroHash);
+            expect(await kycTiers.canonicalPayloadHash(user1.address, thirdPartyT))
+                .to.equal(ethers.ZeroHash);
+        });
     });
 
     describe('KYC Provider Management', function () {
@@ -709,6 +729,159 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
             await expect(
                 kycTiers.connect(otherAccount).removeKYCProvider(provider1.address),
             ).to.be.reverted;
+        });
+    });
+
+    // ═════════════════════════════════════════════════════════════════
+    //      Canonical-head cleanup on unregister / Tier-3 reset
+    // ═════════════════════════════════════════════════════════════════
+
+    describe('canonical chain-head cleanup', function () {
+        it('adminUnregister clears all Tier-2/3/4 canonical heads so same-subject re-attestation with supersedes=0 works', async function () {
+            const typehashes = [
+                await kycTiers.ID_VERIFICATION_TYPEHASH(),
+                await kycTiers.ADDRESS_VERIFICATION_TYPEHASH(),
+                await kycTiers.SELFIE_VERIFICATION_TYPEHASH(),
+                await kycTiers.PERSONA_VERIFICATION_TYPEHASH(),
+                await kycTiers.ACCREDITED_INVESTOR_TYPEHASH(),
+                await kycTiers.AML_CLEARANCE_TYPEHASH(),
+            ];
+
+            // Build full Tier-2 + Tier-3 + accredited chain heads for user1.
+            await tier2Complete(user1.address);
+            await tier3Complete(user1.address);
+            const tsAccred = await time.latest();
+            await kycTiers.connect(admin).submitAccreditedInvestorCertificationFor(
+                user1.address, 1, true,
+                ethers.ZeroHash, tsAccred, generateNonce('accred-before-unreg'),
+                tsAccred + 3600, MOCK_SIG,
+            );
+            for (const th of typehashes) {
+                expect(await kycTiers.currentCanonical(user1.address, th))
+                    .to.not.equal(ethers.ZeroHash);
+                expect(await kycTiers.canonicalPayloadHash(user1.address, th))
+                    .to.not.equal(ethers.ZeroHash);
+            }
+
+            await registration.connect(owner).adminUnregister(user1.address);
+
+            for (const th of typehashes) {
+                expect(await kycTiers.currentCanonical(user1.address, th))
+                    .to.equal(ethers.ZeroHash);
+                expect(await kycTiers.canonicalPayloadHash(user1.address, th))
+                    .to.equal(ethers.ZeroHash);
+            }
+
+            // Same address re-registers and re-attests Tier 2 with supersedes=0.
+            await registerAndTier1(user1);
+            const ts2 = await time.latest();
+            await kycTiers.connect(admin).submitIDVerificationFor(
+                user1.address, h(`passport:${user1.address}`), 'US',
+                ethers.ZeroHash, ts2, generateNonce('id-after-unreg'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            await kycTiers.connect(admin).submitAddressVerificationFor(
+                user1.address, h(`address:${user1.address}`), 'US',
+                keccak256(toUtf8Bytes('utility_bill')),
+                ethers.ZeroHash, ts2, generateNonce('addr-after-unreg'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            await kycTiers.connect(admin).submitSelfieVerificationFor(
+                user1.address, h(`selfie:${user1.address}`), 95,
+                ethers.ZeroHash, ts2, generateNonce('selfie-after-unreg'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            expect(await kycTiers.hasKycTier2(user1.address)).to.equal(true);
+
+            // Persona / AML re-attest with supersedes=0 after the cleared heads.
+            await kycTiers.connect(admin).submitPersonaVerificationFor(
+                user1.address, h(`persona:${user1.address}`),
+                ethers.ZeroHash, ts2, generateNonce('persona-after-unreg'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            await kycTiers.connect(admin).submitAMLClearance(
+                user1.address, true,
+                ethers.ZeroHash, ts2, generateNonce('aml-after-unreg'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            expect(await kycTiers.hasKycTier3(user1.address)).to.equal(true);
+        });
+
+        it('resetKycTier3 clears Persona/AML canonical heads while preserving Tier-2 and accredited canonical state', async function () {
+            await tier2Complete(user1.address);
+            await tier3Complete(user1.address);
+            const tsAccred = await time.latest();
+            await kycTiers.connect(admin).submitAccreditedInvestorCertificationFor(
+                user1.address, 1, true,
+                ethers.ZeroHash, tsAccred, generateNonce('accred-before-reset'),
+                tsAccred + 3600, MOCK_SIG,
+            );
+
+            const idT = await kycTiers.ID_VERIFICATION_TYPEHASH();
+            const addrT = await kycTiers.ADDRESS_VERIFICATION_TYPEHASH();
+            const selfieT = await kycTiers.SELFIE_VERIFICATION_TYPEHASH();
+            const personaT = await kycTiers.PERSONA_VERIFICATION_TYPEHASH();
+            const accredT = await kycTiers.ACCREDITED_INVESTOR_TYPEHASH();
+            const amlT = await kycTiers.AML_CLEARANCE_TYPEHASH();
+
+            const preserved = {
+                id: await kycTiers.currentCanonical(user1.address, idT),
+                addr: await kycTiers.currentCanonical(user1.address, addrT),
+                selfie: await kycTiers.currentCanonical(user1.address, selfieT),
+                accred: await kycTiers.currentCanonical(user1.address, accredT),
+                idPayload: await kycTiers.canonicalPayloadHash(user1.address, idT),
+                accredPayload: await kycTiers.canonicalPayloadHash(user1.address, accredT),
+            };
+            expect(await kycTiers.currentCanonical(user1.address, personaT))
+                .to.not.equal(ethers.ZeroHash);
+            expect(await kycTiers.currentCanonical(user1.address, amlT))
+                .to.not.equal(ethers.ZeroHash);
+
+            await registration.connect(owner).resetKycTier3(user1.address);
+
+            // Tier-3 Base state downgraded to 2.
+            expect(Number(await registration.getUserKYCTier(user1.address))).to.equal(2);
+
+            // Tier-3/4 canonical heads are cleared.
+            expect(await kycTiers.currentCanonical(user1.address, personaT))
+                .to.equal(ethers.ZeroHash);
+            expect(await kycTiers.canonicalPayloadHash(user1.address, personaT))
+                .to.equal(ethers.ZeroHash);
+            expect(await kycTiers.currentCanonical(user1.address, amlT))
+                .to.equal(ethers.ZeroHash);
+            expect(await kycTiers.canonicalPayloadHash(user1.address, amlT))
+                .to.equal(ethers.ZeroHash);
+
+            // Tier-2 + accredited state and their canonical heads remain intact.
+            expect(await kycTiers.currentCanonical(user1.address, idT))
+                .to.equal(preserved.id);
+            expect(await kycTiers.currentCanonical(user1.address, addrT))
+                .to.equal(preserved.addr);
+            expect(await kycTiers.currentCanonical(user1.address, selfieT))
+                .to.equal(preserved.selfie);
+            expect(await kycTiers.currentCanonical(user1.address, accredT))
+                .to.equal(preserved.accred);
+            expect(await kycTiers.canonicalPayloadHash(user1.address, idT))
+                .to.equal(preserved.idPayload);
+            expect(await kycTiers.canonicalPayloadHash(user1.address, accredT))
+                .to.equal(preserved.accredPayload);
+            expect(await kycTiers.kycTier2CompletedAt(user1.address)).to.be.greaterThan(0);
+            expect(await kycTiers.isAccreditedInvestor(user1.address)).to.equal(true);
+            expect(await kycTiers.accreditedInvestorCriteria(user1.address)).to.equal(1);
+
+            // Sanctioned subject can re-attest Tier 3 with supersedes=0 after reset.
+            const ts2 = await time.latest();
+            await kycTiers.connect(admin).submitPersonaVerificationFor(
+                user1.address, h('persona:after-reset'),
+                ethers.ZeroHash, ts2, generateNonce('persona-after-reset'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            await kycTiers.connect(admin).submitAMLClearance(
+                user1.address, true,
+                ethers.ZeroHash, ts2, generateNonce('aml-after-reset'),
+                ts2 + 3600, MOCK_SIG,
+            );
+            expect(await kycTiers.hasKycTier3(user1.address)).to.equal(true);
         });
     });
 

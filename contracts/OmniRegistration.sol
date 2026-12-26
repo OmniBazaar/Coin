@@ -2552,12 +2552,11 @@ contract OmniRegistration is
         // live on OmniRegistrationKYCTiers. Without a cross-contract reset
         // the sanctions-flagged user keeps `hasKycTier3` == true on KYCTiers
         // and stays eligible for validator gates, predictions, RWA buy, etc.
-        // Cross-call so KYCTiers's local copy is also wiped. Falls back to
-        // the local-only reset path if the binding hasn't been set yet
-        // (cutover staging) so the function never bricks during deploy.
+        // Cross-call the Tier-3-only sweep so Tier-2 and accredited-investor
+        // state remain intact per this function's documented semantics.
         address kt = kycTiersContract;
         if (kt != address(0)) {
-            IOmniRegistrationKYCTiersSweep(kt).purgeUserState(user);
+            IOmniRegistrationKYCTiersSweep(kt).purgeTier3State(user);
         }
 
         // Downgrade Registration.kycTier — single source of truth read by

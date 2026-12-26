@@ -770,7 +770,7 @@ describe('OmniRegistration', function () {
                 );
             });
 
-            // Investigated but intentionally NOT carried forward post-split:
+            // Investigated but intentionally retired post-split:
             //   * `reject expired proof` — gateway owns deadline checks.
             //   * `reject reused nonce` — gateway owns the nonce map.
             //   * `reject invalid signature` — gateway owns recovery +
@@ -778,25 +778,10 @@ describe('OmniRegistration', function () {
             //   * `reject if trusted verification key not set` — legacy
             //     path retired (`LegacyTrustedKeyRetired`), gateway is the
             //     single trust surface.
-            it.skip('expired proof / reused nonce / invalid signature / unset key — owned by gateway', function () {
-                // Covered in OmniAttestationGateway tests.
-            });
+            //   * `phone hash already used` — covered above with mocked gateway.
+            // Live assertions for these gateway-owned cases live in
+            // test/attestation/OmniAttestationGateway.test.ts.
         });
-
-        describe('submitPhoneVerification — gateway-owned cases (skipped, covered in gateway suite)', function () {
-            it.skip('reject expired proof — owned by OmniAttestationGateway', function () { /* moved */ });
-            it.skip('reject reused nonce — owned by OmniAttestationGateway', function () { /* moved */ });
-            it.skip('reject invalid signature — owned by OmniAttestationGateway', function () { /* moved */ });
-            it.skip('reject if trusted verification key not set — path retired (LegacyTrustedKeyRetired)', function () { /* moved */ });
-            it.skip('phone hash already used (legacy variant) — covered above with mocked gateway', function () { /* moved */ });
-        });
-
-        /* ZOMBIE BLOCK — preserved purely so the closing `}` brace
-         * pairing in the original 3000-line file stays balanced
-         * during the migration. Body is reduced to a no-op describe
-         * that nests one no-op `it.skip` so the surrounding parser
-         * doesn't trip on the empty function body. */
-        describe.skip('zombie-block — original legacy phone tests (deleted post-split)', function () { /* body deleted: referenced removed verificationKey + createPhoneVerificationSignature helpers; gateway-owned cases are skip-stubbed above */ });
 
         describe('submitSocialVerification', function () {
             it('should verify social with valid signature', async function () {
@@ -896,11 +881,9 @@ describe('OmniRegistration', function () {
                     .withArgs(user1.address, socialHashVal, platform, ts);
             });
 
-            // See gateway suite for: expired-proof, reused-nonce, invalid-
-            // signature — all owned by OmniAttestationGateway post-split.
-            it.skip('reject expired proof — owned by OmniAttestationGateway', function () { /* moved */ });
-            it.skip('reject reused nonce — owned by OmniAttestationGateway', function () { /* moved */ });
-            it.skip('reject invalid signature — owned by OmniAttestationGateway', function () { /* moved */ });
+            // Expired-proof, reused-nonce, and invalid-signature assertions
+            // are owned by OmniAttestationGateway post-split and covered in
+            // test/attestation/OmniAttestationGateway.test.ts.
         });
 
 

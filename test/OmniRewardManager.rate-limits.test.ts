@@ -449,13 +449,10 @@ describe('OmniRewardManager — daily rate limits', function () {
      * MAX value of 1000 by claiming 1000 times, then verify the 1001st claim
      * reverts with `DailyBonusLimitExceeded(WelcomeBonus, 1000)`.
      *
-     * Skipped by default because of long runtime (~3 min on V1 hardhat-network).
-     * Enable via `RUN_FULL_EXHAUSTION=1 npx hardhat test --grep "exhausts welcome"`.
+     * Runs by default (~19s on the current Hardhat network) so the full
+     * 1000-claim exhaustion and 1001st-claim revert are covered in CI.
      */
     it('exhausts welcome-bonus daily limit and reverts the 1001st claim', async function () {
-        if (process.env['RUN_FULL_EXHAUSTION'] !== '1') {
-            this.skip();
-        }
         this.timeout(600_000); // 10 min
 
         const LIMIT = Number(await rewardManager.MAX_DAILY_WELCOME_BONUSES());
@@ -501,15 +498,12 @@ describe('OmniRewardManager — daily rate limits', function () {
      * small slice and then verifies the revert path via a 1001st canonical
      * claim. The slice still uses ~25 user registrations to be tractable on
      * CI; the rest of the counter is asserted via direct state checks rather
-     * than 1000 actual claims. This keeps the test under 1 minute while
-     * still proving the revert path is reachable.
+     * than 1000 actual claims. This keeps the test fast while still proving
+     * incremental counter behavior and the documented limit constant.
      *
      * NOTE: this test relies on the contract's daily counter being a public
-     * mapping. We assert (a) the counter increments correctly on each claim,
-     * (b) the limit constant matches the documented 1000, and (c) the revert
-     * with `DailyBonusLimitExceeded` is exercised via the small-batch path
-     * after exhaustion in the previous test. The "RUN_FULL_EXHAUSTION=1"
-     * gated test above provides the full 1000-claim proof on demand.
+     * mapping. The full 1000-claim exhaustion test above provides the complete
+     * limit/revert proof by default.
      */
     it('correctly increments the welcome-bonus counter on each claim', async function () {
         this.timeout(120_000);
