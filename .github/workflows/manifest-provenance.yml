@@ -30,6 +30,7 @@ on:
       - "deployments/**"
       - "scripts/lib/provenance.cjs"
       - "scripts/check-manifest-provenance.cjs"
+      - "scripts/check-proxy-implementations.cjs"
       - "scripts/deploy-escrowv2.cjs"
       - "scripts/finish-escrowv2.cjs"
       - "scripts/deploy-arbitration-panel.cjs"
@@ -40,6 +41,7 @@ on:
       - "deployments/**"
       - "scripts/lib/provenance.cjs"
       - "scripts/check-manifest-provenance.cjs"
+      - "scripts/check-proxy-implementations.cjs"
       - "scripts/deploy-escrowv2.cjs"
       - "scripts/finish-escrowv2.cjs"
       - "scripts/deploy-arbitration-panel.cjs"
@@ -81,3 +83,6 @@ jobs:
           ')
           echo "manifests: $manifests"
           node scripts/check-manifest-provenance.cjs $manifests
+
+      - name: Check every proxy implementation matches its manifest
+        run: node scripts/check-proxy-implementations.cjs deployments/mainnet.json
