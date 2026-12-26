@@ -523,13 +523,18 @@ describe('StableSwapPool', function () {
             expect(await coin1.balanceOf(feeVault.address)).to.equal(v1Before);
         });
 
-        it('one-sided add charges a fee and mints less than the no-fee case', async function () {
+        it('one-sided add charges a fee and mints less than the minimum-fee case', async function () {
             const add = ethers.parseEther('10000');
 
-            // No-fee baseline: temporarily zero the trading fee, measure mint.
-            await pool.connect(owner).setTradingFee(0n);
+            // Contract enforces MIN_FEE_BPS = 2; zero fee is rejected (FeeTooLow).
+            await expect(
+                pool.connect(owner).setTradingFee(0n),
+            ).to.be.revertedWithCustomError(pool, 'FeeTooLow');
+
+            // Minimum-fee baseline: lower the trading fee, measure mint.
+            await pool.connect(owner).setTradingFee(2n);
             await coin0.connect(user1).approve(await pool.getAddress(), add);
-            const mintNoFee = await pool
+            const mintLowFee = await pool
                 .connect(user1)
                 .addLiquidity.staticCall(add, 0, 0);
 
@@ -546,8 +551,8 @@ describe('StableSwapPool', function () {
             expect(
                 (await coin0.balanceOf(feeVault.address)) - v0Before,
             ).to.be.gt(0n);
-            // Fewer LP minted than the fee-free add of the same deposit.
-            expect(mintWithFee).to.be.lt(mintNoFee);
+            // Fewer LP minted than the minimum-fee add of the same deposit.
+            expect(mintWithFee).to.be.lt(mintLowFee);
         });
 
         it('single-coin withdraw charges only the imbalance fee (30% to vault)', async function () {

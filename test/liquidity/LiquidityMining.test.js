@@ -711,6 +711,7 @@ describe("LiquidityMining", function () {
   describe("emergencyWithdraw", function () {
     it("should return LP tokens minus fee", async function () {
       const { mining, lp1, staker1 } = await loadFixture(stakedFixture);
+      await time.increase(Number(MIN_STAKE_DURATION) + 1);
       const before = await lp1.balanceOf(staker1.address);
       await mining.connect(staker1).emergencyWithdraw(0);
       const after_ = await lp1.balanceOf(staker1.address);
@@ -724,6 +725,7 @@ describe("LiquidityMining", function () {
     it("should distribute fee with 80/20 split (protocolTreasury/stakingPool)", async function () {
       const { mining, lp1, staker1, protocolTreasury, stakingPool } =
         await loadFixture(stakedFixture);
+      await time.increase(Number(MIN_STAKE_DURATION) + 1);
 
       const protocolBefore = await lp1.balanceOf(protocolTreasury.address);
       const stakingBefore = await lp1.balanceOf(stakingPool.address);
@@ -740,6 +742,7 @@ describe("LiquidityMining", function () {
 
     it("should emit EmergencyWithdraw event", async function () {
       const { mining, staker1 } = await loadFixture(stakedFixture);
+      await time.increase(Number(MIN_STAKE_DURATION) + 1);
       const fee = (STAKE_AMOUNT * 50n) / BASIS_POINTS;
       const amountAfterFee = STAKE_AMOUNT - fee;
 
@@ -750,7 +753,7 @@ describe("LiquidityMining", function () {
 
     it("should forfeit all pending rewards", async function () {
       const { mining, staker1 } = await loadFixture(stakedFixture);
-      await time.increase(100);
+      await time.increase(Number(MIN_STAKE_DURATION) + 1);
 
       await mining.connect(staker1).emergencyWithdraw(0);
 
@@ -762,7 +765,7 @@ describe("LiquidityMining", function () {
 
     it("should reset user state completely", async function () {
       const { mining, staker1 } = await loadFixture(stakedFixture);
-      await time.increase(100);
+      await time.increase(Number(MIN_STAKE_DURATION) + 1);
       await mining.connect(staker1).emergencyWithdraw(0);
 
       const stake = await mining.userStakes(0, staker1.address);
@@ -800,6 +803,7 @@ describe("LiquidityMining", function () {
 
     it("should update pool totalStaked", async function () {
       const { mining, staker1 } = await loadFixture(stakedFixture);
+      await time.increase(Number(MIN_STAKE_DURATION) + 1);
       await mining.connect(staker1).emergencyWithdraw(0);
 
       const poolInfo = await mining.getPoolInfo(0);

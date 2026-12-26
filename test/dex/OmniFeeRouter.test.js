@@ -455,6 +455,41 @@ describe("OmniFeeRouter", function () {
       expect(routerBalance).to.equal(0);
     });
 
+    it("Should preserve pre-existing router input balance when sweeping residual", async function () {
+      const deadline = await farFutureDeadline();
+      const feeAmount = (SWAP_AMOUNT * 1n) / 10000n;
+      const netAmount = SWAP_AMOUNT - feeAmount;
+      const residualAmount = ethers.parseEther("10");
+      const preExisting = ethers.parseEther("7");
+
+      // Pre-fund the router with tokens that belong to nobody in this swap.
+      await inputToken.mint(feeRouter.target, preExisting);
+      await mockRouter.setLeaveUnconsumed(residualAmount);
+
+      const calldata = mockRouter.interface.encodeFunctionData("swap", [
+        inputToken.target,
+        outputToken.target,
+        netAmount
+      ]);
+
+      const userInputBefore = await inputToken.balanceOf(user.address);
+      await feeRouter.connect(user).swapWithFee(
+        inputToken.target,
+        outputToken.target,
+        SWAP_AMOUNT,
+        feeAmount,
+        mockRouter.target,
+        calldata,
+        0,
+        deadline
+      );
+
+      // User gets only their own residual back; the pre-existing balance stays.
+      const userInputAfter = await inputToken.balanceOf(user.address);
+      expect(userInputBefore - userInputAfter).to.equal(SWAP_AMOUNT - residualAmount);
+      expect(await inputToken.balanceOf(feeRouter.target)).to.equal(preExisting);
+    });
+
     it("Should revert with InsufficientOutputTokens when output below minOutput", async function () {
       const deadline = await farFutureDeadline();
       const feeAmount = (SWAP_AMOUNT * 1n) / 10000n; // minimal valid fee

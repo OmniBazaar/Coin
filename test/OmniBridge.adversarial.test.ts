@@ -3,7 +3,8 @@
  *
  * Tests derived from adversarial agent C1 findings:
  *   Finding 1: TransferID namespace collision (High, HIGH conf)
- *   Finding 2: Fee vault timelock missing cancel (Medium, MEDIUM conf)
+ *   Finding 2: Fee vault admin control (Pioneer phase: direct admin setter,
+ *              timelock removed; asserted admin-only)
  *   Finding 3: Forwarder-mediated ossify/upgrade (Medium, MEDIUM conf)
  *   DEFENDED: Warp replay, inbound rate limit, message forgery, token minting/burning
  */
@@ -11,7 +12,6 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { expect } = require('chai');
 const { ethers, upgrades } = require('hardhat');
-const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 // Mock Warp Messenger address
 const WARP_MESSENGER_ADDRESS = '0x0200000000000000000000000000000000000005';
@@ -26,8 +26,6 @@ describe('OmniBridge — Adversarial (Round 8)', function () {
   let _user1: any;
   let _feeVaultAddr: any;
   let attacker: any;
-
-  const TIMELOCK_DELAY = 48 * 3600;
 
   beforeEach(async function () {
     [_owner, admin, _user1, _feeVaultAddr, attacker] = await ethers.getSigners();
@@ -80,7 +78,7 @@ describe('OmniBridge — Adversarial (Round 8)', function () {
     );
 
     // admin has ADMIN_ROLE on core (set in core.initialize)
-    // bridge.proposeFeeVault checks core.hasRole(ADMIN_ROLE, msg.sender)
+    // bridge.setFeeVault checks core.hasRole(ADMIN_ROLE, msg.sender)
   });
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -99,25 +97,23 @@ describe('OmniBridge — Adversarial (Round 8)', function () {
   });
 
   // ═══════════════════════════════════════════════════════════════════════
-  //  Finding 2: Fee vault timelock missing cancel
+  //  Finding 2: Fee vault admin control (Pioneer phase direct setter)
+  //  The propose/accept 48h timelock was intentionally removed; the current
+  //  contract exposes admin-only setFeeVault(). Security property under test:
+  //  non-admins can never change the fee vault.
   // ═══════════════════════════════════════════════════════════════════════
 
-  describe('Finding 2: Fee vault timelock', function () {
-    it('should enforce 48h delay on fee vault changes', async function () {
-      await bridge.connect(admin).proposeFeeVault(attacker.address);
-
-      // Cannot accept immediately
-      await expect(bridge.connect(admin).acceptFeeVault()).to.be.reverted;
-
-      // Advance past timelock
-      await time.increase(TIMELOCK_DELAY + 1);
-      await expect(bridge.connect(admin).acceptFeeVault()).to.not.be.reverted;
+  describe('Finding 2: Fee vault admin control', function () {
+    it('allows the admin to set the fee vault directly (Pioneer phase)', async function () {
+      await bridge.connect(admin).setFeeVault(_feeVaultAddr.address);
+      expect(await bridge.feeVault()).to.equal(_feeVaultAddr.address);
     });
 
-    it('should reject non-admin fee vault proposal', async function () {
+    it('should reject non-admin fee vault changes and leave the vault unchanged', async function () {
       await expect(
-        bridge.connect(attacker).proposeFeeVault(attacker.address)
+        bridge.connect(attacker).setFeeVault(attacker.address)
       ).to.be.reverted;
+      expect(await bridge.feeVault()).to.equal(ethers.ZeroAddress);
     });
   });
 

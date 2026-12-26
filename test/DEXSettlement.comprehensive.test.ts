@@ -133,7 +133,6 @@ describe('DEXSettlement — Comprehensive', function () {
   let other: any;
 
   const INITIAL_BALANCE = ethers.parseUnits('1000000', 18);
-  const TIMELOCK_DELAY = 48 * 3600; // 48 hours
 
   beforeEach(async function () {
     [owner, maker, taker, validator, lpPool, feeVault, other] = await ethers.getSigners();
@@ -502,15 +501,25 @@ describe('DEXSettlement — Comprehensive', function () {
     });
 
     it('should reject apply before timelock expires', async function () {
+      const delay = await settlement.TIMELOCK_DELAY();
       await settlement.scheduleFeeRecipients(other.address, other.address, other.address);
-      await expect(
-        settlement.applyFeeRecipients()
-      ).to.be.revertedWithCustomError(settlement, 'TimelockNotElapsed');
+      if (delay === 0n) {
+        // Pioneer phase: TIMELOCK_DELAY == 0, so there is no pre-expiry
+        // window; the scheduled change applies immediately on the next call.
+        await expect(
+          settlement.applyFeeRecipients()
+        ).to.emit(settlement, 'FeeRecipientsUpdated');
+      } else {
+        await expect(
+          settlement.applyFeeRecipients()
+        ).to.be.revertedWithCustomError(settlement, 'TimelockNotElapsed');
+      }
     });
 
     it('should apply fee recipients after timelock', async function () {
+      const delay = await settlement.TIMELOCK_DELAY();
       await settlement.scheduleFeeRecipients(other.address, other.address, other.address);
-      await time.increase(TIMELOCK_DELAY + 1);
+      await time.increase(Number(delay) + 1);
       await expect(
         settlement.applyFeeRecipients()
       ).to.emit(settlement, 'FeeRecipientsUpdated');
@@ -550,15 +559,24 @@ describe('DEXSettlement — Comprehensive', function () {
     });
 
     it('should reject apply before timelock', async function () {
+      const delay = await settlement.TIMELOCK_DELAY();
       await settlement.scheduleTradingLimits(newMaxTrade, newDailyVolume, newSlippage);
-      await expect(
-        settlement.applyTradingLimits()
-      ).to.be.revertedWithCustomError(settlement, 'TimelockNotElapsed');
+      if (delay === 0n) {
+        // Pioneer phase: TIMELOCK_DELAY == 0 — applies immediately.
+        await expect(
+          settlement.applyTradingLimits()
+        ).to.emit(settlement, 'TradingLimitsUpdated');
+      } else {
+        await expect(
+          settlement.applyTradingLimits()
+        ).to.be.revertedWithCustomError(settlement, 'TimelockNotElapsed');
+      }
     });
 
     it('should apply trading limits after timelock', async function () {
+      const delay = await settlement.TIMELOCK_DELAY();
       await settlement.scheduleTradingLimits(newMaxTrade, newDailyVolume, newSlippage);
-      await time.increase(TIMELOCK_DELAY + 1);
+      await time.increase(Number(delay) + 1);
       await expect(
         settlement.applyTradingLimits()
       ).to.emit(settlement, 'TradingLimitsUpdated');

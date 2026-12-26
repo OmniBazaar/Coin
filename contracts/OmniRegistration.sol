@@ -2471,6 +2471,16 @@ contract OmniRegistration is
         if (emailHash != bytes32(0)) usedEmailHashes[emailHash] = false;
         if (phoneHash != bytes32(0)) usedPhoneHashes[phoneHash] = false;
 
+        // Clear canonical attestation chain heads so the same address can
+        // cleanly re-register with selfRegisterTrustless (supersedes=0) and
+        // submit fresh phone/social attestations after unregistration.
+        delete currentCanonical[user][EMAIL_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][EMAIL_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][PHONE_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][PHONE_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][SOCIAL_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][SOCIAL_VERIFICATION_TYPEHASH];
+
         bytes32 socialHash = userSocialHashes[user];
         if (socialHash != bytes32(0)) {
             usedSocialHashes[socialHash] = false;

@@ -135,6 +135,10 @@ describe('MinimalEscrow V2 — referral + arbitration fee paths', function () {
     );
     await vault.waitForDeployment();
 
+    // V2 init wires xomToken so XOM fee distributions push the 20%
+    // staking slice to the staking pool and the 10% slice to protocol.
+    await vault.connect(owner).initializeV2(owner.address, await xom.getAddress());
+
     // Escrow under test (registry = EOA → first-sale bridge short-circuits)
     const MinimalEscrow = await ethers.getContractFactory('MinimalEscrow');
     escrow = await MinimalEscrow.connect(owner).deploy(

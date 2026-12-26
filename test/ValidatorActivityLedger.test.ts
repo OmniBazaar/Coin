@@ -32,7 +32,9 @@ describe('ValidatorActivityLedger', function () {
         const ValidatorActivityLedger = await ethers.getContractFactory(
             'ValidatorActivityLedger',
         );
-        ledger = await ValidatorActivityLedger.deploy(admin.address);
+        // Genesis must be in the past and non-zero: the ledger derives its
+        // epoch clock as (block.timestamp - genesisTimestamp) / EPOCH_DURATION.
+        ledger = await ValidatorActivityLedger.deploy(admin.address, 1);
         await ledger.waitForDeployment();
     });
 
@@ -48,7 +50,7 @@ describe('ValidatorActivityLedger', function () {
                 'ValidatorActivityLedger',
             );
             await expect(
-                ValidatorActivityLedger.deploy(ethers.ZeroAddress),
+                ValidatorActivityLedger.deploy(ethers.ZeroAddress, 1),
             ).to.be.revertedWithCustomError(ledger, 'ZeroAddress');
         });
     });

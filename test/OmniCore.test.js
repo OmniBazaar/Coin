@@ -644,10 +644,46 @@ describe("OmniCore", function () {
         username, staker1.address, nonce, [signature]
       );
 
-      // Try to claim again -- M-01 nonce replay check hits InvalidSignature first
+      // Try to claim again -- the already-claimed username check fires first with InvalidAmount
       await expect(
         core.connect(staker1).claimLegacyBalance(
           username, staker1.address, nonce, [signature]
+        )
+      ).to.be.revertedWithCustomError(core, "InvalidAmount");
+    });
+
+    it("Should reject a reused nonce for a different username", async function () {
+      const secondUsername = "legacyUser2";
+      const publicKey = ethers.hexlify(ethers.randomBytes(64));
+      await core.connect(owner).registerLegacyUsers(
+        [secondUsername], [ethers.parseEther("1000")], [publicKey]
+      );
+
+      const nonce = ethers.randomBytes(32);
+      const chainId = (await ethers.provider.getNetwork()).chainId;
+
+      const firstHash = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ["string", "address", "bytes32", "address", "uint256"],
+          [username, staker1.address, nonce, core.target, chainId]
+        )
+      );
+      const firstSignature = await validator1.signMessage(ethers.getBytes(firstHash));
+      await core.connect(staker1).claimLegacyBalance(
+        username, staker1.address, nonce, [firstSignature]
+      );
+
+      // A fresh username with a valid signature but the already-consumed nonce must fail (M-01)
+      const secondHash = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ["string", "address", "bytes32", "address", "uint256"],
+          [secondUsername, staker1.address, nonce, core.target, chainId]
+        )
+      );
+      const secondSignature = await validator1.signMessage(ethers.getBytes(secondHash));
+      await expect(
+        core.connect(staker1).claimLegacyBalance(
+          secondUsername, staker1.address, nonce, [secondSignature]
         )
       ).to.be.revertedWithCustomError(core, "InvalidSignature");
     });

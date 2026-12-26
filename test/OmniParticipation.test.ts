@@ -327,6 +327,9 @@ describe('OmniParticipation', function () {
                     await participation.connect(verifier).setPublisherListingCount(validator1.address, i * 1000);
                 }
             }
+            // Heartbeat also consumes one per-epoch score increase, so move to a
+            // fresh epoch before submitting it.
+            await time.increase(EPOCH_SECONDS + 1);
             await participation.connect(validator1).submitServiceNodeHeartbeat();
 
             const comp = await participation.components(validator1.address);

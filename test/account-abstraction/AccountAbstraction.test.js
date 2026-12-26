@@ -355,6 +355,14 @@ describe("Account Abstraction — ERC-4337 Contracts", function () {
       const validAfter = 0; // immediately valid
       const allowedTarget = ethers.ZeroAddress; // any target
 
+      // H-02: wildcard target requires an explicit spending limit
+      await expect(
+        account
+          .connect(owner)
+          .addSessionKey(sessionSigner.address, validUntil, validAfter, allowedTarget, 0)
+      ).to.be.revertedWithCustomError(account, "SpendingLimitExceeded");
+
+      await account.connect(owner).setSpendingLimit(ethers.ZeroAddress, ethers.parseEther("1"));
       await account
         .connect(owner)
         .addSessionKey(sessionSigner.address, validUntil, validAfter, allowedTarget, 0);
@@ -369,6 +377,8 @@ describe("Account Abstraction — ERC-4337 Contracts", function () {
       const latestBlock = await ethers.provider.getBlock("latest");
       const validUntil = latestBlock.timestamp + 3600;
 
+      // Wildcard target requires a spending limit (H-02)
+      await account.connect(owner).setSpendingLimit(ethers.ZeroAddress, ethers.parseEther("1"));
       await account
         .connect(owner)
         .addSessionKey(sessionSigner.address, validUntil, 0, ethers.ZeroAddress, 0);

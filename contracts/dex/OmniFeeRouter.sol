@@ -322,7 +322,7 @@ contract OmniFeeRouter is Ownable2Step, ReentrancyGuard, Pausable, ERC2771Contex
         // --- Execute swap via external router ---
         uint256 outputReceived = _executeRouterSwap(
             inputToken, outputToken, netAmount,
-            routerAddress, routerCalldata, caller
+            routerAddress, routerCalldata, caller, inputBefore
         );
 
         // --- Verify slippage and sweep output tokens ---
@@ -553,6 +553,8 @@ contract OmniFeeRouter is Ownable2Step, ReentrancyGuard, Pausable, ERC2771Contex
      * @param routerAddress  Address of the external DEX router.
      * @param routerCalldata ABI-encoded swap call for the external router.
      * @param caller         Original transaction signer (from _msgSender()).
+     * @param inputBefore    Contract input-token balance before the user's
+     *                       transferFrom, used as the residual-sweep baseline.
      * @return outputReceived Amount of outputToken received from the swap.
      */
     function _executeRouterSwap(
@@ -561,12 +563,9 @@ contract OmniFeeRouter is Ownable2Step, ReentrancyGuard, Pausable, ERC2771Contex
         uint256 netAmount,
         address routerAddress,
         bytes calldata routerCalldata,
-        address caller
+        address caller,
+        uint256 inputBefore
     ) private returns (uint256 outputReceived) {
-        // --- Record input balance before swap for delta-based residual sweep ---
-        uint256 inputBefore =
-            IERC20(inputToken).balanceOf(address(this));
-
         // --- Approve net amount to external router ---
         IERC20(inputToken).forceApprove(routerAddress, netAmount);
 

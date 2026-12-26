@@ -13,9 +13,10 @@ const {
  *   1. Constructor validation (valid params, zero router)
  *   2. swapExactInput (success, zero addresses, zero amount, dust,
  *      deadline, slippage, balance verification, fee tracking)
- *   3. proposeRouter (success + event, zero address, onlyOwner)
- *   4. applyRouter (success after timelock, before timelock,
- *      no pending, onlyOwner)
+ *   3. setRouter (immediate Pioneer-phase admin, event, zero address,
+ *      onlyOwner)
+ *   4. setRouter integration and admin safety (no timelock, ownership
+ *      transfer, state preserved on failure)
  *   5. setDefaultSource (success, zero source, onlyOwner)
  *   6. rescueTokens (success, zero recipient, onlyOwner)
  *   7. renounceOwnership (always reverts)
@@ -28,7 +29,6 @@ describe("FeeSwapAdapter", function () {
   // ══════════════════════════════════════════════════════════════════
 
   const MIN_SWAP_AMOUNT = ethers.parseEther("0.001"); // 1e15
-  const ROUTER_DELAY = 24 * 60 * 60; // 24 hours in seconds
   const DEFAULT_SOURCE = ethers.id("default-source");
   const SWAP_AMOUNT = ethers.parseEther("100");
   const EXCHANGE_RATE = ethers.parseEther("1"); // 1:1 rate
@@ -115,9 +115,14 @@ describe("FeeSwapAdapter", function () {
       expect(await adapter.MIN_SWAP_AMOUNT()).to.equal(MIN_SWAP_AMOUNT);
     });
 
-    it("should set ROUTER_DELAY to 24 hours", async function () {
+    it("should not expose a router timelock (Pioneer phase immediate admin)", async function () {
       const { adapter } = await loadFixture(deployAdapterFixture);
-      expect(await adapter.ROUTER_DELAY()).to.equal(ROUTER_DELAY);
+      expect(adapter.interface.hasFunction("ROUTER_DELAY")).to.be
+        .false;
+      expect(adapter.interface.hasFunction("proposeRouter")).to.be
+        .false;
+      expect(adapter.interface.hasFunction("applyRouter")).to.be
+        .false;
     });
 
     it("should initialize totalFeesCollected to zero", async function () {
@@ -125,16 +130,16 @@ describe("FeeSwapAdapter", function () {
       expect(await adapter.totalFeesCollected()).to.equal(0);
     });
 
-    it("should initialize pendingRouter to zero address", async function () {
+    it("should not hold pending router state", async function () {
       const { adapter } = await loadFixture(deployAdapterFixture);
-      expect(await adapter.pendingRouter()).to.equal(
-        ethers.ZeroAddress
-      );
+      expect(adapter.interface.hasFunction("pendingRouter")).to.be
+        .false;
     });
 
-    it("should initialize routerChangeTime to zero", async function () {
+    it("should not hold a router change timestamp", async function () {
       const { adapter } = await loadFixture(deployAdapterFixture);
-      expect(await adapter.routerChangeTime()).to.equal(0);
+      expect(adapter.interface.hasFunction("routerChangeTime")).to.be
+        .false;
     });
 
     it("should revert when router address is zero", async function () {
@@ -752,11 +757,11 @@ describe("FeeSwapAdapter", function () {
   });
 
   // ══════════════════════════════════════════════════════════════════
-  //                    3. proposeRouter TESTS
+  //                    3. setRouter TESTS
   // ══════════════════════════════════════════════════════════════════
 
-  describe("proposeRouter", function () {
-    it("should propose a new router with correct pending state", async function () {
+  describe("setRouter", function () {
+    it("should set a new router immediately", async function () {
       const { adapter, owner } = await loadFixture(
         deployAdapterFixture
       );
@@ -764,14 +769,14 @@ describe("FeeSwapAdapter", function () {
 
       await adapter
         .connect(owner)
-        .proposeRouter(newRouterAddr.address);
+        .setRouter(newRouterAddr.address);
 
-      expect(await adapter.pendingRouter()).to.equal(
+      expect(await adapter.router()).to.equal(
         newRouterAddr.address
       );
     });
 
-    it("should set routerChangeTime to block.timestamp + ROUTER_DELAY", async function () {
+    it("should make the router change effective without a timelock wait", async function () {
       const { adapter, owner } = await loadFixture(
         deployAdapterFixture
       );
@@ -779,112 +784,40 @@ describe("FeeSwapAdapter", function () {
 
       const tx = await adapter
         .connect(owner)
-        .proposeRouter(newRouterAddr.address);
+        .setRouter(newRouterAddr.address);
       const receipt = await tx.wait();
-      const block = await ethers.provider.getBlock(
-        receipt.blockNumber
-      );
+      await ethers.provider.getBlock(receipt.blockNumber);
 
-      const expectedTime = block.timestamp + ROUTER_DELAY;
-      expect(await adapter.routerChangeTime()).to.equal(expectedTime);
-    });
-
-    it("should emit RouterProposed event", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-      const [, , , , , newRouterAddr] = await ethers.getSigners();
-
-      await expect(
-        adapter.connect(owner).proposeRouter(newRouterAddr.address)
-      ).to.emit(adapter, "RouterProposed");
-    });
-
-    it("should emit RouterProposed with correct args", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-      const [, , , , , newRouterAddr] = await ethers.getSigners();
-
-      const tx = adapter
-        .connect(owner)
-        .proposeRouter(newRouterAddr.address);
-      // Check the event includes the proposed router address
-      await expect(tx)
-        .to.emit(adapter, "RouterProposed")
-        .withArgs(newRouterAddr.address, () => true);
-    });
-
-    it("should revert when proposing zero address router", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-
-      await expect(
-        adapter.connect(owner).proposeRouter(ethers.ZeroAddress)
-      ).to.be.revertedWithCustomError(adapter, "ZeroAddress");
-    });
-
-    it("should revert when non-owner proposes router", async function () {
-      const { adapter, attacker } = await loadFixture(
-        deployAdapterFixture
-      );
-
-      await expect(
-        adapter.connect(attacker).proposeRouter(attacker.address)
-      ).to.be.revertedWithCustomError(adapter, "OwnableUnauthorizedAccount");
-    });
-
-    it("should allow overwriting a pending proposal", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-      const [, , , , , addr5, addr6] = await ethers.getSigners();
-
-      await adapter.connect(owner).proposeRouter(addr5.address);
-      await adapter.connect(owner).proposeRouter(addr6.address);
-
-      expect(await adapter.pendingRouter()).to.equal(addr6.address);
-    });
-  });
-
-  // ══════════════════════════════════════════════════════════════════
-  //                     4. applyRouter TESTS
-  // ══════════════════════════════════════════════════════════════════
-
-  describe("applyRouter", function () {
-    it("should apply router after timelock expires", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-      const MockRouter = await ethers.getContractFactory(
-        "MockOmniSwapRouter"
-      );
-      const newRouter = await MockRouter.deploy(EXCHANGE_RATE);
-
-      await adapter
-        .connect(owner)
-        .proposeRouter(await newRouter.getAddress());
-      await time.increase(ROUTER_DELAY + 1);
-      await adapter.connect(owner).applyRouter();
-
+      // Router is already live in the same transaction (Pioneer phase
+      // intentionally has no 24h delay; ownership moves to a timelock
+      // controller post-Pioneer).
       expect(await adapter.router()).to.equal(
-        await newRouter.getAddress()
+        newRouterAddr.address
       );
+      expect(adapter.interface.hasFunction("pendingRouter")).to.be
+        .false;
     });
 
-    it("should emit RouterUpdated event on apply", async function () {
+    it("should emit RouterUpdated event", async function () {
+      const { adapter, owner } = await loadFixture(
+        deployAdapterFixture
+      );
+      const [, , , , , newRouterAddr] = await ethers.getSigners();
+
+      await expect(
+        adapter.connect(owner).setRouter(newRouterAddr.address)
+      ).to.emit(adapter, "RouterUpdated");
+    });
+
+    it("should emit RouterUpdated with correct args", async function () {
       const { adapter, mockRouter, owner } = await loadFixture(
         deployAdapterFixture
       );
       const [, , , , , newRouterAddr] = await ethers.getSigners();
 
-      await adapter
-        .connect(owner)
-        .proposeRouter(newRouterAddr.address);
-      await time.increase(ROUTER_DELAY + 1);
-
-      await expect(adapter.connect(owner).applyRouter())
+      await expect(
+        adapter.connect(owner).setRouter(newRouterAddr.address)
+      )
         .to.emit(adapter, "RouterUpdated")
         .withArgs(
           await mockRouter.getAddress(),
@@ -892,89 +825,63 @@ describe("FeeSwapAdapter", function () {
         );
     });
 
-    it("should clear pending state after applying", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-      const [, , , , , newRouterAddr] = await ethers.getSigners();
-
-      await adapter
-        .connect(owner)
-        .proposeRouter(newRouterAddr.address);
-      await time.increase(ROUTER_DELAY + 1);
-      await adapter.connect(owner).applyRouter();
-
-      expect(await adapter.pendingRouter()).to.equal(
-        ethers.ZeroAddress
-      );
-      expect(await adapter.routerChangeTime()).to.equal(0);
-    });
-
-    it("should revert when timelock has not expired", async function () {
-      const { adapter, owner } = await loadFixture(
-        deployAdapterFixture
-      );
-      const [, , , , , newRouterAddr] = await ethers.getSigners();
-
-      await adapter
-        .connect(owner)
-        .proposeRouter(newRouterAddr.address);
-      // Only advance half the time
-      await time.increase(ROUTER_DELAY / 2);
-
-      await expect(
-        adapter.connect(owner).applyRouter()
-      ).to.be.revertedWithCustomError(adapter, "TimelockNotExpired");
-    });
-
-    it("should revert when no pending change exists", async function () {
+    it("should revert when setting zero address router", async function () {
       const { adapter, owner } = await loadFixture(
         deployAdapterFixture
       );
 
       await expect(
-        adapter.connect(owner).applyRouter()
-      ).to.be.revertedWithCustomError(adapter, "NoPendingChange");
+        adapter.connect(owner).setRouter(ethers.ZeroAddress)
+      ).to.be.revertedWithCustomError(adapter, "ZeroAddress");
     });
 
-    it("should revert when non-owner tries to apply", async function () {
-      const { adapter, owner, attacker } = await loadFixture(
+    it("should revert when non-owner sets router", async function () {
+      const { adapter, attacker } = await loadFixture(
         deployAdapterFixture
       );
-      const [, , , , , newRouterAddr] = await ethers.getSigners();
-
-      await adapter
-        .connect(owner)
-        .proposeRouter(newRouterAddr.address);
-      await time.increase(ROUTER_DELAY + 1);
 
       await expect(
-        adapter.connect(attacker).applyRouter()
+        adapter.connect(attacker).setRouter(attacker.address)
       ).to.be.revertedWithCustomError(adapter, "OwnableUnauthorizedAccount");
     });
 
-    it("should allow swaps with the new router after apply", async function () {
-      const { adapter, tokenIn, tokenOut, owner, user, recipient } =
-        await loadFixture(deployAdapterFixture);
+    it("should allow updating the router multiple times", async function () {
+      const { adapter, owner } = await loadFixture(
+        deployAdapterFixture
+      );
+      const [, , , , , addr5, addr6] = await ethers.getSigners();
 
-      // Deploy a new mock router
+      await adapter.connect(owner).setRouter(addr5.address);
+      await adapter.connect(owner).setRouter(addr6.address);
+
+      expect(await adapter.router()).to.equal(addr6.address);
+    });
+  });
+
+  // ══════════════════════════════════════════════════════════════════
+  //         4. setRouter integration and admin safety TESTS
+  // ══════════════════════════════════════════════════════════════════
+
+  describe("setRouter integration and admin safety", function () {
+    it("should route swaps through the new router immediately", async function () {
+      const { adapter, owner, tokenIn, tokenOut, user, recipient } =
+        await loadFixture(deployAdapterFixture);
       const MockRouter = await ethers.getContractFactory(
         "MockOmniSwapRouter"
       );
       const newRouter = await MockRouter.deploy(
-        ethers.parseEther("2") // 2:1 exchange rate
+        ethers.parseEther("2")
       );
 
-      // Propose and apply
       await adapter
         .connect(owner)
-        .proposeRouter(await newRouter.getAddress());
-      await time.increase(ROUTER_DELAY + 1);
-      await adapter.connect(owner).applyRouter();
+        .setRouter(await newRouter.getAddress());
 
-      // Perform swap with new router
+      expect(await adapter.router()).to.equal(
+        await newRouter.getAddress()
+      );
+
       const deadline = (await time.latest()) + 3600;
-
       await adapter
         .connect(user)
         .swapExactInput(
@@ -991,42 +898,135 @@ describe("FeeSwapAdapter", function () {
       expect(balance).to.equal(SWAP_AMOUNT * 2n);
     });
 
-    it("should revert when applying before timelock boundary", async function () {
-      const { adapter, owner } = await loadFixture(
+    it("should emit RouterUpdated with old and new router on update", async function () {
+      const { adapter, mockRouter, owner } = await loadFixture(
         deployAdapterFixture
       );
       const [, , , , , newRouterAddr] = await ethers.getSigners();
 
-      await adapter
-        .connect(owner)
-        .proposeRouter(newRouterAddr.address);
-
-      // Advance only half the delay — well before expiry
-      await time.increase(ROUTER_DELAY / 2);
-
       await expect(
-        adapter.connect(owner).applyRouter()
-      ).to.be.revertedWithCustomError(adapter, "TimelockNotExpired");
+        adapter.connect(owner).setRouter(newRouterAddr.address)
+      )
+        .to.emit(adapter, "RouterUpdated")
+        .withArgs(
+          await mockRouter.getAddress(),
+          newRouterAddr.address
+        );
     });
 
-    it("should succeed when applying exactly at timelock expiry", async function () {
-      const { adapter, owner } = await loadFixture(
+    it("should not expose timelock state or apply/propose functions", async function () {
+      const { adapter } = await loadFixture(deployAdapterFixture);
+
+      expect(adapter.interface.hasFunction("pendingRouter")).to.be
+        .false;
+      expect(adapter.interface.hasFunction("routerChangeTime")).to.be
+        .false;
+      expect(adapter.interface.hasFunction("proposeRouter")).to.be
+        .false;
+      expect(adapter.interface.hasFunction("applyRouter")).to.be
+        .false;
+    });
+
+    it("should leave the current router unchanged when setRouter reverts on zero address", async function () {
+      const { adapter, mockRouter, owner } = await loadFixture(
+        deployAdapterFixture
+      );
+      const oldRouter = await adapter.router();
+
+      await expect(
+        adapter.connect(owner).setRouter(ethers.ZeroAddress)
+      ).to.be.revertedWithCustomError(adapter, "ZeroAddress");
+
+      expect(await adapter.router()).to.equal(oldRouter);
+      expect(oldRouter).to.equal(await mockRouter.getAddress());
+    });
+
+    it("should leave the current router unchanged when non-owner calls setRouter", async function () {
+      const { adapter, owner, attacker } = await loadFixture(
+        deployAdapterFixture
+      );
+      const oldRouter = await adapter.router();
+
+      await expect(
+        adapter.connect(attacker).setRouter(attacker.address)
+      ).to.be.revertedWithCustomError(adapter, "OwnableUnauthorizedAccount");
+
+      expect(await adapter.router()).to.equal(oldRouter);
+      expect(await adapter.owner()).to.equal(owner.address);
+    });
+
+    it("should allow a new owner to set the router after ownership transfer", async function () {
+      const { adapter, owner, newOwner } = await loadFixture(
         deployAdapterFixture
       );
       const [, , , , , newRouterAddr] = await ethers.getSigners();
 
+      await adapter.connect(owner).transferOwnership(newOwner.address);
+      await adapter.connect(newOwner).acceptOwnership();
+
+      await expect(
+        adapter.connect(newOwner).setRouter(newRouterAddr.address)
+      ).to.not.be.reverted;
+      expect(await adapter.router()).to.equal(
+        newRouterAddr.address
+      );
+    });
+
+    it("should prevent the old owner from setting the router after transfer", async function () {
+      const { adapter, owner, newOwner } = await loadFixture(
+        deployAdapterFixture
+      );
+      const [, , , , , newRouterAddr] = await ethers.getSigners();
+
+      await adapter.connect(owner).transferOwnership(newOwner.address);
+      await adapter.connect(newOwner).acceptOwnership();
+
+      await expect(
+        adapter.connect(owner).setRouter(newRouterAddr.address)
+      ).to.be.revertedWithCustomError(adapter, "OwnableUnauthorizedAccount");
+    });
+
+    it("should allow setting the router to its current address", async function () {
+      const { adapter, mockRouter, owner } = await loadFixture(
+        deployAdapterFixture
+      );
+      const currentRouter = await mockRouter.getAddress();
+
+      await expect(
+        adapter.connect(owner).setRouter(currentRouter)
+      )
+        .to.emit(adapter, "RouterUpdated")
+        .withArgs(currentRouter, currentRouter);
+      expect(await adapter.router()).to.equal(currentRouter);
+    });
+
+    it("should preserve swap guards after a router update", async function () {
+      const { adapter, owner, tokenIn, tokenOut, user, recipient } =
+        await loadFixture(deployAdapterFixture);
+      const MockRouter = await ethers.getContractFactory(
+        "MockOmniSwapRouter"
+      );
+      const newRouter = await MockRouter.deploy(
+        ethers.parseEther("0.5")
+      );
+
       await adapter
         .connect(owner)
-        .proposeRouter(newRouterAddr.address);
+        .setRouter(await newRouter.getAddress());
 
-      // Advance exactly ROUTER_DELAY seconds
-      await time.increase(ROUTER_DELAY);
-
-      // Contract checks: block.timestamp < routerChangeTime
-      // At exactly routerChangeTime, it should NOT revert
+      const deadline = (await time.latest()) + 3600;
       await expect(
-        adapter.connect(owner).applyRouter()
-      ).to.not.be.reverted;
+        adapter
+          .connect(user)
+          .swapExactInput(
+            await tokenIn.getAddress(),
+            await tokenOut.getAddress(),
+            SWAP_AMOUNT,
+            ethers.parseEther("80"),
+            recipient.address,
+            deadline
+          )
+      ).to.be.revertedWithCustomError(adapter, "InsufficientOutput");
     });
   });
 

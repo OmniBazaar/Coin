@@ -532,52 +532,111 @@ describe('OmniRewardManager', function () {
         });
 
         /**
-         * Helper to register a user and complete KYC Tier 1
-         * When registered with phoneHash, phone is already verified.
-         * We only need to submit social verification for KYC Tier 1.
+         * Sign the EIP-712 TrustlessRegistration payload accepted by the
+         * current user-signed registration entry point.
          */
-        async function registerUserWithKycTier1(userAddr: string, referrerAddr: string = ZeroAddress) {
-            // Generate unique phone hash for this user
-            const phoneNumber = '+1555' + Math.floor(Math.random() * 10000000).toString().padStart(7, '0');
-            const phoneHash = keccak256(ethers.toUtf8Bytes(phoneNumber));
+        async function signTrustlessRegistration(
+            signer: any,
+            userAddr: string,
+            referrerAddr: string,
+            deadline: number,
+        ): Promise<string> {
+            const chainId = (await ethers.provider.getNetwork()).chainId;
+            return signer.signTypedData(
+                {
+                    name: 'OmniRegistration',
+                    version: '1',
+                    chainId,
+                    verifyingContract: await omniRegistration.getAddress(),
+                },
+                {
+                    TrustlessRegistration: [
+                        { name: 'user', type: 'address' },
+                        { name: 'referrer', type: 'address' },
+                        { name: 'deviceHash', type: 'bytes32' },
+                        { name: 'deadline', type: 'uint256' },
+                    ],
+                },
+                {
+                    user: userAddr,
+                    referrer: referrerAddr,
+                    deviceHash: ethers.ZeroHash,
+                    deadline,
+                },
+            );
+        }
 
-            // Generate unique email hash
-            const email = `user${Math.random().toString(36).substring(7)}@test.com`;
-            const emailHash = keccak256(ethers.toUtf8Bytes(email));
-
-            // Register user with phone hash - this marks phone as verified
-            await omniRegistration.connect(admin).registerUser(
-                userAddr,
-                referrerAddr,
-                phoneHash,
-                emailHash
-            ,
-                ethers.ZeroHash);
-
-            // Generate and submit social verification proof (required for KYC Tier 1)
-            const platform = 'twitter';
-            const handle = 'testuser' + Math.floor(Math.random() * 100000);
-            const socialHash = keccak256(ethers.toUtf8Bytes(`${platform}:${handle}`));
+        /**
+         * Register via the supported trustless entry point (legacy
+         * `registerUser` reverts LegacyRegisterUserRetired). Sets email only;
+         * phone/social are submitted separately to complete KYC Tier 1.
+         */
+        async function registerTrustless(
+            signer: any,
+            userAddr: string,
+            referrerAddr: string = ZeroAddress,
+        ): Promise<void> {
             const latestBlock = await ethers.provider.getBlock('latest');
-            const socialTimestamp = latestBlock!.timestamp;
-            const socialNonce = '0x' + Buffer.from(ethers.randomBytes(32)).toString('hex');
-            const socialDeadline = socialTimestamp + 3600;
-
-            // Submit social verification (as the user) via the mocked gateway;
-            // supersedes = 0 for a first attestation.
-            const userSigner = await ethers.getSigner(userAddr);
-            await omniRegistration.connect(userSigner).submitSocialVerificationFor(
-                userAddr,
-                socialHash,
-                platform,
-                ethers.ZeroHash,
-                socialTimestamp,
-                socialNonce,
-                socialDeadline,
-                MOCK_SIG
+            const ts = latestBlock!.timestamp;
+            const deadline = ts + 3600;
+            const userSignature = await signTrustlessRegistration(
+                signer, userAddr, referrerAddr, deadline,
             );
 
-            return { phoneHash, emailHash, socialHash };
+            await omniRegistration.connect(admin).selfRegisterTrustlessFor(
+                userAddr,
+                keccak256(ethers.randomBytes(32)),
+                ts,
+                keccak256(ethers.randomBytes(32)),
+                deadline,
+                MOCK_SIG,
+                referrerAddr,
+                ethers.ZeroHash,
+                deadline,
+                userSignature,
+            );
+        }
+
+        async function submitPhone(userAddr: string): Promise<void> {
+            const latestBlock = await ethers.provider.getBlock('latest');
+            const ts = latestBlock!.timestamp;
+            const deadline = ts + 3600;
+            await omniRegistration.connect(admin).submitPhoneVerificationFor(
+                userAddr,
+                keccak256(ethers.randomBytes(32)),
+                ethers.ZeroHash,
+                ts,
+                keccak256(ethers.randomBytes(32)),
+                deadline,
+                MOCK_SIG,
+            );
+        }
+
+        async function submitSocial(userAddr: string): Promise<void> {
+            const latestBlock = await ethers.provider.getBlock('latest');
+            const ts = latestBlock!.timestamp;
+            const deadline = ts + 3600;
+            await omniRegistration.connect(admin).submitSocialVerificationFor(
+                userAddr,
+                keccak256(ethers.randomBytes(32)),
+                'twitter',
+                ethers.ZeroHash,
+                ts,
+                keccak256(ethers.randomBytes(32)),
+                deadline,
+                MOCK_SIG,
+            );
+        }
+
+        /**
+         * Helper to register a user and complete KYC Tier 1 via the current
+         * trustless registration + phone/social attestation flow.
+         */
+        async function registerUserWithKycTier1(userAddr: string, referrerAddr: string = ZeroAddress) {
+            const userSigner = await ethers.getSigner(userAddr);
+            await registerTrustless(userSigner, userAddr, referrerAddr);
+            await submitPhone(userAddr);
+            await submitSocial(userAddr);
         }
 
         it('should have correct registration contract set', async function () {
@@ -588,15 +647,7 @@ describe('OmniRewardManager', function () {
 
         it('should be able to call getRegistration via interface', async function () {
             // Register user first
-            const phoneHash = keccak256(ethers.toUtf8Bytes('+15551234567'));
-            const emailHash = keccak256(ethers.toUtf8Bytes('test@test.com'));
-            await omniRegistration.connect(admin).registerUser(
-                user1.address,
-                ZeroAddress,
-                phoneHash,
-                emailHash
-            ,
-                ethers.ZeroHash);
+            await registerTrustless(user1, user1.address);
 
             // Try to get registration - this tests the interface call
             const reg = await omniRegistration.getRegistration(user1.address);
@@ -649,16 +700,8 @@ describe('OmniRewardManager', function () {
 
         it('should reject when user has not completed KYC Tier 1', async function () {
             // Register user with phone but without social verification
-            const phoneHash = keccak256(ethers.toUtf8Bytes('+15551234567'));
-            const emailHash = keccak256(ethers.toUtf8Bytes('test@test.com'));
-
-            await omniRegistration.connect(admin).registerUser(
-                user1.address,
-                ZeroAddress,
-                phoneHash,
-                emailHash
-            ,
-                ethers.ZeroHash);
+            await registerTrustless(user1, user1.address);
+            await submitPhone(user1.address);
 
             // Verify user is registered but NOT KYC Tier 1 (missing social)
             expect(await omniRegistration.isRegistered(user1.address)).to.be.true;
@@ -846,29 +889,15 @@ describe('OmniRewardManager', function () {
         });
 
         it('SYBIL-H02: should skip referral bonus when referrer lacks KYC Tier 1', async function () {
-            // Register referrer WITHOUT KYC Tier 1 (phone+email only, no social)
-            const referrerPhone = keccak256(ethers.toUtf8Bytes('+15559990001'));
-            const referrerEmail = keccak256(ethers.toUtf8Bytes('no-kyc-referrer@test.com'));
-            await omniRegistration.connect(admin).registerUser(
-                referrer.address,
-                ZeroAddress,
-                referrerPhone,
-                referrerEmail
-            ,
-                ethers.ZeroHash);
+            // Register referrer WITHOUT KYC Tier 1 (email only; no phone/social)
+            await registerTrustless(referrer, referrer.address);
             // Verify referrer does NOT have KYC Tier 1
             expect(await omniRegistration.hasKycTier1(referrer.address)).to.be.false;
 
-            // Complete KYC Tier 1 for referrer (needed to pass registerUser referrer check)
-            const socialHash1 = keccak256(ethers.toUtf8Bytes('twitter:noreferrer1'));
-            const latestBlock1 = await ethers.provider.getBlock('latest');
-            const socialTimestamp1 = latestBlock1!.timestamp;
-            const socialNonce1 = '0x' + Buffer.from(ethers.randomBytes(32)).toString('hex');
-            const socialDeadline1 = socialTimestamp1 + 3600;
-            await omniRegistration.connect(referrer).submitSocialVerificationFor(
-                referrer.address, socialHash1, 'twitter', ethers.ZeroHash,
-                socialTimestamp1, socialNonce1, socialDeadline1, MOCK_SIG
-            );
+            // Complete KYC Tier 1 for referrer (needed to pass the trustless
+            // registration referrer check)
+            await submitPhone(referrer.address);
+            await submitSocial(referrer.address);
             expect(await omniRegistration.hasKycTier1(referrer.address)).to.be.true;
 
             // Register user1 with referrer (referrer has KYC Tier 1 so this passes)
@@ -876,13 +905,7 @@ describe('OmniRewardManager', function () {
 
             // Admin-unregister referrer (clears kycTier1CompletedAt, hashes, etc.)
             await omniRegistration.connect(owner).adminUnregister(referrer.address);
-            // Re-register referrer without social verification
-            const referrerPhone2 = keccak256(ethers.toUtf8Bytes('+15559990002'));
-            const referrerEmail2 = keccak256(ethers.toUtf8Bytes('no-kyc-referrer2@test.com'));
-            await omniRegistration.connect(admin).registerUser(
-                referrer.address, ZeroAddress, referrerPhone2, referrerEmail2
-            , ethers.ZeroHash);
-            // Referrer now lacks KYC Tier 1 (no social verification)
+            // Referrer now lacks KYC Tier 1
             expect(await omniRegistration.hasKycTier1(referrer.address)).to.be.false;
 
             // Set ODDAO address
@@ -915,13 +938,8 @@ describe('OmniRewardManager', function () {
             await registerUserWithKycTier1(referrer.address, secondLevelReferrer.address);
             expect(await omniRegistration.hasKycTier1(referrer.address)).to.be.true;
 
-            // 3. Admin-unregister secondLevelReferrer and re-register without social
+            // 3. Admin-unregister secondLevelReferrer so they no longer hold KYC
             await omniRegistration.connect(owner).adminUnregister(secondLevelReferrer.address);
-            const l2Phone = keccak256(ethers.toUtf8Bytes('+15559990003'));
-            const l2Email = keccak256(ethers.toUtf8Bytes('l2-no-kyc@test.com'));
-            await omniRegistration.connect(admin).registerUser(
-                secondLevelReferrer.address, ZeroAddress, l2Phone, l2Email
-            , ethers.ZeroHash);
             expect(await omniRegistration.hasKycTier1(secondLevelReferrer.address)).to.be.false;
 
             // 4. Register user1 with referrer

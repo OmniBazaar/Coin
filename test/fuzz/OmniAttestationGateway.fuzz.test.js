@@ -748,20 +748,32 @@ describe('OmniAttestationGateway Fuzz (flash-tier)', function () {
     // ════════════════════════════════════════════════════════════════════════
     describe('INV-09: legacyDisabled latch', function () {
         let gw;
+        let verifier;
 
         before(async function () {
             const fresh = await deployFresh(trustedKey.address);
             gw = fresh.gw;
+            verifier = fresh.v;
+            // Contract requires an active committee verifier before the
+            // legacy path may be permanently disabled.
+            await gw
+                .connect(owner)
+                .setCommitteeVerifier(await verifier.getAddress());
         });
 
         it('blocks legacy path after disableLegacyPath', async function () {
-            await gw.connect(owner).disableLegacyPath();
+            await expect(gw.connect(owner).disableLegacyPath()).to.emit(
+                gw,
+                'LegacyPathDisabled',
+            );
 
             const nonce = randomBytes32();
             const digest = randomBytes32();
             const deadline = await futureDeadline();
             const proof = signLegacyRaw(trustedKey, digest);
 
+            // With the latch thrown the gateway is committee-only, so a
+            // legacy raw signature is rejected by the active verifier.
             await expect(
                 gw.connect(consumer).verifyAndConsume(
                     subject.address,
@@ -772,7 +784,7 @@ describe('OmniAttestationGateway Fuzz (flash-tier)', function () {
                 ),
             ).to.be.revertedWithCustomError(
                 gw,
-                'LegacyPathPermanentlyDisabled',
+                'InvalidVerificationProof',
             );
 
             expect(await gw.legacyDisabled()).to.equal(true);

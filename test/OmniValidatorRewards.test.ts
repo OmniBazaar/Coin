@@ -81,7 +81,9 @@ describe('OmniValidatorRewards', function () {
 
     // Contract constants
     const EPOCH_DURATION = 2;
-    const HEARTBEAT_TIMEOUT = 20;
+    // V5 widened the attestation window from 20s to 90s (45 epochs) so the
+    // committee-attestation sweep floor does not cap honest validator duty.
+    const HEARTBEAT_TIMEOUT = 90;
     const INITIAL_BLOCK_REWARD = ethers.parseEther('15.602');
     const BLOCKS_PER_REDUCTION = 6311520;
 
@@ -395,20 +397,32 @@ describe('OmniValidatorRewards', function () {
 
         it('should skip epoch if no active validators', async function () {
             // The attestation check considers a validator active for epochs up
-            // to lastAttestationEpoch + heartbeatEpochWindow (10). We must first
-            // advance past that window so the next epoch to process falls
-            // outside it.
+            // to lastAttestationEpoch + (HEARTBEAT_TIMEOUT / EPOCH_DURATION).
+            // Process every active epoch through the end of that window, then
+            // process the first epoch past it.
 
-            // Process all pending epochs while validators are still active
-            await time.increase(EPOCH_DURATION * 12);
-            await processAllPendingEpochs();
+            const lastAtt1 = await mockActivityLedger.lastAttestationEpoch(validator1.address);
+            const lastAtt2 = await mockActivityLedger.lastAttestationEpoch(validator2.address);
+            const lastAtt = lastAtt1 > lastAtt2 ? lastAtt1 : lastAtt2;
+            const window = BigInt(HEARTBEAT_TIMEOUT / EPOCH_DURATION);
+            const lastActiveEpoch = lastAtt + window;
+
+            // Advance time far enough that lastActiveEpoch exists.
+            const current = await validatorRewards.getCurrentEpoch();
+            if (current < lastActiveEpoch) {
+                await time.increase(Number(lastActiveEpoch - current) * EPOCH_DURATION + 1);
+            }
+
+            // Process active epochs in <= MAX_BATCH_EPOCHS chunks up to the
+            // end of the attestation window.
+            while ((await validatorRewards.lastProcessedEpoch()) < lastActiveEpoch) {
+                const remaining = lastActiveEpoch - (await validatorRewards.lastProcessedEpoch());
+                const batch = remaining > 50n ? 50n : remaining;
+                await validatorRewards.processMultipleEpochs(batch);
+            }
 
             // Record rewards after active epochs
             const rewardsBefore = await validatorRewards.accumulatedRewards(validator1.address);
-
-            // Now wait past the attestation window so the epoch check considers
-            // validators inactive
-            await time.increase(HEARTBEAT_TIMEOUT + 1);
 
             // Process the next epoch -- validators should be inactive
             const nextEpoch = (await validatorRewards.lastProcessedEpoch()) + BigInt(1);

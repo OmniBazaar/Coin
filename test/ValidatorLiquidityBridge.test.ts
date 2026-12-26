@@ -400,6 +400,7 @@ describe('ValidatorLiquidityBridge', function () {
                 await usdc.getAddress(),
                 await xom.getAddress(),
                 usdcIn,
+                0,
                 user1.address
             );
             const balAfter = await xom.balanceOf(user1.address);
@@ -420,6 +421,7 @@ describe('ValidatorLiquidityBridge', function () {
                 await usdc.getAddress(),
                 await xom.getAddress(),
                 usdcIn,
+                0,
                 user1.address
             );
 
@@ -444,6 +446,7 @@ describe('ValidatorLiquidityBridge', function () {
                     await usdc.getAddress(),
                     await xom.getAddress(),
                     usdcIn,
+                    0,
                     user1.address
                 )
             ).to.emit(bridge, 'BridgeSwapExecuted');
@@ -455,6 +458,7 @@ describe('ValidatorLiquidityBridge', function () {
                     await usdc.getAddress(),
                     await xom.getAddress(),
                     SWAP_AMOUNT,
+                    0,
                     user1.address
                 )
             ).to.be.revertedWithCustomError(bridge, 'OnlyRouter');
@@ -467,6 +471,7 @@ describe('ValidatorLiquidityBridge', function () {
                     fakeToken,
                     await xom.getAddress(),
                     SWAP_AMOUNT,
+                    0,
                     user1.address
                 )
             ).to.be.revertedWithCustomError(bridge, 'UnsupportedToken');
@@ -487,6 +492,7 @@ describe('ValidatorLiquidityBridge', function () {
                     await usdc.getAddress(),
                     await xom.getAddress(),
                     tooMuch,
+                    0,
                     user1.address
                 )
             ).to.be.revertedWithCustomError(
@@ -499,6 +505,7 @@ describe('ValidatorLiquidityBridge', function () {
                 bridge.connect(router).executeSwap(
                     await usdc.getAddress(),
                     await xom.getAddress(),
+                    0,
                     0,
                     user1.address
                 )
@@ -848,6 +855,7 @@ describe('ValidatorLiquidityBridge', function () {
                     await usdc.getAddress(),
                     await xom.getAddress(),
                     tooBig,
+                    0,
                     user1.address
                 )
             ).to.be.revertedWithCustomError(bridge, 'SwapTooLarge');
@@ -1006,6 +1014,7 @@ describe('ValidatorLiquidityBridge', function () {
                     await usdc.getAddress(),
                     await xom.getAddress(),
                     tooSmall,
+                    0,
                     user1.address
                 )
             ).to.be.revertedWithCustomError(bridge, 'SwapTooSmall');
@@ -1445,6 +1454,7 @@ describe('ValidatorLiquidityBridge', function () {
                     await usdc.getAddress(),
                     await xom.getAddress(),
                     SWAP_AMOUNT,
+                    0,
                     user1.address
                 )
             ).to.be.revertedWithCustomError(bridge, 'EnforcedPause');

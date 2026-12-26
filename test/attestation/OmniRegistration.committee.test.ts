@@ -168,6 +168,197 @@ describe('OmniRegistration — Phase 2 cutover via OmniAttestationGateway', func
         });
     }
 
+    /**
+     * Sign an email-verification attestation under the LEGACY path
+     * (trustedVerificationKey) for the trustless registration flow.
+     */
+    async function signLegacyEmailAttestation(
+        userAddr: string,
+        emailHash: string,
+        timestamp: number,
+        nonce: string,
+        deadline: number,
+    ): Promise<string> {
+        const domain = {
+            name: 'OmniRegistration',
+            version: '1',
+            chainId: (await ethers.provider.getNetwork()).chainId,
+            verifyingContract: await registration.getAddress(),
+        };
+        const types = {
+            EmailVerification: [
+                { name: 'user', type: 'address' },
+                { name: 'emailHash', type: 'bytes32' },
+                { name: 'supersedes', type: 'bytes32' },
+                { name: 'timestamp', type: 'uint256' },
+                { name: 'nonce', type: 'bytes32' },
+                { name: 'deadline', type: 'uint256' },
+            ],
+        };
+        return trustedKey.signTypedData(domain, types, {
+            user: userAddr,
+            emailHash,
+            supersedes: ethers.ZeroHash,
+            timestamp,
+            nonce,
+            deadline,
+        });
+    }
+
+    /**
+     * EIP-712 digest for an email-verification envelope (for committee proofs).
+     */
+    async function emailDigest(
+        userAddr: string,
+        emailHash: string,
+        timestamp: number,
+        nonce: string,
+        deadline: number,
+    ): Promise<string> {
+        const domain = {
+            name: 'OmniRegistration',
+            version: '1',
+            chainId: (await ethers.provider.getNetwork()).chainId,
+            verifyingContract: await registration.getAddress(),
+        };
+        const types = {
+            EmailVerification: [
+                { name: 'user', type: 'address' },
+                { name: 'emailHash', type: 'bytes32' },
+                { name: 'supersedes', type: 'bytes32' },
+                { name: 'timestamp', type: 'uint256' },
+                { name: 'nonce', type: 'bytes32' },
+                { name: 'deadline', type: 'uint256' },
+            ],
+        };
+        return ethers.TypedDataEncoder.hash(domain, types, {
+            user: userAddr,
+            emailHash,
+            supersedes: ethers.ZeroHash,
+            timestamp,
+            nonce,
+            deadline,
+        });
+    }
+
+    /**
+     * Sign the user's TrustlessRegistration EIP-712 payload.
+     */
+    async function signTrustlessRegistration(
+        signer: any,
+        userAddr: string,
+        referrer: string,
+        deadline: number,
+        verifyingContract?: string,
+    ): Promise<string> {
+        const domain = {
+            name: 'OmniRegistration',
+            version: '1',
+            chainId: (await ethers.provider.getNetwork()).chainId,
+            verifyingContract: verifyingContract ?? await registration.getAddress(),
+        };
+        const types = {
+            TrustlessRegistration: [
+                { name: 'user', type: 'address' },
+                { name: 'referrer', type: 'address' },
+                { name: 'deviceHash', type: 'bytes32' },
+                { name: 'deadline', type: 'uint256' },
+            ],
+        };
+        return signer.signTypedData(domain, types, {
+            user: userAddr,
+            referrer,
+            deviceHash: ethers.ZeroHash,
+            deadline,
+        });
+    }
+
+    /**
+     * Register `fresh` through the current trustless registration flow using
+     * the legacy single-key email attestation path.
+     */
+    async function registerFreshLegacy(fresh: any, emailHashVal: string): Promise<void> {
+        const latest = await ethers.provider.getBlock('latest');
+        const timestamp = latest!.timestamp;
+        const deadline = timestamp + 3600;
+        const nonce = '0x' + Buffer.from(ethers.randomBytes(32)).toString('hex');
+        const emailSig = await signLegacyEmailAttestation(
+            fresh.address,
+            emailHashVal,
+            timestamp,
+            nonce,
+            deadline,
+        );
+        const userSig = await signTrustlessRegistration(
+            fresh,
+            fresh.address,
+            ethers.ZeroAddress,
+            deadline,
+        );
+        await registration.connect(admin).selfRegisterTrustlessFor(
+            fresh.address,
+            emailHashVal,
+            timestamp,
+            nonce,
+            deadline,
+            emailSig,
+            ethers.ZeroAddress,
+            ethers.ZeroHash,
+            deadline,
+            userSig,
+        );
+    }
+
+    /**
+     * Register `fresh` through the current trustless registration flow using
+     * a 4-of-5 committee proof for the email attestation.
+     */
+    async function registerFreshCommittee(fresh: any, emailHashVal: string): Promise<void> {
+        const latest = await ethers.provider.getBlock('latest');
+        const timestamp = latest!.timestamp;
+        const deadline = timestamp + 3600;
+        const nonce = '0x' + Buffer.from(ethers.randomBytes(32)).toString('hex');
+        const digest = await emailDigest(
+            fresh.address,
+            emailHashVal,
+            timestamp,
+            nonce,
+            deadline,
+        );
+        const commitBlock = await confirmedCommitBlock();
+        const committee: string[] = await verifier.committeeFor(
+            digest,
+            commitBlock,
+        );
+        const lowerSet = new Set(committee.map((a: string) => a.toLowerCase()));
+        const matched = VALIDATORS.filter((w: any) =>
+            lowerSet.has(w.address.toLowerCase()),
+        );
+        const emailProof = buildCommitteeProof(
+            commitBlock,
+            matched.slice(0, 4),
+            digest,
+        );
+        const userSig = await signTrustlessRegistration(
+            fresh,
+            fresh.address,
+            ethers.ZeroAddress,
+            deadline,
+        );
+        await registration.connect(admin).selfRegisterTrustlessFor(
+            fresh.address,
+            emailHashVal,
+            timestamp,
+            nonce,
+            deadline,
+            emailProof,
+            ethers.ZeroAddress,
+            ethers.ZeroHash,
+            deadline,
+            userSig,
+        );
+    }
+
     beforeEach(async function () {
         const signers = await ethers.getSigners();
         owner = signers[0];
@@ -282,16 +473,39 @@ describe('OmniRegistration — Phase 2 cutover via OmniAttestationGateway', func
             const VALIDATOR_ROLE = keccak256(toUtf8Bytes('VALIDATOR_ROLE'));
             await reg2.grantRole(VALIDATOR_ROLE, admin.address);
 
+            // Registration requires an attestation gateway, so wire a mock
+            // long enough to create the fresh user via the current trustless
+            // flow, then clear it to reproduce the pre-cutover state.
+            const MockGateway = await ethers.getContractFactory('MockGatewayForDecent');
+            const mockGateway = await MockGateway.deploy();
+            await mockGateway.waitForDeployment();
+            await reg2.setAttestationGateway(await mockGateway.getAddress());
+
             const fresh = ethers.Wallet.createRandom();
-            await reg2
-                .connect(admin)
-                .registerUser(
-                    fresh.address,
-                    ethers.ZeroAddress,
-                    ethers.ZeroHash,
-                    keccak256(toUtf8Bytes('nogateway@example.com')),
+            const latest = await ethers.provider.getBlock('latest');
+            const ts = latest!.timestamp;
+            const deadline = ts + 3600;
+            const userSig = await signTrustlessRegistration(
+                fresh,
+                fresh.address,
+                ethers.ZeroAddress,
+                deadline,
+                await reg2.getAddress(),
+            );
+            await reg2.connect(admin).selfRegisterTrustlessFor(
+                fresh.address,
+                keccak256(toUtf8Bytes('nogateway@example.com')),
+                ts,
+                '0x' + Buffer.from(ethers.randomBytes(32)).toString('hex'),
+                deadline,
+                '0x' + '00'.repeat(65),
+                ethers.ZeroAddress,
                 ethers.ZeroHash,
-                );
+                deadline,
+                userSig,
+            );
+            await reg2.clearAttestationGateway();
+
             const p = await freshAttestationParams();
             await expect(
                 reg2.submitPhoneVerificationFor(
@@ -312,15 +526,10 @@ describe('OmniRegistration — Phase 2 cutover via OmniAttestationGateway', func
     describe('legacy path through gateway', () => {
         it('accepts a single trustedVerificationKey signature', async () => {
             const fresh = ethers.Wallet.createRandom();
-            await registration
-                .connect(admin)
-                .registerUser(
-                    fresh.address,
-                    ethers.ZeroAddress,
-                    ethers.ZeroHash,
-                    keccak256(toUtf8Bytes('legacy-via-gw@example.com')),
-                ethers.ZeroHash,
-                );
+            await registerFreshLegacy(
+                fresh,
+                keccak256(toUtf8Bytes('legacy-via-gw@example.com')),
+            );
             const p = await freshAttestationParams();
             const sig = await signLegacyPhoneAttestation(
                 fresh.address,
@@ -354,15 +563,10 @@ describe('OmniRegistration — Phase 2 cutover via OmniAttestationGateway', func
 
         it('accepts a 4-of-5 committee proof', async () => {
             const fresh = ethers.Wallet.createRandom();
-            await registration
-                .connect(admin)
-                .registerUser(
-                    fresh.address,
-                    ethers.ZeroAddress,
-                    ethers.ZeroHash,
-                    keccak256(toUtf8Bytes('committee-via-gw@example.com')),
-                ethers.ZeroHash,
-                );
+            await registerFreshCommittee(
+                fresh,
+                keccak256(toUtf8Bytes('committee-via-gw@example.com')),
+            );
             const p = await freshAttestationParams();
             const digest = await phoneDigest(
                 fresh.address,
@@ -402,15 +606,10 @@ describe('OmniRegistration — Phase 2 cutover via OmniAttestationGateway', func
 
         it('rejects a legacy single-sig under committee mode', async () => {
             const fresh = ethers.Wallet.createRandom();
-            await registration
-                .connect(admin)
-                .registerUser(
-                    fresh.address,
-                    ethers.ZeroAddress,
-                    ethers.ZeroHash,
-                    keccak256(toUtf8Bytes('legacy-rejected@example.com')),
-                ethers.ZeroHash,
-                );
+            await registerFreshCommittee(
+                fresh,
+                keccak256(toUtf8Bytes('legacy-rejected@example.com')),
+            );
             const p = await freshAttestationParams();
             const legacySig = await signLegacyPhoneAttestation(
                 fresh.address,
@@ -441,17 +640,14 @@ describe('OmniRegistration — Phase 2 cutover via OmniAttestationGateway', func
 
     describe('gateway-pause halts registration', () => {
         it('paused gateway rejects all phone-verify submissions', async () => {
-            await gateway.connect(guardian).pause();
             const fresh = ethers.Wallet.createRandom();
-            await registration
-                .connect(admin)
-                .registerUser(
-                    fresh.address,
-                    ethers.ZeroAddress,
-                    ethers.ZeroHash,
-                    keccak256(toUtf8Bytes('paused@example.com')),
-                ethers.ZeroHash,
-                );
+            // Register before pausing: the trustless registration itself
+            // needs the gateway live.
+            await registerFreshLegacy(
+                fresh,
+                keccak256(toUtf8Bytes('paused@example.com')),
+            );
+            await gateway.connect(guardian).pause();
             const p = await freshAttestationParams();
             const sig = await signLegacyPhoneAttestation(
                 fresh.address,

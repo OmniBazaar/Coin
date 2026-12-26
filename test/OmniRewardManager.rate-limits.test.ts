@@ -93,19 +93,48 @@ describe('OmniRewardManager — daily rate limits', function () {
     }
 
     /**
+     * Sign the EIP-712 TrustlessRegistration payload accepted by the current
+     * user-signed registration entry point.
+     */
+    async function signTrustlessRegistration(
+        signer: any,
+        user: string,
+        referrer: string,
+        deadline: number,
+    ): Promise<string> {
+        const chainId = (await ethers.provider.getNetwork()).chainId;
+        return signer.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: await omniRegistration.getAddress(),
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            { user, referrer, deviceHash: ethers.ZeroHash, deadline },
+        );
+    }
+
+    /**
      * Register a user (optionally pointing at a referrer) and promote them to
      * KYC Tier 1 via the mocked attestation gateway.
      *
-     * Tier 1 needs BOTH a used phone hash AND a social hash. The phone hash is
-     * set + marked used at `registerUser` time, so we complete Tier 1 by
-     * submitting only the social proof (a phone re-submit would revert
-     * PhoneAlreadyVerified). Post-OMNICORE-DECENT `submitSocialVerificationFor`
-     * carries a `supersedes` field (ZeroHash for the first attestation) and
-     * routes verification through the gateway (MOCK_SIG accepted by the mock).
+     * Legacy `registerUser` reverts LegacyRegisterUserRetired, so registration
+     * uses the supported user-signed `selfRegisterTrustlessFor` path (email
+     * attestation only; kycTier = 0). Tier 1 then needs BOTH a phone hash
+     * (`submitPhoneVerificationFor`) AND a social hash
+     * (`submitSocialVerificationFor`); both are relayed through the mocked
+     * gateway with supersedes = ZeroHash for the first attestation.
      *
      * The contract requires any non-zero referrer to already be registered AND
-     * hold KYC Tier 1 (SYBIL-H02), and forbids the relaying validator (`admin`)
-     * from being the referrer — the referral-chain tests satisfy this by
+     * hold KYC Tier 1 (SYBIL-H02) — the referral-chain tests satisfy this by
      * registering the upstream referrers (R2 then R1) first.
      *
      * @param userWallet Funded wallet to register + promote.
@@ -115,33 +144,44 @@ describe('OmniRewardManager — daily rate limits', function () {
         userWallet: any,
         referrer: string = ZeroAddress,
     ): Promise<void> {
-        // Unique identifiers per user — random hashes dedupe trivially.
-        const phoneHash = keccak256(ethers.randomBytes(32));
-        const emailHash = keccak256(ethers.randomBytes(32));
+        const latest = await ethers.provider.getBlock('latest');
+        const ts = latest!.timestamp;
+        const deadline = ts + 3600;
 
-        await omniRegistration.connect(admin).registerUser(
+        const userSignature = await signTrustlessRegistration(
+            userWallet, userWallet.address, referrer, deadline,
+        );
+        await omniRegistration.connect(admin).selfRegisterTrustlessFor(
             userWallet.address,
+            keccak256(ethers.randomBytes(32)),
+            ts,
+            keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
             referrer,
-            phoneHash,
-            emailHash,
             ethers.ZeroHash,
+            deadline,
+            userSignature,
         );
 
-        const platform = 'twitter';
-        const socialHash = keccak256(ethers.randomBytes(32));
-        const latest = await ethers.provider.getBlock('latest');
-        const socialTimestamp = latest!.timestamp;
-        const socialNonce = keccak256(ethers.randomBytes(32));
-        const socialDeadline = socialTimestamp + 3600;
-
-        await omniRegistration.connect(userWallet).submitSocialVerificationFor(
+        await omniRegistration.connect(admin).submitPhoneVerificationFor(
             userWallet.address,
-            socialHash,
-            platform,
+            keccak256(ethers.randomBytes(32)),
+            ethers.ZeroHash,
+            ts,
+            keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
+        );
+
+        await omniRegistration.connect(admin).submitSocialVerificationFor(
+            userWallet.address,
+            keccak256(ethers.randomBytes(32)),
+            'twitter',
             ethers.ZeroHash, // first attestation → supersedes = 0
-            socialTimestamp,
-            socialNonce,
-            socialDeadline,
+            ts,
+            keccak256(ethers.randomBytes(32)),
+            deadline,
             MOCK_SIG,
         );
     }
@@ -473,6 +513,8 @@ describe('OmniRewardManager — daily rate limits', function () {
      */
     it('correctly increments the welcome-bonus counter on each claim', async function () {
         this.timeout(120_000);
+
+        expect(await rewardManager.MAX_DAILY_WELCOME_BONUSES()).to.equal(1000);
 
         const BATCH = 5;
         const users = await createUserWallets(BATCH);

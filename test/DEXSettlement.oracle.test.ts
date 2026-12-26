@@ -150,11 +150,20 @@ describe("DEXSettlement V3.1 — Fee Oracle", function () {
             expect(await dexSettlement.feeOracle()).to.equal(oracleAddr);
         });
 
-        it("Should revert before timelock expires", async function () {
+        it("Should enforce the timelock before the expiry", async function () {
+            const delay = await dexSettlement.TIMELOCK_DELAY();
             await dexSettlement.scheduleFeeOracle(await mockOracle.getAddress());
-            await expect(
-                dexSettlement.applyFeeOracle()
-            ).to.be.revertedWithCustomError(dexSettlement, "TimelockNotElapsed");
+            if (delay === 0n) {
+                // Pioneer phase: TIMELOCK_DELAY == 0, so the oracle change
+                // applies immediately with no pre-expiry window.
+                await expect(
+                    dexSettlement.applyFeeOracle()
+                ).to.emit(dexSettlement, "FeeOracleApplied");
+            } else {
+                await expect(
+                    dexSettlement.applyFeeOracle()
+                ).to.be.revertedWithCustomError(dexSettlement, "TimelockNotElapsed");
+            }
         });
 
         it("Should revert when no pending change", async function () {

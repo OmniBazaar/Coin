@@ -76,35 +76,93 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
     }
 
     /**
-     * Register `addr` on Base + bump them to Tier 1 manually via the
-     * KYCTIERS_ROLE callback. KYCTiers's Tier-2 submit gate reads
-     * `baseRegistration.kycTier1CompletedAt(user) != 0` so the Tier-1
-     * timestamp also has to be set — done here through the canonical
-     * submitSocialVerificationFor path with the mock gateway accepting
-     * any signature.
-     *
-     * @param addr Subject address.
+     * Sign the TrustlessRegistration EIP-712 payload as `signer`.
      */
-    async function registerAndTier1(addr: string): Promise<void> {
-        await registration.connect(admin).registerUser(
-            addr,
-            ZeroAddress,
-            keccak256(toUtf8Bytes(`phone:${addr}`)),
-            keccak256(toUtf8Bytes(`email:${addr}`)),
-            ethers.ZeroHash,
+    async function signTrustlessRegistration(
+        signer: any,
+        referrer: string,
+        deadline: number,
+    ): Promise<string> {
+        const chainId = (await ethers.provider.getNetwork()).chainId;
+        return signer.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: await registration.getAddress(),
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            {
+                user: signer.address,
+                referrer,
+                deviceHash: ethers.ZeroHash,
+                deadline,
+            },
         );
-        // Tier-1 needs both `usedPhoneHashes[reg.phoneHash]` (already
-        // marked true at registerUser time) AND a social hash. Submit
-        // social through the mocked attestation path.
+    }
+
+    /**
+     * Register `user` on Base through the current trustless self-registration
+     * flow (email attestation accepted by the mocked gateway).
+     */
+    async function registerTrustless(user: any): Promise<void> {
         const ts = await time.latest();
-        await registration.connect(admin).submitSocialVerificationFor(
-            addr,
-            keccak256(toUtf8Bytes(`twitter:${addr}`)),
-            'twitter',
+        const deadline = ts + 3600;
+        const userSig = await signTrustlessRegistration(
+            user,
+            ZeroAddress,
+            deadline,
+        );
+        await registration.connect(admin).selfRegisterTrustlessFor(
+            user.address,
+            h(`email:${user.address}`),
+            ts,
+            generateNonce(`register-${user.address}`),
+            deadline,
+            MOCK_SIG,
+            ZeroAddress,
+            ethers.ZeroHash,
+            deadline,
+            userSig,
+        );
+    }
+
+    /**
+     * Register `user` on Base then complete Tier 1 via the canonical
+     * trustless phone + social submits. KYCTiers's Tier-2 submit gate reads
+     * `baseRegistration.kycTier1CompletedAt(user) != 0`, so both
+     * verifications must land through the mocked attestation gateway.
+     *
+     * @param user Signer object of the subject.
+     */
+    async function registerAndTier1(user: any): Promise<void> {
+        await registerTrustless(user);
+        const ts = await time.latest();
+        await registration.connect(admin).submitPhoneVerificationFor(
+            user.address,
+            h(`phone:${user.address}`),
             ethers.ZeroHash,
             ts,
-            generateNonce(`tier1-${addr}`),
+            generateNonce(`tier1-phone-${user.address}`),
             ts + 3600,
+            MOCK_SIG,
+        );
+        const ts2 = await time.latest();
+        await registration.connect(admin).submitSocialVerificationFor(
+            user.address,
+            h(`twitter:${user.address}`),
+            'twitter',
+            ethers.ZeroHash,
+            ts2,
+            generateNonce(`tier1-social-${user.address}`),
+            ts2 + 3600,
             MOCK_SIG,
         );
     }
@@ -219,8 +277,8 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
 
         // Seed user1 + user2 with Tier-1 + register provider1 as a
         // trusted KYC provider on KYCTiers (admin-only).
-        await registerAndTier1(user1.address);
-        await registerAndTier1(user2.address);
+        await registerAndTier1(user1);
+        await registerAndTier1(user2);
     });
 
     // ═════════════════════════════════════════════════════════════════
@@ -244,13 +302,7 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
 
         it('should reject ID verification without KYC Tier 1', async function () {
             // Register user without Tier-1 promotion.
-            await registration.connect(admin).registerUser(
-                otherAccount.address,
-                ZeroAddress,
-                h('phone:no-tier1'),
-                h('email:no-tier1'),
-                ethers.ZeroHash,
-            );
+            await registerTrustless(otherAccount);
             const ts = await time.latest();
             await expect(
                 kycTiers.connect(admin).submitIDVerificationFor(
@@ -521,13 +573,17 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
          * gateway; instead it verifies the provider's ECDSA signature
          * directly against the typed-data digest.
          *
+         * RT-05: the contract enforces a per-provider sequential nonce
+         * (`kycProviderNonce[provider]`), so the payload must sign the
+         * current on-chain nonce rather than an arbitrary value.
+         *
          * @param subject  Subject address.
-         * @param nonceStr Nonce string.
+         * @param _label   Test label (unused; nonce is read on-chain).
          * @returns Signed payload tuple ready to spread into the call.
          */
         async function buildTier4Sig(
             subject: string,
-            nonceStr: string,
+            _label: string,
         ): Promise<{
             timestamp: number;
             nonce: string;
@@ -535,7 +591,7 @@ describe('OmniRegistrationKYCTiers — Tier-2/3/4 surface', function () {
             sig: string;
         }> {
             const ts = await time.latest();
-            const nonce = generateNonce(nonceStr);
+            const nonce = await kycTiers.kycProviderNonce(provider1.address);
             const deadline = ts + 3600;
             const domain = {
                 name: 'OmniRegistrationKYCTiers',

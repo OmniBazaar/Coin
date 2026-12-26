@@ -12,6 +12,7 @@
  */
 const { expect } = require('chai');
 const { ethers, upgrades } = require('hardhat');
+const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 describe('OmniRegistration — brand-release admin path', function () {
   let registration: any;
@@ -27,17 +28,52 @@ describe('OmniRegistration — brand-release admin path', function () {
 
   const VALIDATOR_ROLE = ethers.keccak256(ethers.toUtf8Bytes('VALIDATOR_ROLE'));
   const KYCTIERS_ROLE = ethers.keccak256(ethers.toUtf8Bytes('KYCTIERS_ROLE'));
+  const MOCK_SIG = '0x' + '00'.repeat(65);
 
   /** keccak256 of the lowercased username — must match the contract + clients. */
   function nameHash(name: string): string {
     return ethers.keccak256(ethers.toUtf8Bytes(name.toLowerCase()));
   }
 
-  /** Register `who` via the VALIDATOR_ROLE path (no email/phone hashes). */
+  /** Register `who` via the current trustless self-registration flow. */
   async function register(who: any): Promise<void> {
-    await registration
-      .connect(validator1)
-      .registerUser(who.address, ethers.ZeroAddress, ethers.ZeroHash, ethers.ZeroHash, ethers.ZeroHash);
+    const ts = await time.latest();
+    const deadline = ts + 3600;
+    const chainId = (await ethers.provider.getNetwork()).chainId;
+    const userSig = await who.signTypedData(
+      {
+        name: 'OmniRegistration',
+        version: '1',
+        chainId,
+        verifyingContract: await registration.getAddress(),
+      },
+      {
+        TrustlessRegistration: [
+          { name: 'user', type: 'address' },
+          { name: 'referrer', type: 'address' },
+          { name: 'deviceHash', type: 'bytes32' },
+          { name: 'deadline', type: 'uint256' },
+        ],
+      },
+      {
+        user: who.address,
+        referrer: ethers.ZeroAddress,
+        deviceHash: ethers.ZeroHash,
+        deadline,
+      },
+    );
+    await registration.connect(validator1).selfRegisterTrustlessFor(
+      who.address,
+      ethers.keccak256(ethers.toUtf8Bytes(`brand-${who.address}@test.com`)),
+      ts,
+      ethers.keccak256(ethers.toUtf8Bytes(`nonce-${who.address}-${ts}`)),
+      deadline,
+      MOCK_SIG,
+      ethers.ZeroAddress,
+      ethers.ZeroHash,
+      deadline,
+      userSig,
+    );
   }
 
   beforeEach(async function () {
@@ -60,9 +96,15 @@ describe('OmniRegistration — brand-release admin path', function () {
     });
     await registration.waitForDeployment();
 
-    // Roles: validator1 registers; owner (admin) bumps KYC tiers directly
-    // (kycTiersContract is unbound on a fresh proxy, so a KYCTIERS_ROLE holder
-    // can call bumpKycTier).
+    // Wire a mock attestation gateway so the trustless registration path
+    // (which verifies the email attestation through the gateway) is usable.
+    const MockGateway = await ethers.getContractFactory('MockGatewayForDecent');
+    const mockGateway = await MockGateway.deploy();
+    await mockGateway.waitForDeployment();
+    await registration.setAttestationGateway(await mockGateway.getAddress());
+
+    // Roles: owner (admin) bumps KYC tiers directly (kycTiersContract is
+    // unbound on a fresh proxy, so a KYCTIERS_ROLE holder can call bumpKycTier).
     await registration.grantRole(VALIDATOR_ROLE, validator1.address);
     await registration.grantRole(KYCTIERS_ROLE, owner.address);
 
@@ -70,7 +112,7 @@ describe('OmniRegistration — brand-release admin path', function () {
     await register(business);
     await registration.bumpKycTier(business.address, 4);
 
-    await register(lowTier); // stays Tier 1
+    await register(lowTier); // stays below Tier 4
 
     await register(namedTier4);
     await registration.bumpKycTier(namedTier4.address, 4);

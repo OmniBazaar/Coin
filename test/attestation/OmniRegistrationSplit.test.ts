@@ -17,6 +17,7 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { expect } = require('chai');
 const { ethers, upgrades } = require('hardhat');
+const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 const keccak256: (b: any) => string = ethers.keccak256;
 const toUtf8Bytes: (s: string) => Uint8Array = ethers.toUtf8Bytes;
@@ -37,6 +38,7 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
 
     const VALIDATOR_ROLE = keccak256(toUtf8Bytes('VALIDATOR_ROLE'));
     const KYCTIERS_ROLE = keccak256(toUtf8Bytes('KYCTIERS_ROLE'));
+    const MOCK_SIG = '0x' + '00'.repeat(65);
 
     function amlEnvelope(
         cleared: boolean,
@@ -64,25 +66,70 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
     }
 
     /**
-     * Register user on Base AND fake their Tier 1 by bumping it via the
-     * KYCTiers role (we hold the role in tests for convenience). This is
-     * a TEST shortcut — production-side Tier 1 lands via the trustless
-     * submitPhone+submitSocial flow.
+     * Register user on Base through the current trustless self-registration
+     * flow AND complete Tier 1 via the canonical trustless phone + social
+     * submits (mocked attestation gateway).
      */
-    async function registerAndTier1(addr: string): Promise<void> {
-        await registration.connect(admin).registerUser(
-            addr,
-            ethers.ZeroAddress,
-            keccak256(toUtf8Bytes('phone:' + addr)),
-            keccak256(toUtf8Bytes('email:' + addr)),
-            ethers.ZeroHash,
+    async function registerAndTier1(user: any): Promise<void> {
+        const ts = await time.latest();
+        const deadline = ts + 3600;
+        const chainId = (await ethers.provider.getNetwork()).chainId;
+        const userSig = await user.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: await registration.getAddress(),
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            {
+                user: user.address,
+                referrer: ethers.ZeroAddress,
+                deviceHash: ethers.ZeroHash,
+                deadline,
+            },
         );
-        // Phone+social trustless flow normally sets kycTier1CompletedAt on
-        // Base. For test ergonomics we don't replay that whole path; the
-        // KYCTiers Tier-2 gate reads `kycTier1CompletedAt` and we can't
-        // forge it through KYCTIERS_ROLE — so the Tier-2 happy-path test
-        // is skipped here and the cross-contract callback is exercised via
-        // the AML path which has no Tier-2 prerequisite.
+        await registration.connect(admin).selfRegisterTrustlessFor(
+            user.address,
+            keccak256(toUtf8Bytes('email:' + user.address)),
+            ts,
+            ethers.keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
+            ethers.ZeroAddress,
+            ethers.ZeroHash,
+            deadline,
+            userSig,
+        );
+        const ts2 = await time.latest();
+        await registration.connect(admin).submitPhoneVerificationFor(
+            user.address,
+            keccak256(toUtf8Bytes('phone:' + user.address)),
+            ethers.ZeroHash,
+            ts2,
+            ethers.keccak256(ethers.randomBytes(32)),
+            ts2 + 3600,
+            MOCK_SIG,
+        );
+        const ts3 = await time.latest();
+        await registration.connect(admin).submitSocialVerificationFor(
+            user.address,
+            keccak256(toUtf8Bytes('twitter:' + user.address)),
+            'twitter',
+            ethers.ZeroHash,
+            ts3,
+            ethers.keccak256(ethers.randomBytes(32)),
+            ts3 + 3600,
+            MOCK_SIG,
+        );
+        expect(await registration.hasKycTier1(user.address)).to.equal(true);
     }
 
     beforeEach(async function () {
@@ -151,8 +198,8 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
         //    role grant that unblocks Tier-2/3/4 promotions.
         await registration.grantRole(KYCTIERS_ROLE, await kycTiers.getAddress());
 
-        await registerAndTier1(user.address);
-        await registerAndTier1(other.address);
+        await registerAndTier1(user);
+        await registerAndTier1(other);
     });
 
     // ─────────────────────────────────────────── cross-contract callback ──
@@ -336,13 +383,16 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
         it('Base and KYCTiers each maintain their own currentCanonical', async function () {
             const PHONE_TYPEHASH = await registration.PHONE_VERIFICATION_TYPEHASH();
             const AML_TYPEHASH = await kycTiers.AML_CLEARANCE_TYPEHASH();
-            // Both contracts start with empty canonical for any (user, typehash).
+            // Base has a phone canonical because Tier-1 setup completed phone
+            // verification, but KYCTiers never stores Base's typehash chain.
             expect(await registration.currentCanonical(user.address, PHONE_TYPEHASH))
+                .to.not.equal(ethers.ZeroHash);
+            expect(await kycTiers.currentCanonical(user.address, PHONE_TYPEHASH))
+                .to.equal(ethers.ZeroHash);
+            // Neither contract has an AML canonical for this user yet.
+            expect(await registration.currentCanonical(user.address, AML_TYPEHASH))
                 .to.equal(ethers.ZeroHash);
             expect(await kycTiers.currentCanonical(user.address, AML_TYPEHASH))
-                .to.equal(ethers.ZeroHash);
-            // KYCTiers does not store Base's typehash chain (different storage slots).
-            expect(await kycTiers.currentCanonical(user.address, PHONE_TYPEHASH))
                 .to.equal(ethers.ZeroHash);
         });
     });
@@ -407,10 +457,13 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
         it('Base — recordEquivocation emits MisbehaviorRecorded for each common attester', async function () {
             const PHONE_TYPEHASH = await registration.PHONE_VERIFICATION_TYPEHASH();
             const { envA, envB } = await buildEquivocatingPhoneEnvelopes();
+            // Subject with no prior phone canonical (Tier-1 setup set one for
+            // `user`, so this first-attestation equivocation needs a fresh one).
+            const subject = ethers.Wallet.createRandom().address;
 
             const tx = await registration.recordEquivocation(
                 PHONE_TYPEHASH,
-                user.address,
+                subject,
                 ethers.ZeroHash, // shared supersedes parent
                 envA, '0xdead',
                 envB, '0xbeef',
@@ -443,10 +496,11 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
         it('Base — equivocation evidence is dedup-protected (re-submit is a no-op)', async function () {
             const PHONE_TYPEHASH = await registration.PHONE_VERIFICATION_TYPEHASH();
             const { envA, envB } = await buildEquivocatingPhoneEnvelopes();
+            const subject = ethers.Wallet.createRandom().address;
 
             // First submission attributes.
             await registration.recordEquivocation(
-                PHONE_TYPEHASH, user.address, ethers.ZeroHash,
+                PHONE_TYPEHASH, subject, ethers.ZeroHash,
                 envA, '0xdead', envB, '0xbeef',
             );
             const countAfter1 = await registration.getMisbehaviorCountInWindow(
@@ -459,7 +513,7 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
             // (audit Recommendation: prevents griefing).
             await expect(
                 registration.recordEquivocation(
-                    PHONE_TYPEHASH, user.address, ethers.ZeroHash,
+                    PHONE_TYPEHASH, subject, ethers.ZeroHash,
                     envA, '0xdead', envB, '0xbeef',
                 )
             ).to.be.reverted;
@@ -478,10 +532,11 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
             // reward-multiplier reduction; the contract layer never inflates
             // the count beyond "1 per detected equivocation".
             const PHONE_TYPEHASH = await registration.PHONE_VERIFICATION_TYPEHASH();
+            const subject = ethers.Wallet.createRandom().address;
 
             const { envA: a1, envB: b1 } = await buildEquivocatingPhoneEnvelopes();
             await registration.recordEquivocation(
-                PHONE_TYPEHASH, user.address, ethers.ZeroHash,
+                PHONE_TYPEHASH, subject, ethers.ZeroHash,
                 a1, '0xdead', b1, '0xbeef',
             );
             expect(
@@ -493,7 +548,7 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
             // so a new pair attributes a fresh event.
             const { envA: a2, envB: b2 } = await buildEquivocatingPhoneEnvelopes();
             await registration.recordEquivocation(
-                PHONE_TYPEHASH, user.address, ethers.ZeroHash,
+                PHONE_TYPEHASH, subject, ethers.ZeroHash,
                 a2, '0xdead', b2, '0xbeef',
             );
             const countAfter2 = await registration.getMisbehaviorCountInWindow(
@@ -552,7 +607,7 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
 
             const PHONE_TYPEHASH = await registration.PHONE_VERIFICATION_TYPEHASH();
             const { envA, envB } = await buildEquivocatingPhoneEnvelopes();
-            const evictee = user.address;
+            const evictee = ethers.Wallet.createRandom().address;
 
             // Reporter 1 lands first — the canonical attribution.
             await registration.connect(reporter1).recordEquivocation(
@@ -650,10 +705,11 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
             // contract layer never does.
             const PHONE_TYPEHASH = await registration.PHONE_VERIFICATION_TYPEHASH();
             const AML_TYPEHASH = await kycTiers.AML_CLEARANCE_TYPEHASH();
+            const subject = ethers.Wallet.createRandom().address;
 
             const { envA: pA, envB: pB } = await buildEquivocatingPhoneEnvelopes();
             await registration.recordEquivocation(
-                PHONE_TYPEHASH, user.address, ethers.ZeroHash,
+                PHONE_TYPEHASH, subject, ethers.ZeroHash,
                 pA, '0xdead', pB, '0xbeef',
             );
 
@@ -668,7 +724,7 @@ describe('OmniRegistration split — Base + KYCTiers + cross-contract callback',
             // Now the reverse — AML on KYCTiers.
             const { envA: aA, envB: aB } = await buildEquivocatingAmlEnvelopes();
             await kycTiers.recordEquivocation(
-                AML_TYPEHASH, user.address, ethers.ZeroHash,
+                AML_TYPEHASH, subject, ethers.ZeroHash,
                 aA, '0xdead', aB, '0xbeef',
             );
             expect(await registration.getMisbehaviorCountInWindow(

@@ -59,8 +59,8 @@ describe('LiquidityMining — Adversarial (Round 8)', function () {
   // ═══════════════════════════════════════════════════════════════════════
 
   describe('Finding 1: emergencyWithdraw MIN_STAKE_DURATION bypass', function () {
-    it('keeps emergencyWithdraw available before MIN_STAKE_DURATION but forfeits all rewards', async function () {
-      const { mining, xom, lp1, attacker } = await loadFixture(deployFixture);
+    it('blocks emergencyWithdraw before MIN_STAKE_DURATION while unpaused', async function () {
+      const { mining, attacker } = await loadFixture(deployFixture);
 
       // Stake, then let rewards accrue for an hour -- well under
       // MIN_STAKE_DURATION (1 day), so the stake timer has NOT elapsed.
@@ -73,12 +73,24 @@ describe('LiquidityMining — Adversarial (Round 8)', function () {
         mining.connect(attacker).withdraw(0, STAKE_AMOUNT)
       ).to.be.revertedWithCustomError(mining, 'MinStakeDurationNotMet');
 
-      // emergencyWithdraw is INTENTIONALLY available before
-      // MIN_STAKE_DURATION (escape hatch: users can always recover their
-      // LP, even while paused). The real security invariant is that it
-      // FORFEITS every XOM reward, so it cannot be abused to extract
-      // rewards via a flash stake. Assert that property unconditionally --
-      // the original test asserted nothing on the safe branch.
+      // emergencyWithdraw also enforces MIN_STAKE_DURATION while unpaused,
+      // closing the Round 8 bypass (B3 Finding 1).
+      await expect(
+        mining.connect(attacker).emergencyWithdraw(0)
+      ).to.be.revertedWithCustomError(mining, 'MinStakeDurationNotMet');
+    });
+
+    it('keeps emergencyWithdraw available when paused before MIN_STAKE_DURATION and forfeits all rewards', async function () {
+      const { mining, xom, lp1, owner, attacker } = await loadFixture(deployFixture);
+
+      // Stake, then let rewards accrue for an hour -- well under
+      // MIN_STAKE_DURATION (1 day), so the stake timer has NOT elapsed.
+      await mining.connect(attacker).stake(0, STAKE_AMOUNT);
+      await time.increase(3600);
+
+      // Pause opens the emergency escape hatch so users can always recover LP
+      await mining.connect(owner).pause();
+
       const xomBefore = await xom.balanceOf(attacker.address);
       const lpBefore = await lp1.balanceOf(attacker.address);
 

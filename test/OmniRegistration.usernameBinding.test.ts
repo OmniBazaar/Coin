@@ -19,6 +19,7 @@ describe('OmniRegistration — trustless username binding', function () {
   let chainId: bigint;
 
   const VALIDATOR_ROLE = ethers.keccak256(ethers.toUtf8Bytes('VALIDATOR_ROLE'));
+  const MOCK_SIG = '0x' + '00'.repeat(65);
 
   /** keccak256 of the lowercased username — must match the contract + clients. */
   function nameHash(name: string): string {
@@ -48,17 +49,59 @@ describe('OmniRegistration — trustless username binding', function () {
     return signer.signTypedData(domain, types, { user, usernameHash, deadline });
   }
 
-  /** Register `user` on-chain via the validator path so bindUsernameTrustless is reachable. */
-  async function register(user: any, phone: string, email: string): Promise<void> {
-    await registration
-      .connect(validator1)
-      .registerUser(
-        user.address,
-        ethers.ZeroAddress,
-        ethers.keccak256(ethers.toUtf8Bytes(phone)),
-        ethers.keccak256(ethers.toUtf8Bytes(email)),
-        ethers.ZeroHash,
-      );
+  /** Sign the TrustlessRegistration EIP-712 payload as `signer`. */
+  async function signTrustlessRegistration(
+    signer: any,
+    user: string,
+    referrer: string,
+    deadline: number,
+  ): Promise<string> {
+    const domain = {
+      name: 'OmniRegistration',
+      version: '1',
+      chainId,
+      verifyingContract: await registration.getAddress(),
+    };
+    const types = {
+      TrustlessRegistration: [
+        { name: 'user', type: 'address' },
+        { name: 'referrer', type: 'address' },
+        { name: 'deviceHash', type: 'bytes32' },
+        { name: 'deadline', type: 'uint256' },
+      ],
+    };
+    return signer.signTypedData(domain, types, {
+      user,
+      referrer,
+      deviceHash: ethers.ZeroHash,
+      deadline,
+    });
+  }
+
+  /** Register `user` via the current trustless self-registration flow. */
+  async function register(user: any, _phone: string, email: string): Promise<void> {
+    const ts = await time.latest();
+    const deadline = ts + 3600;
+    const emailHash = ethers.keccak256(ethers.toUtf8Bytes(email));
+    const nonce = ethers.keccak256(ethers.toUtf8Bytes(`register-${user.address}-${email}-${ts}`));
+    const userSig = await signTrustlessRegistration(
+      user,
+      user.address,
+      ethers.ZeroAddress,
+      deadline,
+    );
+    await registration.connect(relayer).selfRegisterTrustlessFor(
+      user.address,
+      emailHash,
+      ts,
+      nonce,
+      deadline,
+      MOCK_SIG,
+      ethers.ZeroAddress,
+      ethers.ZeroHash,
+      deadline,
+      userSig,
+    );
   }
 
   beforeEach(async function () {

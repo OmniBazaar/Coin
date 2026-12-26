@@ -108,6 +108,7 @@ describe('RWAAMMAdapter', function () {
                     await tokenIn.getAddress(),
                     await tokenOut.getAddress(),
                     amountIn,
+                    0,
                     recipient.address
                 )
             ).to.be.revertedWithCustomError(adapter, 'OnlyRouter');
@@ -121,6 +122,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
         });
@@ -137,6 +139,7 @@ describe('RWAAMMAdapter', function () {
                     ethers.ZeroAddress,
                     await tokenOut.getAddress(),
                     ethers.parseEther('100'),
+                    0,
                     recipient.address
                 )
             ).to.be.revertedWithCustomError(adapter, 'ZeroAddress');
@@ -148,6 +151,7 @@ describe('RWAAMMAdapter', function () {
                     await tokenIn.getAddress(),
                     ethers.ZeroAddress,
                     ethers.parseEther('100'),
+                    0,
                     recipient.address
                 )
             ).to.be.revertedWithCustomError(adapter, 'ZeroAddress');
@@ -158,6 +162,7 @@ describe('RWAAMMAdapter', function () {
                 adapter.connect(router).executeSwap(
                     await tokenIn.getAddress(),
                     await tokenOut.getAddress(),
+                    0,
                     0,
                     recipient.address
                 )
@@ -170,6 +175,7 @@ describe('RWAAMMAdapter', function () {
                     await tokenIn.getAddress(),
                     await tokenOut.getAddress(),
                     ethers.parseEther('100'),
+                    0,
                     ethers.ZeroAddress
                 )
             ).to.be.revertedWithCustomError(adapter, 'ZeroAddress');
@@ -224,6 +230,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 
@@ -231,6 +238,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 
@@ -245,6 +253,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 
@@ -265,6 +274,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 
@@ -279,6 +289,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 
@@ -299,6 +310,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 
@@ -319,6 +331,7 @@ describe('RWAAMMAdapter', function () {
                 await tokenIn.getAddress(),
                 await tokenOut.getAddress(),
                 amountIn,
+                0,
                 recipient.address
             );
 

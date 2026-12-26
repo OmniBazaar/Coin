@@ -17,6 +17,7 @@
  */
 const { expect } = require('chai');
 const { ethers, upgrades } = require('hardhat');
+const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 describe('OmniRegistration — temp-admin backfill flow', function () {
   let registration: any;
@@ -56,16 +57,53 @@ describe('OmniRegistration — temp-admin backfill flow', function () {
     await registration.waitForDeployment();
     originalImpl = await upgrades.erc1967.getImplementationAddress(await registration.getAddress());
 
+    // Wire a mock attestation gateway for the trustless registration flow.
+    const MockGateway = await ethers.getContractFactory('MockGatewayForDecent');
+    const mockGateway = await MockGateway.deploy();
+    await mockGateway.waitForDeployment();
+    await registration.setAttestationGateway(await mockGateway.getAddress());
+
     // userB: registered on-chain but no name bound (the WebApp cohort).
+    // Register through the current trustless path (email proof + user sig).
     await registration.grantRole(VALIDATOR_ROLE, validator1.address);
+    const ts = await time.latest();
+    const deadline = ts + 3600;
+    const chainId = (await ethers.provider.getNetwork()).chainId;
+    const userBSig = await userB.signTypedData(
+      {
+        name: 'OmniRegistration',
+        version: '1',
+        chainId,
+        verifyingContract: await registration.getAddress(),
+      },
+      {
+        TrustlessRegistration: [
+          { name: 'user', type: 'address' },
+          { name: 'referrer', type: 'address' },
+          { name: 'deviceHash', type: 'bytes32' },
+          { name: 'deadline', type: 'uint256' },
+        ],
+      },
+      {
+        user: userB.address,
+        referrer: ethers.ZeroAddress,
+        deviceHash: ethers.ZeroHash,
+        deadline,
+      },
+    );
     await registration
       .connect(validator1)
-      .registerUser(
+      .selfRegisterTrustlessFor(
         userB.address,
+        nameHash('b@x.io'),
+        ts,
+        ethers.keccak256(ethers.toUtf8Bytes(`nonce-${userB.address}-${ts}`)),
+        deadline,
+        '0x' + '00'.repeat(65),
         ethers.ZeroAddress,
         ethers.ZeroHash,
-        nameHash('b@x.io'),
-        ethers.ZeroHash,
+        deadline,
+        userBSig,
       );
 
     // Reserve a name so the reserved-set guard is exercised.

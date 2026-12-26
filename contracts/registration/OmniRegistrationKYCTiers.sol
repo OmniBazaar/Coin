@@ -771,6 +771,22 @@ contract OmniRegistrationKYCTiers is
         delete accreditedInvestorCertifiedAt[user];
         delete userKYCProvider[user];
         delete kycTier4CompletedAt[user];
+        // Clear canonical attestation chain heads so a cleanly unregistered
+        // address can re-attest with supersedes = 0.
+        delete currentCanonical[user][ID_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][ID_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][ADDRESS_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][ADDRESS_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][SELFIE_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][SELFIE_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][PERSONA_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][PERSONA_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][ACCREDITED_INVESTOR_TYPEHASH];
+        delete canonicalPayloadHash[user][ACCREDITED_INVESTOR_TYPEHASH];
+        delete currentCanonical[user][AML_CLEARANCE_TYPEHASH];
+        delete canonicalPayloadHash[user][AML_CLEARANCE_TYPEHASH];
+        delete currentCanonical[user][THIRD_PARTY_KYC_TYPEHASH];
+        delete canonicalPayloadHash[user][THIRD_PARTY_KYC_TYPEHASH];
     }
 
     /**
@@ -797,6 +813,15 @@ contract OmniRegistrationKYCTiers is
         // `submitThirdPartyKYCFor` gate), so it must also be cleared.
         delete kycTier4CompletedAt[user];
         delete userKYCProvider[user];
+        // Reset the Tier-3/Tier-4 canonical chain heads so the subject can
+        // re-attest after a sanctions reset. Tier-2 and accredited state are
+        // deliberately left untouched here.
+        delete currentCanonical[user][PERSONA_VERIFICATION_TYPEHASH];
+        delete canonicalPayloadHash[user][PERSONA_VERIFICATION_TYPEHASH];
+        delete currentCanonical[user][AML_CLEARANCE_TYPEHASH];
+        delete canonicalPayloadHash[user][AML_CLEARANCE_TYPEHASH];
+        delete currentCanonical[user][THIRD_PARTY_KYC_TYPEHASH];
+        delete canonicalPayloadHash[user][THIRD_PARTY_KYC_TYPEHASH];
     }
 
     /**

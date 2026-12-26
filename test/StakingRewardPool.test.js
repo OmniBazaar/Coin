@@ -877,13 +877,13 @@ describe("StakingRewardPool", function () {
         .withArgs(2, 250);
     });
 
-    it("executeAPRChange: should revert if timelock not elapsed", async function () {
+    it("executeAPRChange: applies immediately while Pioneer-phase timelock is 0", async function () {
       const { pool, admin } = await loadFixture(deployFixture);
+      expect(await pool.APR_TIMELOCK_DELAY()).to.equal(0n);
       await pool.connect(admin).proposeTierAPR(1, 550);
-      // Don't advance time
-      await expect(
-        pool.connect(admin).executeAPRChange()
-      ).to.be.revertedWithCustomError(pool, "APRTimelockNotElapsed");
+      // Delay is 0 during Pioneer phase, so execution is allowed in the same block window
+      await expect(pool.connect(admin).executeAPRChange()).to.not.be.reverted;
+      expect(await pool.tierAPR(1)).to.equal(550n);
     });
 
     it("executeAPRChange: should revert if no pending change", async function () {
@@ -1013,15 +1013,17 @@ describe("StakingRewardPool", function () {
         .withArgs(staker.address, staker2.address);
     });
 
-    it("executeContracts: should revert if timelock not elapsed", async function () {
+    it("executeContracts: applies immediately while Pioneer-phase timelock is 0", async function () {
       const { pool, admin, staker, staker2 } =
         await loadFixture(deployFixture);
+      expect(await pool.TIMELOCK_DELAY()).to.equal(0n);
       await pool
         .connect(admin)
         .proposeContracts(staker.address, staker2.address);
-      await expect(
-        pool.connect(admin).executeContracts()
-      ).to.be.revertedWithCustomError(pool, "TimelockNotElapsed");
+      // Delay is 0 during Pioneer phase, so execution is allowed immediately
+      await expect(pool.connect(admin).executeContracts()).to.not.be.reverted;
+      expect(await pool.omniCore()).to.equal(staker.address);
+      expect(await pool.xomToken()).to.equal(staker2.address);
     });
 
     it("executeContracts: should revert if no pending change", async function () {

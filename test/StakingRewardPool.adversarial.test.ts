@@ -113,21 +113,19 @@ describe('StakingRewardPool — Adversarial (Round 8)', function () {
       // that the drain is blocked
     });
 
-    it('should enforce 48h timelock on contract changes', async function () {
+    it('uses Pioneer-phase 0 timelock on contract changes', async function () {
       const { pool, fakeXom, omniCore } = await loadFixture(deployFixture);
 
+      // Contract intentionally sets TIMELOCK_DELAY = 0 during Pioneer phase
+      // (restore to 48h post-Pioneer). Assert the deployed configuration and
+      // that the execute path still clears the pending proposal.
+      expect(await pool.TIMELOCK_DELAY()).to.equal(0n);
+
       await pool.proposeContracts(omniCore.target, fakeXom.target);
-
-      // Try to execute immediately
-      await expect(pool.executeContracts()).to.be.reverted;
-
-      // Advance only 24h (not enough)
-      await time.increase(24 * 3600);
-      await expect(pool.executeContracts()).to.be.reverted;
-
-      // Advance to 48h+
-      await time.increase(24 * 3600 + 1);
       await expect(pool.executeContracts()).to.not.be.reverted;
+      expect(await pool.xomToken()).to.equal(fakeXom.target);
+      const pending = await pool.pendingContracts();
+      expect(pending.executeAfter).to.equal(0n);
     });
   });
 

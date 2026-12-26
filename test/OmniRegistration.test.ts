@@ -84,16 +84,128 @@ describe('OmniRegistration', function () {
     const MOCK_SIG: string = '0x' + '00'.repeat(65);
 
     /**
+     * Sign the TrustlessRegistration EIP-712 payload as `signer`.
+     */
+    async function signTrustlessRegistration(
+        signer: any,
+        user: string,
+        referrerAddr: string,
+        deadline: number,
+        deviceHash: string = ethers.ZeroHash,
+    ): Promise<string> {
+        const registrationAddress = await registration.getAddress();
+        const chainId = await ethers.provider.getNetwork().then(
+            (n: any) => n.chainId,
+        );
+        return signer.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: registrationAddress,
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            {
+                user,
+                referrer: referrerAddr,
+                deviceHash,
+                deadline,
+            },
+        );
+    }
+
+    /**
+     * Helper: register `user` via the current trustless self-registration
+     * flow (email proof accepted by the mocked attestation gateway).
+     */
+    async function registerTrustless(
+        user: any,
+        opts: {
+            referrer?: string;
+            emailH?: string;
+            deviceHash?: string;
+            caller?: any;
+        } = {},
+    ): Promise<any> {
+        const referrerAddr = opts.referrer ?? ZeroAddress;
+        const deviceHash = opts.deviceHash ?? ethers.ZeroHash;
+        const ts = await time.latest();
+        const deadline = ts + 3600;
+        const emailH = opts.emailH ?? keccak256(toUtf8Bytes(
+            `auto-${user.address}-${ts}-${Math.random()}`,
+        ));
+        const nonce = keccak256(toUtf8Bytes(
+            `reg-nonce-${user.address}-${ts}-${Math.random()}`,
+        ));
+        const userSig = await signTrustlessRegistration(
+            user, user.address, referrerAddr, deadline, deviceHash,
+        );
+        return registration.connect(opts.caller ?? validator1).selfRegisterTrustlessFor(
+            user.address,
+            emailH,
+            ts,
+            nonce,
+            deadline,
+            MOCK_SIG,
+            referrerAddr,
+            deviceHash,
+            deadline,
+            userSig,
+        );
+    }
+
+    /**
+     * Helper: complete Tier-1 for an already-registered user via the
+     * canonical trustless Phone + Social submits (mocked gateway).
+     */
+    async function submitPhoneAndSocial(
+        user: any,
+        phoneH: string,
+        socialH: string,
+        platform: string,
+    ): Promise<void> {
+        const ts = await time.latest();
+        await registration.connect(user).submitPhoneVerificationFor(
+            user.address,
+            phoneH,
+            ethers.ZeroHash,
+            ts,
+            keccak256(toUtf8Bytes(
+                `phone-nonce-${user.address}-${ts}-${Math.random()}`,
+            )),
+            ts + 3600,
+            MOCK_SIG,
+        );
+        const ts2 = await time.latest();
+        await registration.connect(user).submitSocialVerificationFor(
+            user.address, socialH, platform, ethers.ZeroHash,
+            ts2,
+            keccak256(toUtf8Bytes(
+                `social-nonce-${user.address}-${ts2}-${Math.random()}`,
+            )),
+            ts2 + 3600, MOCK_SIG,
+        );
+    }
+
+    /**
      * Helper: register `user` then complete Tier-1 by calling the
      * Phone + Social submits with the supplied phone hash + social hash.
      * Used by the referrer-setup path in `beforeEach` and by SYBIL-H02
      * tests that need a Tier-1 referrer.
      *
-     * @param user        Address to register.
-     * @param phoneH      Phone hash to use at registration + submit.
+     * @param user        Signer object to register.
+     * @param phoneH      Phone hash to submit for verification.
      * @param emailH      Email hash to record at registration.
      * @param socialH     Social hash for the Tier-1 promotion.
      * @param platform    Social platform ('twitter' / 'telegram').
+     * @param referrerAddr Optional referrer address.
      */
     async function registerAndTier1(
         user: any,
@@ -101,28 +213,10 @@ describe('OmniRegistration', function () {
         emailH: string,
         socialH: string,
         platform: string,
+        referrerAddr: string = ZeroAddress,
     ): Promise<void> {
-        await registration.connect(validator1).registerUser(
-            user.address,
-            ZeroAddress,
-            phoneH,
-            emailH,
-            ethers.ZeroHash,
-        );
-        // Tier-1 needs BOTH `usedPhoneHashes[reg.phoneHash]` AND a
-        // social hash. The phone hash was set + marked used at
-        // registerUser time, so submitPhoneVerificationFor would now
-        // revert with PhoneAlreadyVerified. Skip it and supply social
-        // alone — the contract reads `userSocialHashes[user]` + the
-        // already-marked phone hash to complete Tier 1.
-        const ts = await time.latest();
-        const nonce = keccak256(toUtf8Bytes(
-            `tier1-${user.address}-${ts}`,
-        ));
-        await registration.connect(user).submitSocialVerificationFor(
-            user.address, socialH, platform, ethers.ZeroHash,
-            ts, nonce, ts + 3600, MOCK_SIG,
-        );
+        await registerTrustless(user, { referrer: referrerAddr, emailH });
+        await submitPhoneAndSocial(user, phoneH, socialH, platform);
     }
 
     beforeEach(async function () {
@@ -205,149 +299,148 @@ describe('OmniRegistration', function () {
 
     describe('User Registration', function () {
         it('should register user with valid data', async function () {
-            const tx = await registration.connect(validator1).registerUser(
-                user1.address,
-                referrer.address,
-                phoneHash('+1-555-1111'),
-                emailHash('user1@test.com'),
-            ethers.ZeroHash,
-            );
+            const tx = await registerTrustless(user1, {
+                referrer: referrer.address,
+                emailH: emailHash('user1@test.com'),
+            });
 
             await expect(tx)
-                .to.emit(registration, 'UserRegistered')
-                .withArgs(user1.address, referrer.address, validator1.address, await time.latest());
+                .to.emit(registration, 'UserRegisteredTrustless')
+                .withArgs(user1.address, referrer.address, await time.latest());
 
             expect(await registration.isRegistered(user1.address)).to.be.true;
             expect(await registration.totalRegistrations()).to.equal(2);
         });
 
         it('should register user without referrer', async function () {
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                phoneHash('+1-555-2222'),
-                emailHash('user2@test.com'),
-            ethers.ZeroHash,
-            );
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('user2@test.com'),
+            });
 
             const reg = await registration.getRegistration(user1.address);
             expect(reg.referrer).to.equal(ZeroAddress);
         });
 
-        it('should set KYC tier 1 on registration', async function () {
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                phoneHash('+1-555-3333'),
-                emailHash('user3@test.com'),
-            ethers.ZeroHash,
-            );
+        it('should set KYC tier 0 on trustless registration (M-02)', async function () {
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('user3@test.com'),
+            });
 
-            const reg = await registration.getRegistration(user1.address);
+            let reg = await registration.getRegistration(user1.address);
+            expect(reg.kycTier).to.equal(0);
+
+            // Tier 1 is only granted once phone + social verification complete.
+            await submitPhoneAndSocial(
+                user1,
+                phoneHash('+1-555-3333'),
+                keccak256(toUtf8Bytes('twitter:user3')),
+                'twitter',
+            );
+            reg = await registration.getRegistration(user1.address);
             expect(reg.kycTier).to.equal(1);
         });
 
         it('should reject duplicate registration', async function () {
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                phoneHash('+1-555-4444'),
-                emailHash('user4@test.com'),
-            ethers.ZeroHash,
-            );
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('user4@test.com'),
+            });
 
             await expect(
-                registration.connect(validator1).registerUser(
-                    user1.address,
-                    ZeroAddress,
-                    phoneHash('+1-555-5555'),
-                    emailHash('user5@test.com'),
-                    ethers.ZeroHash,
-                    )
+                registerTrustless(user1, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('user5@test.com'),
+                })
             ).to.be.revertedWithCustomError(registration, 'AlreadyRegistered');
         });
 
         it('should reject duplicate phone hash', async function () {
             const phone = phoneHash('+1-555-6666');
 
-            await registration.connect(validator1).registerUser(
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('user6@test.com'),
+            });
+            await registerTrustless(user2, {
+                referrer: ZeroAddress,
+                emailH: emailHash('user7@test.com'),
+            });
+
+            const ts1 = await time.latest();
+            await registration.connect(user1).submitPhoneVerificationFor(
                 user1.address,
-                ZeroAddress,
                 phone,
-                emailHash('user6@test.com'),
-            ethers.ZeroHash,
+                ethers.ZeroHash,
+                ts1,
+                keccak256(toUtf8Bytes(`phone-dup-${user1.address}-${ts1}`)),
+                ts1 + 3600,
+                MOCK_SIG,
             );
 
+            const ts2 = await time.latest();
             await expect(
-                registration.connect(validator1).registerUser(
+                registration.connect(user2).submitPhoneVerificationFor(
                     user2.address,
-                    ZeroAddress,
                     phone, // Same phone
-                    emailHash('user7@test.com'),
                     ethers.ZeroHash,
-                    )
+                    ts2,
+                    keccak256(toUtf8Bytes(`phone-dup-${user2.address}-${ts2}`)),
+                    ts2 + 3600,
+                    MOCK_SIG,
+                )
             ).to.be.revertedWithCustomError(registration, 'PhoneAlreadyUsed');
         });
 
         it('should reject duplicate email hash', async function () {
             const email = emailHash('duplicate@test.com');
 
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                phoneHash('+1-555-7777'),
-                email,
-            ethers.ZeroHash,
-            );
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: email,
+            });
 
             await expect(
-                registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    phoneHash('+1-555-8888'),
-                    email, ethers.ZeroHash, // Same email
-                    )
+                registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: email, // Same email
+                })
             ).to.be.revertedWithCustomError(registration, 'EmailAlreadyUsed');
         });
 
         it('should reject self-referral', async function () {
             await expect(
-                registration.connect(validator1).registerUser(
-                    user1.address,
-                    user1.address, // Self-referral
-                    phoneHash('+1-555-1010'),
-                    emailHash('user10@test.com'),
-                    ethers.ZeroHash,
-                    )
+                registerTrustless(user1, {
+                    referrer: user1.address, // Self-referral
+                    emailH: emailHash('user10@test.com'),
+                })
             ).to.be.revertedWithCustomError(registration, 'SelfReferralNotAllowed');
         });
 
         it('should reject unregistered referrer', async function () {
             await expect(
-                registration.connect(validator1).registerUser(
-                    user1.address,
-                    user2.address, // user2 is not registered
-                    phoneHash('+1-555-1111'),
-                    emailHash('user11@test.com'),
-                    ethers.ZeroHash,
-                    )
+                registerTrustless(user1, {
+                    referrer: user2.address, // user2 is not registered
+                    emailH: emailHash('user11@test.com'),
+                })
             ).to.be.revertedWithCustomError(registration, 'InvalidReferrer');
         });
 
-        it('should reject validator as referrer', async function () {
-            // validator1 is processing the registration
+        it('should reject an unregistered validator as referrer', async function () {
+            // The legacy ValidatorCannotBeReferrer rule is retired; the
+            // trustless path requires the referrer to be a registered Tier-1
+            // user regardless of any caller role.
             await expect(
-                registration.connect(validator1).registerUser(
-                    user1.address,
-                    validator1.address, // validator1 trying to be referrer
-                    phoneHash('+1-555-1212'),
-                    emailHash('user12@test.com'),
-                    ethers.ZeroHash,
-                    )
-            ).to.be.revertedWithCustomError(registration, 'ValidatorCannotBeReferrer');
+                registerTrustless(user1, {
+                    referrer: validator1.address,
+                    emailH: emailHash('user12@test.com'),
+                })
+            ).to.be.revertedWithCustomError(registration, 'InvalidReferrer');
         });
 
         it('should reject unauthorized caller', async function () {
+            // Legacy VALIDATOR_ROLE-gated registration is permanently retired.
             await expect(
                 registration.connect(unauthorized).registerUser(
                     user1.address,
@@ -355,8 +448,30 @@ describe('OmniRegistration', function () {
                     phoneHash('+1-555-1313'),
                     emailHash('user13@test.com'),
                     ethers.ZeroHash,
-                    )
-            ).to.be.reverted;
+                )
+            ).to.be.revertedWithCustomError(registration, 'LegacyRegisterUserRetired');
+
+            // On the current path anyone may relay, but a caller cannot forge
+            // the subject's signature.
+            const ts = await time.latest();
+            const deadline = ts + 3600;
+            const wrongSig = await signTrustlessRegistration(
+                unauthorized, user1.address, ZeroAddress, deadline,
+            );
+            await expect(
+                registration.connect(unauthorized).selfRegisterTrustlessFor(
+                    user1.address,
+                    emailHash('user13-forged@test.com'),
+                    ts,
+                    keccak256(toUtf8Bytes(`unauth-${user1.address}-${ts}`)),
+                    deadline,
+                    MOCK_SIG,
+                    ZeroAddress,
+                    ethers.ZeroHash,
+                    deadline,
+                    wrongSig,
+                )
+            ).to.be.revertedWithCustomError(registration, 'InvalidUserSignature');
         });
     });
 
@@ -371,13 +486,10 @@ describe('OmniRegistration', function () {
      */
     describe('KYC Attestation (deprecated post-split)', function () {
         it('attestKYC always reverts LegacyAttestKYCRetired', async function () {
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                ethers.ZeroHash,
-                emailHash('legacy-attest@test.com'),
-                ethers.ZeroHash,
-            );
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('legacy-attest@test.com'),
+            });
             for (const v of [validator1, validator2, validator3, validator4]) {
                 await expect(
                     registration.connect(v).attestKYC(user1.address, 2),
@@ -388,13 +500,10 @@ describe('OmniRegistration', function () {
         });
 
         it('attestKYC reverts for every tier value, including the previously-invalid ones', async function () {
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                ethers.ZeroHash,
-                emailHash('legacy-attest-tiers@test.com'),
-                ethers.ZeroHash,
-            );
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('legacy-attest-tiers@test.com'),
+            });
             for (const tier of [0, 1, 2, 3, 4, 5]) {
                 await expect(
                     registration.connect(validator2).attestKYC(user1.address, tier),
@@ -407,13 +516,14 @@ describe('OmniRegistration', function () {
 
     describe('Bonus Eligibility', function () {
         beforeEach(async function () {
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                referrer.address,
+            await registerAndTier1(
+                user1,
                 phoneHash('+1-555-4000'),
-                emailHash('bonus-user@test.com')
-            ,
-                ethers.ZeroHash);
+                emailHash('bonus-user@test.com'),
+                keccak256(toUtf8Bytes('twitter:bonus-user')),
+                'twitter',
+                referrer.address,
+            );
         });
 
         it('should allow bonus claim immediately after registration', async function () {
@@ -509,13 +619,10 @@ describe('OmniRegistration', function () {
 
             // Register user1 without phone hash so trustless phone
             // verification can be tested.
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                ZeroAddress,
-                ethers.ZeroHash,
-                emailHash('trustless-user@test.com'),
-                ethers.ZeroHash,
-            );
+            await registerTrustless(user1, {
+                referrer: ZeroAddress,
+                emailH: emailHash('trustless-user@test.com'),
+            });
         });
 
         describe('setTrustedVerificationKey (deprecated post-split)', function () {
@@ -548,13 +655,10 @@ describe('OmniRegistration', function () {
 
             it('should verify phone with valid signature', async function () {
                 // Register a new user without phone verified yet
-                await registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    ethers.ZeroHash, // No phone hash
-                    emailHash('phone-test@test.com'),
-                    ethers.ZeroHash,
-                );
+                await registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('phone-test@test.com'),
+                });
 
                 const newPhoneHash = phoneHash('+1-555-7001');
                 const timestamp = await time.latest();
@@ -594,13 +698,10 @@ describe('OmniRegistration', function () {
 
             it('reverts PhoneAlreadyVerified when a phone is already attested', async function () {
                 // Register user2 + complete phone attestation once.
-                await registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    ethers.ZeroHash,
-                    emailHash('phone-already@test.com'),
-                    ethers.ZeroHash,
-                );
+                await registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('phone-already@test.com'),
+                });
                 const ts = await time.latest();
                 await registration.connect(user2).submitPhoneVerificationFor(
                     user2.address,
@@ -633,13 +734,10 @@ describe('OmniRegistration', function () {
                 );
 
                 // Register user2 with NO phone hash.
-                await registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    ethers.ZeroHash,
-                    emailHash('phone-shared@test.com'),
-                    ethers.ZeroHash,
-                );
+                await registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('phone-shared@test.com'),
+                });
                 const ts2 = await time.latest();
                 await expect(
                     registration.connect(user2).submitPhoneVerificationFor(
@@ -768,13 +866,10 @@ describe('OmniRegistration', function () {
                     ethers.ZeroHash, ts, generateNonce(), ts + 3600, mockSig,
                 );
 
-                await registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    phoneHash('+1-555-7011'),
-                    emailHash('dup-social@test.com'),
-                    ethers.ZeroHash,
-                );
+                await registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('dup-social@test.com'),
+                });
                 const ts2 = await time.latest();
                 await expect(
                     registration.connect(user2).submitSocialVerificationFor(
@@ -812,13 +907,10 @@ describe('OmniRegistration', function () {
         describe('hasKycTier1', function () {
             it('should return false before verifications', async function () {
                 // Register a fresh user
-                await registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    ethers.ZeroHash,
-                    emailHash('tier1-fresh@test.com'),
-                    ethers.ZeroHash,
-                );
+                await registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('tier1-fresh@test.com'),
+                });
                 expect(await registration.hasKycTier1(user2.address)).to.be.false;
             });
 
@@ -834,14 +926,11 @@ describe('OmniRegistration', function () {
             });
 
             it('should return false after social verification only', async function () {
-                // Fresh user2 has no phone marked used (registered with ZeroHash phone).
-                await registration.connect(validator1).registerUser(
-                    user2.address,
-                    ZeroAddress,
-                    ethers.ZeroHash, // no phone
-                    emailHash('tier1-social-only@test.com'),
-                    ethers.ZeroHash,
-                );
+                // Fresh user2 has no phone yet (trustless registration stores ZeroHash phone).
+                await registerTrustless(user2, {
+                    referrer: ZeroAddress,
+                    emailH: emailHash('tier1-social-only@test.com'),
+                });
                 const ts = await time.latest();
                 await registration.connect(user2).submitSocialVerificationFor(
                     user2.address,
@@ -1051,14 +1140,16 @@ describe('OmniRegistration', function () {
 
     describe('Admin Unregistration', function () {
         beforeEach(async function () {
-            // Register user1
-            await registration.connect(validator1).registerUser(
-                user1.address,
-                referrer.address,
+            // Register user1 with a referrer and complete Tier 1 so both
+            // email and phone reservations exist before unregistration.
+            await registerAndTier1(
+                user1,
                 phoneHash('+1-555-6000'),
-                emailHash('unregister-user@test.com')
-            ,
-                ethers.ZeroHash);
+                emailHash('unregister-user@test.com'),
+                keccak256(toUtf8Bytes('twitter:unregister-user')),
+                'twitter',
+                referrer.address,
+            );
         });
 
         it('should unregister user and clear hashes', async function () {
@@ -1067,6 +1158,7 @@ describe('OmniRegistration', function () {
 
             // Verify user is registered
             expect(await registration.isRegistered(user1.address)).to.be.true;
+            expect(await registration.usedPhoneHashes(phoneHashVal)).to.be.true;
 
             // Admin unregisters user
             const tx = await registration.connect(owner).adminUnregister(user1.address);
@@ -1079,14 +1171,49 @@ describe('OmniRegistration', function () {
             expect(await registration.isRegistered(user1.address)).to.be.false;
 
             // Verify email and phone hashes are cleared (can re-register with same)
-            await registration.connect(validator1).registerUser(
-                user2.address,
-                referrer.address,
-                phoneHashVal, // Same phone - should work now
-                emailHashVal  // Same email - should work now
-            , ethers.ZeroHash);
-
+            await registerTrustless(user2, {
+                referrer: referrer.address,
+                emailH: emailHashVal, // Same email - should work now
+            });
             expect(await registration.isRegistered(user2.address)).to.be.true;
+
+            const ts = await time.latest();
+            await registration.connect(user2).submitPhoneVerificationFor(
+                user2.address,
+                phoneHashVal, // Same phone - should work now
+                ethers.ZeroHash,
+                ts,
+                keccak256(toUtf8Bytes(`phone-reuse-${user2.address}-${ts}`)),
+                ts + 3600,
+                MOCK_SIG,
+            );
+            expect(await registration.usedPhoneHashes(phoneHashVal)).to.be.true;
+        });
+
+        it('allows the same address to re-register cleanly with released credentials', async function () {
+            const emailHashVal = emailHash('unregister-user@test.com');
+            const phoneHashVal = phoneHash('+1-555-6000');
+
+            await registration.connect(owner).adminUnregister(user1.address);
+            expect(await registration.isRegistered(user1.address)).to.be.false;
+
+            // Same address, same email — canonical email head was cleared so
+            // trustless registration (supersedes = 0) succeeds.
+            await registerTrustless(user1, { emailH: emailHashVal });
+            expect(await registration.isRegistered(user1.address)).to.be.true;
+
+            // Same phone can be submitted again after the canonical head reset.
+            const ts = await time.latest();
+            await registration.connect(user1).submitPhoneVerificationFor(
+                user1.address,
+                phoneHashVal,
+                ethers.ZeroHash,
+                ts,
+                keccak256(toUtf8Bytes(`phone-reregister-${user1.address}-${ts}`)),
+                ts + 3600,
+                MOCK_SIG,
+            );
+            expect(await registration.usedPhoneHashes(phoneHashVal)).to.be.true;
         });
 
         it('should decrement total registrations', async function () {
@@ -1111,13 +1238,10 @@ describe('OmniRegistration', function () {
 
         it('should batch unregister multiple users', async function () {
             // Register user2
-            await registration.connect(validator1).registerUser(
-                user2.address,
-                ZeroAddress,
-                phoneHash('+1-555-6001'),
-                emailHash('unregister-user2@test.com')
-            ,
-                ethers.ZeroHash);
+            await registerTrustless(user2, {
+                referrer: ZeroAddress,
+                emailH: emailHash('unregister-user2@test.com'),
+            });
 
             const countBefore = await registration.totalRegistrations();
 
@@ -1131,13 +1255,10 @@ describe('OmniRegistration', function () {
 
         it('should skip already unregistered users in batch', async function () {
             // Register user2
-            await registration.connect(validator1).registerUser(
-                user2.address,
-                ZeroAddress,
-                phoneHash('+1-555-6002'),
-                emailHash('unregister-user3@test.com')
-            ,
-                ethers.ZeroHash);
+            await registerTrustless(user2, {
+                referrer: ZeroAddress,
+                emailH: emailHash('unregister-user3@test.com'),
+            });
 
             // Unregister user1 first
             await registration.connect(owner).adminUnregister(user1.address);
@@ -1221,14 +1342,11 @@ describe('OmniRegistration', function () {
             tier0Referrer = signers[10];
 
             // Register tier0Referrer WITHOUT completing KYC Tier 1
-            // (has phone+email from registerUser but NO social verification)
-            await registration.connect(validator1).registerUser(
-                tier0Referrer.address,
-                ZeroAddress,
-                phoneHash('+1-555-9999'),
-                emailHash('tier0referrer@test.com'),
-                ethers.ZeroHash,
-            );
+            // (trustless email-only registration, no phone/social verification)
+            await registerTrustless(tier0Referrer, {
+                referrer: ZeroAddress,
+                emailH: emailHash('tier0referrer@test.com'),
+            });
 
             // Verify tier0Referrer does NOT have KYC Tier 1
             expect(await registration.hasKycTier1(tier0Referrer.address)).to.be.false;
@@ -1237,38 +1355,50 @@ describe('OmniRegistration', function () {
             expect(await registration.hasKycTier1(referrer.address)).to.be.true;
         });
 
-        it('registerUser should revert with Tier 0 referrer', async function () {
+        it('selfRegisterTrustless (direct) should revert with Tier 0 referrer', async function () {
+            const ts = await time.latest();
+            const deadline = ts + 3600;
+            const userSig = await signRegistration(
+                user2, user2.address, tier0Referrer.address, deadline,
+            );
+            const nonce = keccak256(toUtf8Bytes(`newuser-t0ref-${user2.address}-${ts}`));
             await expect(
-                registration.connect(validator1).registerUser(
-                    user2.address,
-                    tier0Referrer.address,
-                    phoneHash('+1-555-8001'),
+                registration.connect(user2).selfRegisterTrustless(
                     emailHash('newuser-t0ref@test.com'),
-                    ethers.ZeroHash,
+                    ts, nonce, deadline, mockSig,
+                    tier0Referrer.address, ethers.ZeroHash, deadline, userSig,
                 ),
             ).to.be.revertedWithCustomError(registration, 'ReferrerKycRequired');
         });
 
-        it('registerUser should succeed with Tier 1 referrer', async function () {
-            await registration.connect(validator1).registerUser(
-                user2.address,
-                referrer.address,
-                phoneHash('+1-555-8002'),
+        it('selfRegisterTrustless (direct) should succeed with Tier 1 referrer', async function () {
+            const ts = await time.latest();
+            const deadline = ts + 3600;
+            const userSig = await signRegistration(
+                user2, user2.address, referrer.address, deadline,
+            );
+            const nonce = keccak256(toUtf8Bytes(`newuser-t1ref-${user2.address}-${ts}`));
+            await registration.connect(user2).selfRegisterTrustless(
                 emailHash('newuser-t1ref@test.com'),
-                ethers.ZeroHash,
+                ts, nonce, deadline, mockSig,
+                referrer.address, ethers.ZeroHash, deadline, userSig,
             );
 
             const reg = await registration.getRegistration(user2.address);
             expect(reg.referrer).to.equal(referrer.address);
         });
 
-        it('registerUser should succeed with no referrer (address(0))', async function () {
-            await registration.connect(validator1).registerUser(
-                user2.address,
-                ZeroAddress,
-                phoneHash('+1-555-8003'),
+        it('selfRegisterTrustless (direct) should succeed with no referrer (address(0))', async function () {
+            const ts = await time.latest();
+            const deadline = ts + 3600;
+            const userSig = await signRegistration(
+                user2, user2.address, ZeroAddress, deadline,
+            );
+            const nonce = keccak256(toUtf8Bytes(`newuser-noref-${user2.address}-${ts}`));
+            await registration.connect(user2).selfRegisterTrustless(
                 emailHash('newuser-noref@test.com'),
-                ethers.ZeroHash,
+                ts, nonce, deadline, mockSig,
+                ZeroAddress, ethers.ZeroHash, deadline, userSig,
             );
 
             const reg = await registration.getRegistration(user2.address);

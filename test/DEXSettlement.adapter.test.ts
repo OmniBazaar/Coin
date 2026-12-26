@@ -163,18 +163,27 @@ describe("DEXSettlement V3.1 — Authorized Adapters", function () {
             expect(await dexSettlement.adapterTimelockExpiry(adapterAddr)).to.equal(0);
         });
 
-        it("Should revert before timelock expires", async function () {
+        it("Should enforce the adapter timelock before the expiry", async function () {
+            const delay = await dexSettlement.TIMELOCK_DELAY();
             const adapterAddr = await adapter.getAddress();
             await dexSettlement.scheduleAdapterAuth(adapterAddr, true);
 
-            // Only advance 24h (not enough)
-            await time.increase(24 * 60 * 60);
+            if (delay === 0n) {
+                // Pioneer phase: TIMELOCK_DELAY == 0, so the change applies
+                // on the next call with no pre-expiry window.
+                await expect(
+                    dexSettlement.applyAdapterAuth(adapterAddr)
+                ).to.emit(dexSettlement, "AdapterApplied");
+            } else {
+                // Only advance to one second before expiry (not enough)
+                await time.increase(Number(delay) - 1);
 
-            await expect(
-                dexSettlement.applyAdapterAuth(adapterAddr)
-            ).to.be.revertedWithCustomError(
-                dexSettlement, "AdapterTimelockNotExpired"
-            );
+                await expect(
+                    dexSettlement.applyAdapterAuth(adapterAddr)
+                ).to.be.revertedWithCustomError(
+                    dexSettlement, "AdapterTimelockNotExpired"
+                );
+            }
         });
 
         it("Should revert with no pending change", async function () {

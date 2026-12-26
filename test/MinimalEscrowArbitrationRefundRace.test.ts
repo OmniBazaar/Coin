@@ -150,12 +150,23 @@ describe('MinimalEscrow ↔ OmniArbitration — refund race', function () {
     // ── B4 connect: authorize the panel to drive this escrow ──
     await escrow.setArbitrationContract(arbitration.target);
 
+    // ── KYC source: arbitrator qualification reads KYC Tier 2 from
+    //    OmniRegistration (not OmniParticipation) since 2026-10-20 ──
+    const MockRegistration = await ethers.getContractFactory(
+      'MockOmniRegistration'
+    );
+    const mockRegistration = await MockRegistration.deploy();
+    await mockRegistration.waitForDeployment();
+    await arbitration.setRegistration(await mockRegistration.getAddress());
+
     // ── Register 5 qualified arbitrators ──
     for (const a of arbitrators) {
+      await mockRegistration.setKycTier2(a.address, true);
       await participation.setCanBeValidator(a.address, true);
       await participation.setTotalScore(a.address, 75);
-      await xom.transfer(a.address, STAKE);
-      await xom.connect(a).approve(arbitration.target, STAKE);
+      // Fund stake plus a seat bond (1x disputed amount) for panel votes.
+      await xom.transfer(a.address, STAKE + ESCROW_AMOUNT);
+      await xom.connect(a).approve(arbitration.target, ethers.MaxUint256);
       await arbitration.connect(a).registerArbitrator(STAKE);
     }
 
@@ -196,8 +207,11 @@ describe('MinimalEscrow ↔ OmniArbitration — refund race', function () {
     // Principal is still safely held by the escrow contract.
     expect(await xom.balanceOf(escrow.target)).to.equal(ESCROW_AMOUNT);
 
-    // Panel resolves RELEASE (seller wins).
+    // Panel resolves RELEASE (seller wins). Each judge must post its seat
+    // bond before casting a vote (panel hardening, 2026-10-20).
     const panel = await finalizeSelection(disputeId);
+    await arbitration.connect(bySigner[panel[0]]).postSeatBond(disputeId);
+    await arbitration.connect(bySigner[panel[1]]).postSeatBond(disputeId);
     await arbitration
       .connect(bySigner[panel[0]])
       .castVote(disputeId, VoteType.Release);

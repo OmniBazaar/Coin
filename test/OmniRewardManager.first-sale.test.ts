@@ -81,6 +81,36 @@ describe('OmniRewardManager — first-sale bonus E2E', function () {
     }
 
     /**
+     * Sign the EIP-712 TrustlessRegistration payload accepted by the current
+     * user-signed registration entry point.
+     */
+    async function signTrustlessRegistration(
+        signer: any,
+        user: string,
+        referrer: string,
+        deadline: number,
+    ): Promise<string> {
+        const chainId = (await ethers.provider.getNetwork()).chainId;
+        return signer.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: await omniRegistration.getAddress(),
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            { user, referrer, deviceHash: ethers.ZeroHash, deadline },
+        );
+    }
+
+    /**
      * Register a fresh wallet, complete KYC Tier 1, and fund it for gas.
      * Note: KYC Tier 1 is NOT a requirement of `claimFirstSaleBonus`, but
      * we attach it so the user could also claim welcome / referral bonuses
@@ -93,24 +123,46 @@ describe('OmniRewardManager — first-sale bonus E2E', function () {
             value: ethers.parseEther('0.5'),
         });
 
-        const phoneHash = keccak256(ethers.randomBytes(32));
-        const emailHash = keccak256(ethers.randomBytes(32));
-        await omniRegistration.connect(admin).registerUser(
-            wallet.address, ZeroAddress, phoneHash, emailHash,
-        ethers.ZeroHash,
+        const latest = await ethers.provider.getBlock('latest');
+        const ts = latest!.timestamp;
+        const deadline = ts + 3600;
+
+        const userSignature = await signTrustlessRegistration(
+            wallet, wallet.address, ZeroAddress, deadline,
+        );
+        await omniRegistration.connect(admin).selfRegisterTrustlessFor(
+            wallet.address,
+            keccak256(ethers.randomBytes(32)),
+            ts,
+            keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
+            ZeroAddress,
+            ethers.ZeroHash,
+            deadline,
+            userSignature,
         );
 
-        const platform = 'twitter';
-        const socialHash = keccak256(ethers.randomBytes(32));
-        const latest = await ethers.provider.getBlock('latest');
-        const socialTimestamp = latest!.timestamp;
-        const socialNonce = '0x' + Buffer.from(ethers.randomBytes(32)).toString('hex');
-        const socialDeadline = socialTimestamp + 3600;
-
-        // Social attestation via the (mocked) gateway; supersedes = 0 (first).
-        await omniRegistration.connect(wallet).submitSocialVerificationFor(
-            wallet.address, socialHash, platform, ethers.ZeroHash,
-            socialTimestamp, socialNonce, socialDeadline, MOCK_SIG,
+        // Phone + social attestations via the mocked gateway; supersedes = 0
+        // (first attestation for each typehash).
+        await omniRegistration.connect(admin).submitPhoneVerificationFor(
+            wallet.address,
+            keccak256(ethers.randomBytes(32)),
+            ethers.ZeroHash,
+            ts,
+            keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
+        );
+        await omniRegistration.connect(admin).submitSocialVerificationFor(
+            wallet.address,
+            keccak256(ethers.randomBytes(32)),
+            'twitter',
+            ethers.ZeroHash,
+            ts,
+            keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
         );
 
         return wallet;

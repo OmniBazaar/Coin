@@ -23,6 +23,7 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { expect } = require('chai');
 const { ethers, upgrades } = require('hardhat');
+const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 const keccak256: (b: any) => string = ethers.keccak256;
 const toUtf8Bytes: (s: string) => Uint8Array = ethers.toUtf8Bytes;
@@ -43,6 +44,51 @@ describe('OmniRegistration split audit — remediation regression tests', functi
 
     const VALIDATOR_ROLE = keccak256(toUtf8Bytes('VALIDATOR_ROLE'));
     const KYCTIERS_ROLE = keccak256(toUtf8Bytes('KYCTIERS_ROLE'));
+    const MOCK_SIG = '0x' + '00'.repeat(65);
+
+    /**
+     * Register `userSigner` through the current trustless self-registration
+     * flow (mocked attestation gateway accepts the email proof).
+     */
+    async function registerTrustless(userSigner: any, label: string): Promise<void> {
+        const ts = await time.latest();
+        const deadline = ts + 3600;
+        const chainId = (await ethers.provider.getNetwork()).chainId;
+        const userSig = await userSigner.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: await registration.getAddress(),
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            {
+                user: userSigner.address,
+                referrer: ethers.ZeroAddress,
+                deviceHash: ethers.ZeroHash,
+                deadline,
+            },
+        );
+        await registration.connect(admin).selfRegisterTrustlessFor(
+            userSigner.address,
+            keccak256(toUtf8Bytes(`email:${label}`)),
+            ts,
+            ethers.keccak256(ethers.randomBytes(32)),
+            deadline,
+            MOCK_SIG,
+            ethers.ZeroAddress,
+            ethers.ZeroHash,
+            deadline,
+            userSig,
+        );
+    }
 
     /**
      * Impersonate the KYCTiers proxy so we can call `bumpKycTier` from
@@ -124,27 +170,15 @@ describe('OmniRegistration split audit — remediation regression tests', functi
         await registration.grantRole(KYCTIERS_ROLE, kycTiersAddr);
         await registration.setKycTiersContract(kycTiersAddr);
 
-        // Register a couple of users
-        await registration.connect(admin).registerUser(
-            user.address,
-            ethers.ZeroAddress,
-            keccak256(toUtf8Bytes('phone:user')),
-            keccak256(toUtf8Bytes('email:user')),
-            ethers.ZeroHash,
-        );
-        await registration.connect(admin).registerUser(
-            other.address,
-            ethers.ZeroAddress,
-            keccak256(toUtf8Bytes('phone:other')),
-            keccak256(toUtf8Bytes('email:other')),
-            ethers.ZeroHash,
-        );
+        // Register a couple of users through the current trustless path
+        await registerTrustless(user, 'user');
+        await registerTrustless(other, 'other');
     });
 
     // ──────────────────────────────────────── H-01 hasKycTier passthroughs ──
 
     describe('H-01 — hasKycTier{2,3,4} passthrough views on Base', function () {
-        it('returns false for fresh user (kycTier=1 after register)', async function () {
+        it('returns false for fresh user (kycTier=0 after trustless registration)', async function () {
             expect(await registration.hasKycTier2(user.address)).to.equal(false);
             expect(await registration.hasKycTier3(user.address)).to.equal(false);
             expect(await registration.hasKycTier4(user.address)).to.equal(false);

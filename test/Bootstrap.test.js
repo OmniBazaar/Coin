@@ -833,6 +833,8 @@ describe("Bootstrap", function () {
     });
 
     it("Should reject publicIp containing forbidden characters (comma)", async function () {
+      // _validateIpFormat runs first and rejects the malformed IPv4 before
+      // the generic forbidden-character check can be reached.
       await expect(
         bootstrap.connect(node1).registerGatewayNode(
           "/ip4/127.0.0.1/tcp/14001",
@@ -844,10 +846,12 @@ describe("Bootstrap", function () {
           "203.0.113.1,evil",  // comma injection
           "NodeID-test"
         )
-      ).to.be.revertedWithCustomError(bootstrap, "ForbiddenCharacter");
+      ).to.be.revertedWithCustomError(bootstrap, "InvalidIpFormat");
     });
 
     it("Should reject publicIp containing forbidden characters (colon)", async function () {
+      // _validateIpFormat runs first and rejects the malformed IPv4 before
+      // the generic forbidden-character check can be reached.
       await expect(
         bootstrap.connect(node1).registerGatewayNode(
           "/ip4/127.0.0.1/tcp/14001",
@@ -859,7 +863,7 @@ describe("Bootstrap", function () {
           "203.0.113.1:9999",  // colon injection
           "NodeID-test"
         )
-      ).to.be.revertedWithCustomError(bootstrap, "ForbiddenCharacter");
+      ).to.be.revertedWithCustomError(bootstrap, "InvalidIpFormat");
     });
 
     it("Should reject nodeId containing forbidden characters", async function () {

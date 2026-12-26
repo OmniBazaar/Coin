@@ -3,9 +3,9 @@
  * @description SYBIL-Q-10 — same-device referral block.
  *
  * Coverage:
- *   • registerUser records `userDeviceHash` only for non-zero hashes
+ *   • trustless registration records `userDeviceHash` only for non-zero hashes
  *   • emits `DeviceHashRecorded` when a non-zero hash lands
- *   • registerUser reverts `SameDeviceReferral` when the referrer
+ *   • registration reverts `SameDeviceReferral` when the referrer
  *     already carries the same non-zero device hash
  *   • permitted when the referrer has a DIFFERENT recorded hash
  *   • permitted when the referrer has NO recorded hash (back-compat
@@ -20,9 +20,11 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { expect } = require('chai');
 const { ethers, upgrades } = require('hardhat');
+const { time } = require('@nomicfoundation/hardhat-network-helpers');
 
 const keccak256: (bytes: any) => string = ethers.keccak256;
 const toUtf8Bytes: (s: string) => Uint8Array = ethers.toUtf8Bytes;
+const MOCK_SIG: string = '0x' + '00'.repeat(65);
 
 describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function () {
     let registration: any;
@@ -34,6 +36,75 @@ describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function 
 
     const DEVICE_A = keccak256(toUtf8Bytes('device-fingerprint-A'));
     const DEVICE_B = keccak256(toUtf8Bytes('device-fingerprint-B'));
+
+    /**
+     * Sign the TrustlessRegistration EIP-712 payload as `signer`.
+     */
+    async function signTrustlessRegistration(
+        signer: any,
+        referrer: string,
+        deviceHash: string,
+        deadline: number,
+    ): Promise<string> {
+        const chainId = (await ethers.provider.getNetwork()).chainId;
+        return signer.signTypedData(
+            {
+                name: 'OmniRegistration',
+                version: '1',
+                chainId,
+                verifyingContract: await registration.getAddress(),
+            },
+            {
+                TrustlessRegistration: [
+                    { name: 'user', type: 'address' },
+                    { name: 'referrer', type: 'address' },
+                    { name: 'deviceHash', type: 'bytes32' },
+                    { name: 'deadline', type: 'uint256' },
+                ],
+            },
+            {
+                user: signer.address,
+                referrer,
+                deviceHash,
+                deadline,
+            },
+        );
+    }
+
+    /**
+     * Register `user` through the current trustless self-registration flow.
+     */
+    async function registerTrustless(
+        user: any,
+        opts: { referrer?: string; deviceHash?: string; email?: string } = {},
+    ): Promise<any> {
+        const referrer = opts.referrer ?? ethers.ZeroAddress;
+        const deviceHash = opts.deviceHash ?? ethers.ZeroHash;
+        const ts = await time.latest();
+        const deadline = ts + 3600;
+        const emailHash = keccak256(
+            toUtf8Bytes(opts.email ?? `devicehash-${user.address}-${ts}@example.com`),
+        );
+        const nonce = keccak256(toUtf8Bytes(`nonce-${user.address}-${ts}`));
+        const userSig = await signTrustlessRegistration(
+            user,
+            referrer,
+            deviceHash,
+            deadline,
+        );
+        return registration.connect(admin).selfRegisterTrustlessFor(
+            user.address,
+            emailHash,
+            ts,
+            nonce,
+            deadline,
+            MOCK_SIG,
+            referrer,
+            deviceHash,
+            deadline,
+            userSig,
+        );
+    }
 
     beforeEach(async function () {
         [owner, admin, referrerWallet, newUser, secondUser] =
@@ -53,22 +124,22 @@ describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function 
         });
         await registration.waitForDeployment();
 
+        const MockGateway = await ethers.getContractFactory('MockGatewayForDecent');
+        const mockGateway = await MockGateway.deploy();
+        await mockGateway.waitForDeployment();
+        await registration.setAttestationGateway(await mockGateway.getAddress());
+
         const VALIDATOR_ROLE = keccak256(toUtf8Bytes('VALIDATOR_ROLE'));
         await registration.grantRole(VALIDATOR_ROLE, admin.address);
     });
 
     // ────────────────────────────────────────────────── storage / event ──
 
-    it('records userDeviceHash on registerUser when deviceHash is non-zero', async () => {
-        await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('store-test@example.com')),
-                DEVICE_A,
-            );
+    it('records userDeviceHash on trustless registration when deviceHash is non-zero', async () => {
+        await registerTrustless(newUser, {
+            deviceHash: DEVICE_A,
+            email: 'store-test@example.com',
+        });
 
         expect(await registration.userDeviceHash(newUser.address)).to.equal(
             DEVICE_A,
@@ -76,15 +147,10 @@ describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function 
     });
 
     it('does NOT record userDeviceHash when deviceHash is zero (back-compat)', async () => {
-        await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('nodevice@example.com')),
-                ethers.ZeroHash,
-            );
+        await registerTrustless(newUser, {
+            deviceHash: ethers.ZeroHash,
+            email: 'nodevice@example.com',
+        });
 
         expect(await registration.userDeviceHash(newUser.address)).to.equal(
             ethers.ZeroHash,
@@ -92,15 +158,10 @@ describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function 
     });
 
     it('emits DeviceHashRecorded when a non-zero hash lands', async () => {
-        const tx = await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('event-test@example.com')),
-                DEVICE_A,
-            );
+        const tx = await registerTrustless(newUser, {
+            deviceHash: DEVICE_A,
+            email: 'event-test@example.com',
+        });
 
         await expect(tx)
             .to.emit(registration, 'DeviceHashRecorded')
@@ -108,148 +169,100 @@ describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function 
     });
 
     it('does NOT emit DeviceHashRecorded when deviceHash is zero', async () => {
-        const tx = await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('no-emit@example.com')),
-                ethers.ZeroHash,
-            );
+        const tx = await registerTrustless(newUser, {
+            deviceHash: ethers.ZeroHash,
+            email: 'no-emit@example.com',
+        });
 
         await expect(tx).to.not.emit(registration, 'DeviceHashRecorded');
     });
 
     // ────────────────────────────────────────────── referral collision ──
     //
-    // The `SameDeviceReferral` revert sits behind `ReferrerKycRequired`,
-    // and Tier-1 promotion requires either a wired attestation gateway
-    // (see `attestation/OmniRegistration.committee.test.ts`) or a direct
-    // storage write to `kycTier1CompletedAt[referrer]`. We promote the
-    // referrer via `hardhat_setStorageAt` so this file remains a focused
-    // unit test for the SYBIL-Q-10 surface.
-    //
-    // Mapping-slot derivation: `kycTier1CompletedAt` is the 11th
-    // declared state variable (verified via the existing ordering in
-    // `OmniRegistration.sol`); its slot is `10` (zero-indexed). For a
-    // `mapping(address => uint256)` the per-key slot is
-    // `keccak256(abi.encode(key, slot))`. If the OmniRegistration
-    // storage layout shifts in a future upgrade, this constant must
-    // move with it (caught by the `precondition` assertion below).
-    const KYC_TIER1_COMPLETED_AT_SLOT = 10n;
-
-    function tier1MappingSlot(addr: string): string {
-        // ethers.solidityPackedKeccak256 takes ['address','uint256'] tuple
-        // matching abi.encode(address,uint256).
-        return ethers.keccak256(
-            ethers.solidityPacked(
-                ['uint256', 'uint256'],
-                [
-                    BigInt(addr),
-                    KYC_TIER1_COMPLETED_AT_SLOT,
-                ],
-            ),
-        );
-    }
-
+    // The `SameDeviceReferral` revert sits behind `ReferrerKycRequired`.
+    // We complete Tier 1 for the referrer through the canonical mocked
+    // phone + social verification flow so this file remains focused on
+    // the SYBIL-Q-10 surface.
     async function promoteToTier1(addr: string) {
-        // Bootstrap kycTier1CompletedAt[addr] = 1 via direct storage write.
-        // Any non-zero value satisfies the contract's `!= 0` check.
-        const slot = tier1MappingSlot(addr);
-        await ethers.provider.send('hardhat_setStorageAt', [
-            await registration.getAddress(),
-            slot,
-            '0x' + '01'.padStart(64, '0'),
-        ]);
-        // Precondition: confirm the slot we wrote is actually the one
-        // the contract reads. If this fails, the storage layout
-        // assumption is wrong and the whole file needs review.
-        expect(await registration.kycTier1CompletedAt(addr)).to.equal(1n);
+        const ts = await time.latest();
+        await registration.connect(admin).submitPhoneVerificationFor(
+            addr,
+            keccak256(toUtf8Bytes(`phone:${addr}`)),
+            ethers.ZeroHash,
+            ts,
+            keccak256(toUtf8Bytes(`phone-nonce:${addr}:${ts}`)),
+            ts + 3600,
+            MOCK_SIG,
+        );
+        const ts2 = await time.latest();
+        await registration.connect(admin).submitSocialVerificationFor(
+            addr,
+            keccak256(toUtf8Bytes(`twitter:${addr}`)),
+            'twitter',
+            ethers.ZeroHash,
+            ts2,
+            keccak256(toUtf8Bytes(`social-nonce:${addr}:${ts2}`)),
+            ts2 + 3600,
+            MOCK_SIG,
+        );
+        expect(await registration.hasKycTier1(addr)).to.equal(true);
     }
 
-    it('rejects registerUser when referrer carries the same deviceHash', async () => {
+    it('rejects trustless registration when referrer carries the same deviceHash', async () => {
         // Step 1: register the referrer with DEVICE_A.
-        await registration
-            .connect(admin)
-            .registerUser(
-                referrerWallet.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('refdev@example.com')),
-                DEVICE_A,
-            );
+        await registerTrustless(referrerWallet, {
+            deviceHash: DEVICE_A,
+            email: 'refdev@example.com',
+        });
         await promoteToTier1(referrerWallet.address);
 
         // Step 2: try to register `newUser` referred by `referrerWallet`
         // with the SAME deviceHash. The contract should revert
         // `SameDeviceReferral`.
         await expect(
-            registration
-                .connect(admin)
-                .registerUser(
-                    newUser.address,
-                    referrerWallet.address,
-                    ethers.ZeroHash,
-                    keccak256(toUtf8Bytes('attacker@example.com')),
-                    DEVICE_A,
-                ),
+            registerTrustless(newUser, {
+                referrer: referrerWallet.address,
+                deviceHash: DEVICE_A,
+                email: 'attacker@example.com',
+            }),
         ).to.be.revertedWithCustomError(registration, 'SameDeviceReferral');
     });
 
-    it('allows registerUser when referrer carries a DIFFERENT deviceHash', async () => {
-        await registration
-            .connect(admin)
-            .registerUser(
-                referrerWallet.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('refdev2@example.com')),
-                DEVICE_A,
-            );
+    it('allows trustless registration when referrer carries a DIFFERENT deviceHash', async () => {
+        await registerTrustless(referrerWallet, {
+            deviceHash: DEVICE_A,
+            email: 'refdev2@example.com',
+        });
         await promoteToTier1(referrerWallet.address);
 
-        await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                referrerWallet.address,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('legit-user@example.com')),
-                DEVICE_B,
-            );
+        await registerTrustless(newUser, {
+            referrer: referrerWallet.address,
+            deviceHash: DEVICE_B,
+            email: 'legit-user@example.com',
+        });
 
         expect(await registration.userDeviceHash(newUser.address)).to.equal(
             DEVICE_B,
         );
     });
 
-    it('allows registerUser when referrer has NO recorded deviceHash (legacy back-compat)', async () => {
+    it('allows trustless registration when referrer has NO recorded deviceHash (legacy back-compat)', async () => {
         // Register the referrer WITHOUT a device hash (pre-upgrade flow).
-        await registration
-            .connect(admin)
-            .registerUser(
-                referrerWallet.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('legacy-ref@example.com')),
-                ethers.ZeroHash,
-            );
+        await registerTrustless(referrerWallet, {
+            deviceHash: ethers.ZeroHash,
+            email: 'legacy-ref@example.com',
+        });
         await promoteToTier1(referrerWallet.address);
         expect(
             await registration.userDeviceHash(referrerWallet.address),
         ).to.equal(ethers.ZeroHash);
 
         // New user CAN register against this referrer with any device hash.
-        await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                referrerWallet.address,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('legacy-newuser@example.com')),
-                DEVICE_A,
-            );
+        await registerTrustless(newUser, {
+            referrer: referrerWallet.address,
+            deviceHash: DEVICE_A,
+            email: 'legacy-newuser@example.com',
+        });
         expect(await registration.userDeviceHash(newUser.address)).to.equal(
             DEVICE_A,
         );
@@ -258,24 +271,14 @@ describe('OmniRegistration — SYBIL-Q-10 device-hash referral block', function 
     it('records and reads independently for two distinct users', async () => {
         // Two users with distinct device hashes should each have their
         // own recorded value, with no cross-pollution between rows.
-        await registration
-            .connect(admin)
-            .registerUser(
-                newUser.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('user-a@example.com')),
-                DEVICE_A,
-            );
-        await registration
-            .connect(admin)
-            .registerUser(
-                secondUser.address,
-                ethers.ZeroAddress,
-                ethers.ZeroHash,
-                keccak256(toUtf8Bytes('user-b@example.com')),
-                DEVICE_B,
-            );
+        await registerTrustless(newUser, {
+            deviceHash: DEVICE_A,
+            email: 'user-a@example.com',
+        });
+        await registerTrustless(secondUser, {
+            deviceHash: DEVICE_B,
+            email: 'user-b@example.com',
+        });
 
         expect(await registration.userDeviceHash(newUser.address)).to.equal(
             DEVICE_A,

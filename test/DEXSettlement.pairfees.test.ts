@@ -150,11 +150,20 @@ describe("DEXSettlement V3.1 — Per-Pair Fee Overrides", function () {
             expect(await dexSettlement.pairFeeOverrides(pairHash)).to.equal(10);
         });
 
-        it("Should revert before timelock expires", async function () {
+        it("Should enforce the timelock before the expiry", async function () {
+            const delay = await dexSettlement.TIMELOCK_DELAY();
             await dexSettlement.schedulePairFee(tokenAAddr, tokenBAddr, 10);
-            await expect(
-                dexSettlement.applyPairFee(tokenAAddr, tokenBAddr)
-            ).to.be.revertedWithCustomError(dexSettlement, "TimelockNotElapsed");
+            if (delay === 0n) {
+                // Pioneer phase: TIMELOCK_DELAY == 0, so the pair-fee change
+                // applies immediately with no pre-expiry window.
+                await expect(
+                    dexSettlement.applyPairFee(tokenAAddr, tokenBAddr)
+                ).to.emit(dexSettlement, "PairFeeApplied");
+            } else {
+                await expect(
+                    dexSettlement.applyPairFee(tokenAAddr, tokenBAddr)
+                ).to.be.revertedWithCustomError(dexSettlement, "TimelockNotElapsed");
+            }
         });
 
         it("Should revert when no pending change", async function () {

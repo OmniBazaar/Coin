@@ -117,10 +117,12 @@ describe("OmniCoin", function () {
   });
 
   describe("Burning", function () {
-    it("Should allow burner to burn tokens", async function () {
+    it("Should allow burner to burn tokens with allowance", async function () {
       const amount = ethers.parseEther("10000");
       const balanceBefore = await omniCoin.balanceOf(user1.address);
 
+      // burnFrom uses standard ERC20 allowance semantics; BURNER_ROLE no longer bypasses it
+      await omniCoin.connect(user1).approve(burner.address, amount);
       await omniCoin.connect(burner).burnFrom(user1.address, amount);
 
       const balanceAfter = await omniCoin.balanceOf(user1.address);
@@ -131,16 +133,22 @@ describe("OmniCoin", function () {
       const amount = ethers.parseEther("10000");
       const supplyBefore = await omniCoin.totalSupply();
 
+      await omniCoin.connect(user1).approve(burner.address, amount);
       await omniCoin.connect(burner).burnFrom(user1.address, amount);
 
       const supplyAfter = await omniCoin.totalSupply();
       expect(supplyBefore - supplyAfter).to.equal(amount);
     });
 
-    it("Should prevent non-burner from burning", async function () {
+    it("Should prevent burning without allowance", async function () {
       await expect(
         omniCoin.connect(user1).burnFrom(user2.address, ethers.parseEther("1000"))
-      ).to.be.revertedWithCustomError(omniCoin, "AccessControlUnauthorizedAccount");
+      ).to.be.revertedWithCustomError(omniCoin, "ERC20InsufficientAllowance");
+
+      // A BURNER_ROLE holder must also have allowance to burn another user's tokens
+      await expect(
+        omniCoin.connect(burner).burnFrom(user2.address, ethers.parseEther("1000"))
+      ).to.be.revertedWithCustomError(omniCoin, "ERC20InsufficientAllowance");
     });
 
     it("Should allow users to burn their own tokens", async function () {
@@ -313,7 +321,8 @@ describe("OmniCoin", function () {
       // User1 burns some of their tokens
       await omniCoin.connect(user1).burn(ethers.parseEther("25000"));
 
-      // Burner burns from User1
+      // Burner burns from User1 (requires ERC20 allowance)
+      await omniCoin.connect(user1).approve(burner.address, ethers.parseEther("25000"));
       await omniCoin.connect(burner).burnFrom(user1.address, ethers.parseEther("25000"));
 
       // Check final balance (started 100K + received 50K - burned 25K - burned 25K = 100K)
@@ -457,17 +466,21 @@ describe("OmniCoin", function () {
       await omniCoin.grantRole(BURNER_ROLE, user1.address);
       expect(await omniCoin.hasRole(BURNER_ROLE, user1.address)).to.be.true;
 
-      // user1 can now burn from user2
+      // burnFrom remains allowance-gated; the role alone does not grant a burn bypass
+      await expect(
+        omniCoin.connect(user1).burnFrom(user2.address, ethers.parseEther("100"))
+      ).to.be.revertedWithCustomError(omniCoin, "ERC20InsufficientAllowance");
+      await omniCoin.connect(user2).approve(user1.address, ethers.parseEther("100"));
       await omniCoin.connect(user1).burnFrom(user2.address, ethers.parseEther("100"));
 
       // Revoke from user1
       await omniCoin.revokeRole(BURNER_ROLE, user1.address);
       expect(await omniCoin.hasRole(BURNER_ROLE, user1.address)).to.be.false;
 
-      // user1 can no longer burn
+      // Allowance was consumed; user1 can no longer burn without a new approval
       await expect(
         omniCoin.connect(user1).burnFrom(user2.address, ethers.parseEther("100"))
-      ).to.be.revertedWithCustomError(omniCoin, "AccessControlUnauthorizedAccount");
+      ).to.be.revertedWithCustomError(omniCoin, "ERC20InsufficientAllowance");
     });
 
     it("Should prevent non-admin from revoking roles", async function () {
@@ -562,6 +575,8 @@ describe("OmniCoin", function () {
     });
 
     it("Should prevent burnFrom when paused", async function () {
+      // Approve before pausing so the allowance check passes and _burn hits the pause guard
+      await omniCoin.connect(user1).approve(burner.address, ethers.parseEther("100"));
       await omniCoin.pause();
 
       await expect(
@@ -651,6 +666,7 @@ describe("OmniCoin", function () {
 
     it("Should emit Transfer event on burnFrom", async function () {
       const amount = ethers.parseEther("1000");
+      await omniCoin.connect(user1).approve(burner.address, amount);
       await expect(omniCoin.connect(burner).burnFrom(user1.address, amount))
         .to.emit(omniCoin, "Transfer")
         .withArgs(user1.address, ethers.ZeroAddress, amount);

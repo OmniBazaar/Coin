@@ -109,7 +109,7 @@ describe('CommitteeAttestor — Invariant Fuzzing', function () {
             for (let i = 0; i < FUZZ_RUNS; i++) {
                 const n = Math.floor(rng() * 1000) + 1;
                 const m = Math.max(1, Math.floor(n * 0.67));
-                if (n >= 3 && n <= 31 && m * 3 >= n * 2 && m <= n) {
+                if (n >= 3 && n <= 31 && m * 3 >= n * 2 + 1 && m <= n) {
                     await attestor.init(n, m);
                     expect(await attestor.committeeSize()).to.equal(n);
                     expect(await attestor.quorumM()).to.equal(m);
@@ -134,7 +134,7 @@ describe('CommitteeAttestor — Invariant Fuzzing', function () {
                 const Factory2 = await getAttestorFactory();
                 const a = await Factory2.deploy();
                 await a.waitForDeployment();
-                if (m * 3 >= n * 2) {
+                if (m * 3 >= n * 2 + 1) {
                     await a.init(n, m);
                     expect(await a.committeeSize()).to.equal(n);
                 } else {
@@ -395,14 +395,16 @@ describe('CommitteeAttestor — Invariant Fuzzing', function () {
         });
 
         it('rejects unsorted-unique signatures', async () => {
-            const newSet = [...poolWallets];
-            const newSorted = sortByAddr(newSet).map((w) => w.address);
+            const sorted = sortByAddr(poolWallets);
+            const newSorted = sorted.map((w) => w.address);
             const digest = snapshotDigest(chainId, contractAddr, 2, 2000, newSorted);
-            // Sign with v1, v2, v3, v4 but put v2's sig before v1's
-            const sig1 = signEthMessage(poolWallets[1], digest);
-            const sig0 = signEthMessage(poolWallets[0], digest);
-            const sig2 = signEthMessage(poolWallets[2], digest);
-            const sig3 = signEthMessage(poolWallets[3], digest);
+            // Sort the signers by address, then deterministically swap the
+            // first two signatures so the order is always unsorted regardless
+            // of the random addresses generated in beforeEach.
+            const sig0 = signEthMessage(sorted[0], digest);
+            const sig1 = signEthMessage(sorted[1], digest);
+            const sig2 = signEthMessage(sorted[2], digest);
+            const sig3 = signEthMessage(sorted[3], digest);
             const sigs = concat([sig1, sig0, sig2, sig3]);
             await expect(
                 attestor.pushEligibleSetUpdate(newSorted, 2000, 2, sigs),
@@ -692,9 +694,9 @@ describe('CommitteeAttestor — Invariant Fuzzing', function () {
                 await b.waitForDeployment();
 
                 const nA = 3 + Math.floor(rng() * 10);
-                const mA = Math.max(Math.ceil((nA * 2) / 3), 1);
+                const mA = Math.max(Math.floor((nA * 2) / 3) + 1, 1);
                 const nB = 3 + Math.floor(rng() * 10);
-                const mB = Math.max(Math.ceil((nB * 2) / 3), 1);
+                const mB = Math.max(Math.floor((nB * 2) / 3) + 1, 1);
 
                 await a.init(nA, mA);
                 await b.init(nB, mB);

@@ -137,13 +137,14 @@ describe('AttestationFraudHandler', function () {
         it('records a pending 50% slash that finalizes after the challenge window', async function () {
             await configureVerifier([target.address]);
 
-            await expect(
-                handler.reportOutcomeOverturned(
-                    ethers.id('digestA'), '0x1111111111111111111111111111111111111111111111111111111111111111aa', ethers.id('digestB'), '0x1111111111111111111111111111111111111111111111111111111111111111bb', target.address,
-                ),
-            )
+            const tx = await handler.reportOutcomeOverturned(
+                ethers.id('digestA'), '0x1111111111111111111111111111111111111111111111111111111111111111aa', ethers.id('digestB'), '0x1111111111111111111111111111111111111111111111111111111111111111bb', target.address,
+            );
+            const receipt = await tx.wait();
+            const block = await ethers.provider.getBlock(receipt.blockNumber);
+            await expect(tx)
                 .to.emit(handler, 'OutcomeOverturnReported')
-                .withArgs(target.address, 0, STAKE / 2n, (await time.latest()) + 24 * 60 * 60);
+                .withArgs(target.address, 0, STAKE / 2n, block.timestamp + 24 * 60 * 60);
 
             // Before the window, finalize reverts.
             await expect(

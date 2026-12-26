@@ -136,6 +136,10 @@ describe("TS-Contract Integration (G10 Audit Remediation)", function () {
       );
       await vault.waitForDeployment();
 
+      // V2 init wires xomToken so XOM fee distributions push the 20%
+      // staking slice to the staking pool and the 10% slice to protocol.
+      await vault.connect(admin).initializeV2(user1.address, xom.target);
+
       // Grant roles
       const DEPOSITOR_ROLE = await vault.DEPOSITOR_ROLE();
       const BRIDGE_ROLE = await vault.BRIDGE_ROLE();
@@ -570,6 +574,10 @@ describe("TS-Contract Integration (G10 Audit Remediation)", function () {
       );
       await vault.waitForDeployment();
 
+      // V2 init wires xomToken so XOM fee distributions push the 20%
+      // staking slice to the staking pool and the 10% slice to protocol.
+      await vault.connect(admin).initializeV2(user1.address, xom.target);
+
       // Grant roles on vault
       const DEPOSITOR_ROLE = await vault.DEPOSITOR_ROLE();
       const BRIDGE_ROLE = await vault.BRIDGE_ROLE();
@@ -788,6 +796,10 @@ describe("TS-Contract Integration (G10 Audit Remediation)", function () {
         }
       );
       await vault.waitForDeployment();
+
+      // V2 init wires xomToken so the marketplace tx-fee staking slice
+      // (20%) is pushed to the staking pool rather than protocol.
+      await vault.connect(admin).initializeV2(user1.address, xom.target);
 
       // Grant DEPOSITOR_ROLE to depositor
       const DEPOSITOR_ROLE = await vault.DEPOSITOR_ROLE();
@@ -1077,6 +1089,10 @@ describe("TS-Contract Integration (G10 Audit Remediation)", function () {
         }
       );
       await vault.waitForDeployment();
+
+      // V2 init wires xomToken so XOM fee distributions push the 20%
+      // staking slice to the staking pool and the 10% slice to protocol.
+      await vault.connect(admin).initializeV2(user1.address, xom.target);
 
       // Deploy ENS with vault as feeVault
       const OmniENS = await ethers.getContractFactory("OmniENS");

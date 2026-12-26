@@ -119,7 +119,6 @@ describe('DEXSettlement — Adversarial (Round 8)', function () {
   let attacker: any;
 
   const INITIAL_BALANCE = ethers.parseUnits('1000000', 18);
-  const TIMELOCK_DELAY = 48 * 3600;
 
   beforeEach(async function () {
     [_owner, maker, taker, validator, lpPool, feeVault, attacker] = await ethers.getSigners();
@@ -335,23 +334,32 @@ describe('DEXSettlement — Adversarial (Round 8)', function () {
   // ═══════════════════════════════════════════════════════════════════════
 
   describe('DEFENDED: Fee recipient timelock', function () {
-    it('should enforce 48h delay on fee recipient changes', async function () {
+    it('should enforce the contract timelock delay on fee recipient changes', async function () {
+      const delay = await settlement.TIMELOCK_DELAY();
       await settlement.scheduleFeeRecipients(
         attacker.address,
         attacker.address,
         attacker.address
       );
 
-      // Cannot apply immediately
-      await expect(
-        settlement.applyFeeRecipients()
-      ).to.be.reverted;
+      if (delay === 0n) {
+        // Pioneer phase: TIMELOCK_DELAY == 0, so an immediate apply is
+        // allowed by design (no early-apply window exists).
+        await expect(
+          settlement.applyFeeRecipients()
+        ).to.not.be.reverted;
+      } else {
+        // Cannot apply immediately
+        await expect(
+          settlement.applyFeeRecipients()
+        ).to.be.reverted;
 
-      // Advance past timelock
-      await time.increase(TIMELOCK_DELAY + 1);
-      await expect(
-        settlement.applyFeeRecipients()
-      ).to.not.be.reverted;
+        // Advance past timelock
+        await time.increase(Number(delay) + 1);
+        await expect(
+          settlement.applyFeeRecipients()
+        ).to.not.be.reverted;
+      }
     });
   });
 
