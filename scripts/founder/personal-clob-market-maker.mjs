@@ -44,9 +44,18 @@
  *   node personal-clob-market-maker.mjs --key-dir . --dry-run
  *   node personal-clob-market-maker.mjs --key-dir . --execute
  *   node personal-clob-market-maker.mjs --key-dir . --approve --execute
+ *   node personal-clob-market-maker.mjs --key-dir . --approve --approve-usdc 250 --approve-xom 2500000 --execute
  *   node personal-clob-market-maker.mjs --key-dir . --cancel-all --execute
  *   node personal-clob-market-maker.mjs --key-dir . --replace --execute
+ *   node personal-clob-market-maker.mjs --key-dir . --replace --execute --auto-approve
  *   node personal-clob-market-maker.mjs --key-dir . --level-usd 5 --dry-run
+ *
+ * Allowance durability: `--approve` establishes a durable allowance (default
+ * 2,500,000 XOM / 250 USDC, never lower than the current quote caps) rather
+ * than one cycle's $6 bid cap. `--auto-approve` (used by the loop script)
+ * renews that durable allowance automatically when the ONLY remaining
+ * blocker is XOM_ALLOWANCE or USDC_ALLOWANCE; every other blocker still
+ * stops quoting.
  *
  * The key is found by RICK_KEY_FILE / MM_KEY_FILE, MM_PRIVATE_KEY, --key-file,
  * or by deriving the address from every key file in --key-dir until one
@@ -140,7 +149,61 @@ export const DEFAULT_CONFIG = {
   minOrderXom: 1,
 };
 
+// Durable approval targets. One allowance approval must survive many fill
+// cycles, otherwise every few fills leaves allowance below the per-cycle bid
+// cap and --replace cancels the book and refuses to quote (the block seen on
+// 2026-12-26 after 182 fills consumed the original 125 USDC approval).
+export const DEFAULT_APPROVE_XOM = 2_500_000;
+export const DEFAULT_APPROVE_USDC = 250;
+
 // ───────────────────────────── pure helpers ─────────────────────────────
+
+/**
+ * Resolve the allowance amounts `--approve` should establish. These are
+ * intentionally larger than one cycle's quote cap: the per-cycle caps in
+ * DEFAULT_CONFIG still bound every order; the ERC-20 allowance is the
+ * spending permit that must not run dry after one fill.
+ * @param opts - optional config override and CLI/env raw values.
+ * @returns Human-readable exact XOM and USDC approval targets.
+ */
+export function resolveApproveAmounts({ config = DEFAULT_CONFIG, approveXom, approveUsdc } = {}) {
+  const cfg = { ...DEFAULT_CONFIG, ...config };
+  const parsePositive = (raw, fallback, label) => {
+    const value = raw === undefined || raw === null || raw === "" ? fallback : Number(raw);
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`${label} must be a positive number (got ${JSON.stringify(raw)})`);
+    }
+    return value;
+  };
+  const xom = parsePositive(
+    approveXom,
+    Math.max(DEFAULT_APPROVE_XOM, cfg.maxXomAskCommit),
+    "--approve-xom / MM_APPROVE_XOM",
+  );
+  const usdc = parsePositive(
+    approveUsdc,
+    Math.max(DEFAULT_APPROVE_USDC, cfg.maxUsdcBidCommit),
+    "--approve-usdc / MM_APPROVE_USDC",
+  );
+  if (xom < cfg.maxXomAskCommit) {
+    throw new Error(`--approve-xom ${xom} < max ask commitment ${cfg.maxXomAskCommit}`);
+  }
+  if (usdc < cfg.maxUsdcBidCommit) {
+    throw new Error(`--approve-usdc ${usdc} < max bid commitment ${cfg.maxUsdcBidCommit}`);
+  }
+  return { xom: String(xom), usdc: String(usdc) };
+}
+
+/** True when blockers exist and every one is an allowance shortfall. */
+export function isAllowanceOnlyBlockers(blockers) {
+  return (
+    Array.isArray(blockers) &&
+    blockers.length > 0 &&
+    blockers.every(
+      (b) => b?.code === "USDC_ALLOWANCE" || b?.code === "XOM_ALLOWANCE",
+    )
+  );
+}
 
 /**
  * Resolve a per-side USDC commitment cap from a per-level budget.
@@ -461,6 +524,36 @@ async function fetchCanonicalReference() {
   }
 }
 
+async function sendAllowanceApprovals({ wallet, provider, maker, approveAmounts, execute }) {
+  const erc20Abi = [
+    "function allowance(address,address) view returns (uint256)",
+    "function approve(address,uint256) returns (bool)",
+  ];
+  const targets = [
+    { token: "XOM", address: XOM, decimals: 18, amount: parseUnits(String(approveAmounts.xom), 18) },
+    { token: "USDC", address: USDC, decimals: 6, amount: parseUnits(String(approveAmounts.usdc), 6) },
+  ];
+  for (const t of targets) {
+    const c = new Contract(t.address, erc20Abi, provider);
+    const current = await c.allowance(maker, DEX_SETTLEMENT);
+    if (current >= t.amount) {
+      log(`${t.token} allowance already sufficient: ${formatUnits(current, t.decimals)} (target ${formatUnits(t.amount, t.decimals)})`);
+      continue;
+    }
+    log(`${t.token} allowance ${formatUnits(current, t.decimals)} < target ${formatUnits(t.amount, t.decimals)}`);
+    if (!execute) {
+      log(`DRY-RUN approve: would approve ${formatUnits(t.amount, t.decimals)} ${t.token} to DEXSettlement`);
+      continue;
+    }
+    const tx = await c.connect(wallet).approve(DEX_SETTLEMENT, t.amount, { gasPrice: 2n });
+    log(`${t.token} approve tx ${tx.hash}`);
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error(`${t.token} approve reverted`);
+    log(`${t.token} approve confirmed in block ${receipt.blockNumber}`);
+  }
+  if (!execute) log("DRY-RUN approve: nothing sent (add --execute to send)");
+}
+
 async function readBalancesAndAllowances(provider, owner) {
   const erc20 = [
     "function balanceOf(address) view returns (uint256)",
@@ -617,6 +710,7 @@ async function main() {
   const execute = hasFlag(argv, "--execute");
   const cancelAll = hasFlag(argv, "--cancel-all");
   const approve = hasFlag(argv, "--approve");
+  const autoApprove = hasFlag(argv, "--auto-approve");
   const replace = hasFlag(argv, "--replace");
   const keyDir = argValue(argv, "--key-dir") || process.env.MM_KEY_DIR || "";
   const keyFile = argValue(argv, "--key-file") || "";
@@ -638,9 +732,14 @@ async function main() {
     config.maxUsdcAskCommit = sideCap;
     config.maxUsdcBidCommit = sideCap;
   }
+  const approveAmounts = resolveApproveAmounts({
+    config,
+    approveXom: argValue(argv, "--approve-xom") ?? process.env.MM_APPROVE_XOM,
+    approveUsdc: argValue(argv, "--approve-usdc") ?? process.env.MM_APPROVE_USDC,
+  });
   const killSwitch = existsSync(killFile);
 
-  log(`mode=${execute ? "EXECUTE" : "DRY-RUN"}${cancelAll ? " cancel-all" : ""}${replace ? " replace" : ""} maker=${config.maker} api=${API_URL} levelUsd=$${levelUsd} sideCap=$${config.maxUsdcBidCommit}`);
+  log(`mode=${execute ? "EXECUTE" : "DRY-RUN"}${cancelAll ? " cancel-all" : ""}${replace ? " replace" : ""}${autoApprove ? " auto-approve" : ""} maker=${config.maker} api=${API_URL} levelUsd=$${levelUsd} sideCap=$${config.maxUsdcBidCommit}`);
   log(`USDC cap: $${levelUsd} per level × ${config.levelsPerSide} levels = $${config.maxUsdcBidCommit} per side (use --level-usd to change both sides)`);
   if (killSwitch) log(`KILL SWITCH PRESENT: ${killFile}`);
 
@@ -675,33 +774,8 @@ async function main() {
 
   if (approve) {
     if (!wallet) throw new Error("--approve requires a loaded key (RICK_KEY_FILE / MM_KEY_FILE / MM_PRIVATE_KEY)");
-    const erc20Abi = [
-      "function allowance(address,address) view returns (uint256)",
-      "function approve(address,uint256) returns (bool)",
-    ];
-    const targets = [
-      { token: "XOM", address: XOM, decimals: 18, amount: parseUnits(String(config.maxXomAskCommit), 18) },
-      { token: "USDC", address: USDC, decimals: 6, amount: parseUnits(String(config.maxUsdcBidCommit), 6) },
-    ];
-    for (const t of targets) {
-      const c = new Contract(t.address, erc20Abi, provider);
-      const current = await c.allowance(maker, DEX_SETTLEMENT);
-      if (current >= t.amount) {
-        log(`${t.token} allowance already sufficient: ${formatUnits(current, t.decimals)}`);
-        continue;
-      }
-      log(`${t.token} allowance ${formatUnits(current, t.decimals)} < ${formatUnits(t.amount, t.decimals)}`);
-      if (!execute) {
-        log(`DRY-RUN approve: would approve ${formatUnits(t.amount, t.decimals)} ${t.token} to DEXSettlement`);
-        continue;
-      }
-      const tx = await c.connect(wallet).approve(DEX_SETTLEMENT, t.amount, { gasPrice: 2n });
-      log(`${t.token} approve tx ${tx.hash}`);
-      const receipt = await tx.wait();
-      if (!receipt || receipt.status !== 1) throw new Error(`${t.token} approve reverted`);
-      log(`${t.token} approve confirmed in block ${receipt.blockNumber}`);
-    }
-    if (!execute) log("DRY-RUN approve: nothing sent (add --execute to send)");
+    log(`durable approval targets: XOM=${approveAmounts.xom} USDC=${approveAmounts.usdc} (override with --approve-xom / --approve-usdc)`);
+    await sendAllowanceApprovals({ wallet, provider, maker, approveAmounts, execute });
     return;
   }
 
@@ -772,7 +846,7 @@ async function main() {
   }
 
   // 7. Balances, allowances and state/loss cap.
-  const { balances, allowances } = await readBalancesAndAllowances(provider, maker);
+  let { balances, allowances } = await readBalancesAndAllowances(provider, maker);
   log(`balances: XOM=${balances.xom.toFixed(6)} USDC=${balances.usdc.toFixed(6)} nativeXOM=${balances.nativeXom.toFixed(6)}`);
   log(`allowance to DEXSettlement: XOM=${allowances.xom.toFixed(6)} USDC=${allowances.usdc.toFixed(6)}`);
 
@@ -806,7 +880,7 @@ async function main() {
   });
   log(`pilot inventory: ${pilotXom.toFixed(2)} XOM + ${pilotUsdc.toFixed(2)} USDC; mark-to-market PnL vs baseline: $${pilotPnlUsd.toFixed(2)} (loss cap $${config.maxLossUsd})`);
 
-  const blockers = evaluateBlockers({
+  let blockers = evaluateBlockers({
     reference,
     config,
     balances,
@@ -826,6 +900,9 @@ async function main() {
   }
 
   if (!execute) {
+    if (autoApprove && isAllowanceOnlyBlockers(blockers)) {
+      log(`DRY-RUN auto-approve: would approve XOM=${approveAmounts.xom} USDC=${approveAmounts.usdc} and clear these allowance blockers on --execute`);
+    }
     // Optional signature/recovery proof (no broadcast).
     if (wallet) {
       const nonce = await fetchNonce(maker).catch(() => "1");
@@ -851,6 +928,34 @@ async function main() {
       log(`cancel ${o.id}: HTTP ${r.status} ${r.body?.success ? "ok" : JSON.stringify(r.body?.error ?? r.body)}`);
     }
     return;
+  }
+  if (autoApprove && isAllowanceOnlyBlockers(blockers)) {
+    log(`auto-approve: only allowance blockers remain (${blockers.map((b) => b.code).join(", ")}); approving durable targets XOM=${approveAmounts.xom} USDC=${approveAmounts.usdc}`);
+    try {
+      await sendAllowanceApprovals({ wallet, provider, maker, approveAmounts, execute: true });
+      const refreshed = await readBalancesAndAllowances(provider, maker);
+      balances = refreshed.balances;
+      allowances = refreshed.allowances;
+      log(`allowance to DEXSettlement after auto-approve: XOM=${allowances.xom.toFixed(6)} USDC=${allowances.usdc.toFixed(6)}`);
+      blockers = evaluateBlockers({
+        reference,
+        config,
+        balances,
+        allowances,
+        openOrders,
+        openOrdersReplaced: replace,
+        planOrders: executablePlan,
+        killSwitch,
+        pilotPnlUsd: pilotPnlUsd,
+      });
+      if (blockers.length > 0) {
+        for (const b of blockers) log(`BLOCKER after auto-approve ${b.code}: ${b.detail}`);
+      } else {
+        log("no blockers after auto-approve");
+      }
+    } catch (e) {
+      log(`auto-approve failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   if (openOrders.length > 0 && !replace) {
     log("existing open orders present; pass --replace to cancel and replace them (nothing sent)");

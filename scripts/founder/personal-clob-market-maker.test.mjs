@@ -4,6 +4,8 @@ import { parseUnits } from "ethers";
 import {
   CANONICAL_XOM_SOURCE,
   CANONICAL_XOM_FALLBACK_SOURCE,
+  DEFAULT_APPROVE_USDC,
+  DEFAULT_APPROVE_XOM,
   DEFAULT_CONFIG,
   DEFAULT_MAKER,
   USDC,
@@ -15,7 +17,9 @@ import {
   computePilotPnlUsd,
   evaluateBlockers,
   gapBps,
+  isAllowanceOnlyBlockers,
   priceIntToString,
+  resolveApproveAmounts,
   resolveUsdcSideCap,
   toClobPriceInt,
 } from "./personal-clob-market-maker.mjs";
@@ -208,4 +212,38 @@ test("signer allowlist refuses protocol/cold/compromised keys and wrong personal
 
 test("gapBps sanity", () => {
   assert.ok(Math.abs(gapBps(0.00005122, 0.00002777) - 4579.3) < 5);
+});
+
+test("durable approval targets survive many fill cycles and cannot be set below the quote caps", () => {
+  const defaults = resolveApproveAmounts();
+  assert.equal(defaults.xom, String(DEFAULT_APPROVE_XOM));
+  assert.equal(defaults.usdc, String(DEFAULT_APPROVE_USDC));
+  assert.ok(Number(defaults.usdc) > DEFAULT_CONFIG.maxUsdcBidCommit);
+  assert.ok(Number(defaults.xom) > DEFAULT_CONFIG.maxXomAskCommit);
+  const custom = resolveApproveAmounts({ approveUsdc: "125", approveXom: "3000000" });
+  assert.equal(custom.usdc, "125");
+  assert.equal(custom.xom, "3000000");
+  assert.throws(() => resolveApproveAmounts({ approveUsdc: "1" }));
+  assert.throws(() => resolveApproveAmounts({ approveXom: "100" }));
+  assert.throws(() => resolveApproveAmounts({ approveUsdc: "0" }));
+  assert.throws(() => resolveApproveAmounts({ approveXom: "abc" }));
+  // Higher --level-usd widens both sides; default USDC target still at least one cycle.
+  const wide = resolveApproveAmounts({
+    config: { ...DEFAULT_CONFIG, maxUsdcBidCommit: 3000, maxUsdcAskCommit: 3000 },
+  });
+  assert.ok(Number(wide.usdc) >= 3000);
+});
+
+test("auto-approve only runs when every blocker is an allowance shortfall", () => {
+  assert.equal(isAllowanceOnlyBlockers([{ code: "USDC_ALLOWANCE" }]), true);
+  assert.equal(
+    isAllowanceOnlyBlockers([{ code: "USDC_ALLOWANCE" }, { code: "XOM_ALLOWANCE" }]),
+    true,
+  );
+  assert.equal(
+    isAllowanceOnlyBlockers([{ code: "USDC_ALLOWANCE" }, { code: "REFERENCE_STALE" }]),
+    false,
+  );
+  assert.equal(isAllowanceOnlyBlockers([]), false);
+  assert.equal(isAllowanceOnlyBlockers([{ code: "KILL_SWITCH" }]), false);
 });
