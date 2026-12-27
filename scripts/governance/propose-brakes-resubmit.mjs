@@ -1,40 +1,53 @@
 #!/usr/bin/env node
 /**
- * proposal-brakes-resubmit.mjs — replace the stuck P-02 proposal 26 (NODE-67/68).
+ * propose-brakes-resubmit.mjs — unblock the stuck P-02 proposal 26 (NODE-67/68).
  *
- * WHAT HAPPENED: proposal 26 (proposal-brakes.mjs security batch, queued
- * 2026-12-20) contains seven actions. Its execute reverted at 2026-12-27
- * 00:50Z because three of them (OmniRegistration.revokeRole(VALIDATOR_ROLE,
- * compromised), ValidatorActivityLedger.revokeRole(RECORDER_ROLE, compromised),
- * and the already-no-op PROVISIONER_ROLE revoke) require the timelock to hold
- * the roles that administer them — it holds neither PROVISIONER_ROLE on
- * OmniRegistration nor DEFAULT_ADMIN_ROLE on ValidatorActivityLedger. The
- * outer OmniGovernance.execute swallows the inner revert as
- * InvalidProposalState(Queued, Queued), and OmniGovernance.state() returns
- * Queued forever for a queued proposal, so the monitor pages execute-due
- * hourly while the batch can never succeed.
+ * WHY PROPOSAL 26 CANNOT EXECUTE
+ * Proposal 26 (proposal-brakes.mjs --batch security, queued 2026-12-20) has
+ * seven actions. OmniGovernance.execute(26) calls OmniTimelockController.
+ * executeBatch(), which is atomic. Actions 6 and 7 revert with
+ * AccessControlUnauthorizedAccount(timelock, roleAdmin):
+ *   - OmniRegistration.revokeRole(VALIDATOR_ROLE, retired deployer) needs the
+ *     caller to hold PROVISIONER_ROLE (the admin of VALIDATOR_ROLE). The
+ *     timelock holds DEFAULT_ADMIN_ROLE on OmniRegistration, not
+ *     PROVISIONER_ROLE.
+ *   - ValidatorActivityLedger.revokeRole(RECORDER_ROLE, retired deployer)
+ *     needs DEFAULT_ADMIN_ROLE on the ledger. The timelock does not hold it;
+ *     the cold successor key 0x68d002Bb… does.
+ * The retired deployer already renounced all three roles on 2026-12-15
+ * (PROVISIONER_ROLE and VALIDATOR_ROLE on OmniRegistration, RECORDER_ROLE on
+ * the ledger), so actions 5-7 are no-ops once authorized. OmniGovernance.execute
+ * swallows the inner revert and reverts InvalidProposalState(Queued, Queued),
+ * leaving state() == Queued forever.
  *
- * The compromised key no longer holds any of those roles on chain
- * (hasRole(..., 0x021868f2) is false for all three), so the revokes are
- * unnecessary. The four actions still needed are:
- *   1. OmniGovernance.cancel(26) — remove the stuck proposal from Queued
- *      (caller is the timelock, which holds OmniGovernance DEFAULT_ADMIN_ROLE;
- *      cancelling on the timelock also uses OmniGovernance's CANCELLER_ROLE).
- *   2. OmniCore.grantRole(ADMIN_ROLE, timelock) — unblocks pause/upgrade/bridge admin.
- *   3. timelock.grantRole(CANCELLER_ROLE, live guardian).
- *   4. timelock.revokeRole(CANCELLER_ROLE, old guardian).
- *   5. OmniBridge.setEmergencyGuardian(live guardian).
+ * THE FIX (two prerequisites, then proposal 26 executes unchanged)
+ *   1. SUCCESSOR (cold key on the founder laptop) calls
+ *      ValidatorActivityLedger.grantRole(DEFAULT_ADMIN_ROLE, timelock).
+ *      Immediate, one transaction.
+ *   2. TREASURY (0x5169ce02…) submits a CRITICAL proposal:
+ *      OmniRegistration.grantRole(PROVISIONER_ROLE, timelock).
+ *      grantRole is a hardcoded critical selector, so the vote is 1-day delay
+ *      + 4-day period and the timelock is 7 days (about 12 days total).
+ *   3. Once that proposal executes, anyone calls OmniGovernance.execute(26)
+ *      permissionlessly; all seven actions succeed and proposal 26 becomes
+ *      Executed. No cancellation and no role-admin change are needed.
  *
- * Each action is skipped when it is already satisfied, simulated from the
- * timelock before anything is proposed, and the batch is CRITICAL (7-day
- * timelock). Dry-run by default; nothing is sent without --execute.
+ * ⚠️ Do NOT try to put OmniGovernance.cancel(26) inside a new proposal's batch:
+ * execute(uint256) and cancel(uint256) are both nonReentrant on the same
+ * contract, so the nested cancel always reverts when the batch is executed
+ * through OmniGovernance.execute. Validated on a mainnet fork 2026-12-27.
  *
- * RUN (Windows PowerShell, from C:\Users\rickc\ob-keys):
- *   node propose-brakes-resubmit.mjs --key-dir .
- *   node propose-brakes-resubmit.mjs --key-dir . --execute
+ * USAGE (Windows PowerShell, from C:\Users\rickc\ob-keys; both keys in this
+ * folder — the script finds each by derived address, never by file name):
+ *   node propose-brakes-resubmit.mjs --step status
+ *   node propose-brakes-resubmit.mjs --step all --key-dir .
+ *   node propose-brakes-resubmit.mjs --step all --key-dir . --execute
+ *   node propose-brakes-resubmit.mjs --step grant-ledger --key-dir . --execute
+ *   node propose-brakes-resubmit.mjs --step propose --key-dir . --execute
  *
- * The treasury key is chosen by DERIVED ADDRESS (0x5169ce02…), never by file
- * name; no key material is printed.
+ * After voting opens (1 day after the proposal is created), vote with:
+ *   node step-proposal.mjs --id <newId> --step vote --key-dir . --execute
+ * Exit codes: 0 success/dry-run; 1 error.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -42,14 +55,18 @@ import { ethers } from "ethers";
 
 const RPC_URL = process.env.OMNICOIN_RPC_URL || "https://rpc.omnicoin.net";
 const CHAIN_ID = 88008;
-const GOVERNOR = "0xa812904860c615FeCE377F17F87670EcA0E0899c";
-const TIMELOCK = "0x4f78386cA05E333639151fe0508b21D893CaD222";
-const PROPOSAL_SENDER = "0x5169ce023c76f516710395BDad053d935C054aa2";
-const GUARDIAN = "0xe33c9718767fe77C610Ad4F7DA29dA58Ca0a85Ee";
-const OLD_GUARDIAN = "0x60752E5762C4eC606730bad3806a1139825BC2e6";
-const OMNICORE = "0xa7680b25C0483E6d9E8AdD01e3FeEE33ABD43ce6";
-const BRIDGE = "0x0620F30363A64363F0BA4D05F25C6AC15f178Fe8";
+const GOVERNOR = "0xa812904860c615fece377f17f87670eca0e0899c";
+const TIMELOCK = "0x4f78386ca05e333639151fe0508b21d893cad222";
+const REGISTRATION = "0x2b05cba7740ee483f6151fa40cf5d48c45a1ad88";
+const LEDGER = "0xd87a8673f95a2ed17e13ade4d4f88ce73b0a439e";
+const PROPOSAL_SENDER = "0x5169ce023c76f516710395bdad053d935c054aa2";
+const SUCCESSOR = "0x68d002bb315e8310c1344eea707f9c36ddc33e1e";
 const STUCK_ID = 26n;
+
+const PROVISIONER_ROLE = ethers.id("PROVISIONER_ROLE");
+const VALIDATOR_ROLE = ethers.id("VALIDATOR_ROLE");
+const RECORDER_ROLE = ethers.id("RECORDER_ROLE");
+const DEFAULT_ADMIN_ROLE = ethers.ZeroHash;
 
 const GOVERNOR_ABI = [
   "function propose(uint8 proposalType, address[] targets, uint256[] values, bytes[] calldatas, string description) returns (uint256)",
@@ -57,23 +74,19 @@ const GOVERNOR_ABI = [
   "function getVotingPowerAt(address account, uint256 blockNumber) view returns (uint256)",
   "function proposalCount() view returns (uint256)",
   "function state(uint256) view returns (uint8)",
-  "function cancel(uint256 proposalId)",
+  "function proposals(uint256) view returns (address proposer, uint8 proposalType, bool executed, bool cancelled, bool queued, bytes32 descriptionHash, uint256 snapshotBlock, uint256 snapshotTotalSupply, uint256 voteStart, uint256 voteEnd, uint256 forVotes, uint256 againstVotes, uint256 abstainVotes, uint256 snapshotQuorumBps)",
+  "function execute(uint256 proposalId)",
+  "function votingDelay() view returns (uint256)",
+  "function votingPeriod() view returns (uint256)",
 ];
 const ACCESS_ABI = [
   "function grantRole(bytes32 role, address account)",
-  "function revokeRole(bytes32 role, address account)",
   "function hasRole(bytes32 role, address account) view returns (bool)",
-  "function ADMIN_ROLE() view returns (bytes32)",
-];
-const BRIDGE_ABI = [
-  "function setEmergencyGuardian(address guardian)",
-  "function emergencyGuardian() view returns (address)",
+  "function getRoleAdmin(bytes32 role) view returns (bytes32)",
 ];
 const TIMELOCK_ABI = [
-  "function CANCELLER_ROLE() view returns (bytes32)",
-  "function hasRole(bytes32 role, address account) view returns (bool)",
-  "function getBatchRequiredDelay(bytes[] calldatas) view returns (uint256)",
   "function isCriticalSelector(bytes4 selector) view returns (bool)",
+  "function getBatchRequiredDelay(bytes[] calldatas) view returns (uint256)",
 ];
 
 const STATE = [
@@ -90,41 +103,324 @@ const STATE = [
 function parseArgs() {
   const argv = process.argv.slice(2);
   let keyDir = ".";
+  let step = "all";
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--execute") continue;
     if (a === "--key-dir") keyDir = argv[++i] ?? keyDir;
     else if (a.startsWith("--key-dir=")) keyDir = a.slice("--key-dir=".length);
+    else if (a === "--step") step = String(argv[++i] ?? "").toLowerCase();
+    else if (a.startsWith("--step=")) step = a.slice("--step=".length).toLowerCase();
     else throw new Error(`unknown argument: ${a}`);
   }
-  return { keyDir, execute: argv.includes("--execute") };
+  if (!["status", "grant-ledger", "propose", "all"].includes(step)) {
+    throw new Error("--step must be status, grant-ledger, propose or all");
+  }
+  return { keyDir, step, execute: argv.includes("--execute") };
 }
 
+/**
+ * Read small text files in keyDir and pick the key whose derived address
+ * equals `wanted`. Never reads or prints key material as an identity check.
+ */
 function resolveKeyByAddress(keyDir, wanted) {
-  const entries = fs
-    .readdirSync(keyDir)
-    .filter((n) => n.toLowerCase().endsWith(".pk"));
+  let names;
+  try {
+    names = fs.readdirSync(keyDir);
+  } catch (error) {
+    throw new Error(`cannot read key directory ${keyDir}: ${error.message}`);
+  }
   const found = [];
-  for (const name of entries) {
-    const raw = fs
-      .readFileSync(path.join(keyDir, name), "utf8")
-      .trim()
-      .replace(/^["']|["']$/g, "");
-    const hex = raw.startsWith("0x") ? raw : `0x${raw}`;
-    if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) continue;
-    const wallet = new ethers.Wallet(hex);
-    found.push(wallet.address.toLowerCase());
+  for (const name of names) {
+    const full = path.join(keyDir, name);
+    let stat;
+    try {
+      stat = fs.statSync(full);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > 65536) continue;
+    let text;
+    try {
+      text = fs.readFileSync(full, "utf8");
+    } catch {
+      continue;
+    }
+    const match = text.match(/(?:0x)?[0-9a-fA-F]{64}/);
+    if (!match) continue;
+    const hex = match[0].startsWith("0x") ? match[0] : `0x${match[0]}`;
+    let wallet;
+    try {
+      wallet = new ethers.Wallet(hex);
+    } catch {
+      continue;
+    }
+    found.push(wallet.address);
     if (wallet.address.toLowerCase() === wanted.toLowerCase()) {
       return { wallet, file: name };
     }
   }
   throw new Error(
-    `no key in ${keyDir} derives ${wanted}. Addresses present: ${found.join(", ") || "(none)"} — send this list back rather than renaming anything.`,
+    `no key in ${keyDir} derives ${wanted}. Addresses present: ${
+      found.join(", ") || "(none)"
+    } — send this list back rather than renaming anything.`,
+  );
+}
+
+async function readState(provider) {
+  const governor = new ethers.Contract(GOVERNOR, GOVERNOR_ABI, provider);
+  const timelock = new ethers.Contract(TIMELOCK, TIMELOCK_ABI, provider);
+  const registration = new ethers.Contract(REGISTRATION, ACCESS_ABI, provider);
+  const ledger = new ethers.Contract(LEDGER, ACCESS_ABI, provider);
+
+  const [
+    stuckState,
+    validatorAdmin,
+    timelockHasProvisioner,
+    timelockHasRegAdmin,
+    recorderAdmin,
+    timelockHasLedgerAdmin,
+    successorHasLedgerAdmin,
+  ] = await Promise.all([
+    governor.state(STUCK_ID),
+    registration.getRoleAdmin(VALIDATOR_ROLE),
+    registration.hasRole(PROVISIONER_ROLE, TIMELOCK),
+    registration.hasRole(DEFAULT_ADMIN_ROLE, TIMELOCK),
+    ledger.getRoleAdmin(RECORDER_ROLE),
+    ledger.hasRole(DEFAULT_ADMIN_ROLE, TIMELOCK),
+    ledger.hasRole(DEFAULT_ADMIN_ROLE, SUCCESSOR),
+  ]);
+
+  let executeSimulation;
+  if (Number(stuckState) === 4) {
+    try {
+      await governor.execute.staticCall(STUCK_ID, { from: PROPOSAL_SENDER });
+      executeSimulation = "OK";
+    } catch (error) {
+      executeSimulation =
+        error?.data ?? error?.shortMessage ?? String(error);
+    }
+  } else {
+    executeSimulation = `skipped (proposal ${STUCK_ID} is ${STATE[Number(stuckState)] ?? stuckState})`;
+  }
+
+  return {
+    governor,
+    timelock,
+    registration,
+    ledger,
+    stuckState: Number(stuckState),
+    validatorAdmin,
+    timelockHasProvisioner,
+    timelockHasRegAdmin,
+    recorderAdmin,
+    timelockHasLedgerAdmin,
+    successorHasLedgerAdmin,
+    executeSimulation,
+  };
+}
+
+function printStatus(s) {
+  console.log("chain                       : 88008 (OmniCoin L1)");
+  console.log("governor                    :", GOVERNOR);
+  console.log("timelock                    :", TIMELOCK);
+  console.log(
+    `proposal ${STUCK_ID} state         :`,
+    STATE[s.stuckState] ?? s.stuckState,
+  );
+  console.log("prerequisites:");
+  console.log(
+    "  OmniRegistration role admin of VALIDATOR_ROLE == PROVISIONER_ROLE :",
+    s.validatorAdmin.toLowerCase() === PROVISIONER_ROLE.toLowerCase(),
+  );
+  console.log(
+    "  timelock has OmniRegistration.PROVISIONER_ROLE                    :",
+    s.timelockHasProvisioner,
+  );
+  console.log(
+    "  timelock has OmniRegistration.DEFAULT_ADMIN_ROLE (can grant)      :",
+    s.timelockHasRegAdmin,
+  );
+  console.log(
+    "  ValidatorActivityLedger role admin of RECORDER_ROLE == DEFAULT_ADMIN:",
+    s.recorderAdmin.toLowerCase() === DEFAULT_ADMIN_ROLE.toLowerCase(),
+  );
+  console.log(
+    "  timelock has ValidatorActivityLedger.DEFAULT_ADMIN_ROLE            :",
+    s.timelockHasLedgerAdmin,
+  );
+  console.log(
+    "  successor holds ValidatorActivityLedger.DEFAULT_ADMIN_ROLE (can grant):",
+    s.successorHasLedgerAdmin,
+  );
+  console.log(`execute(${STUCK_ID}) simulation     :`, s.executeSimulation);
+}
+
+async function runGrantLedger(provider, s, keyDir, execute) {
+  if (s.timelockHasLedgerAdmin) {
+    console.log("\nledger grant: already done — timelock holds DEFAULT_ADMIN_ROLE");
+    return;
+  }
+  if (!s.successorHasLedgerAdmin) {
+    throw new Error(
+      "successor does not hold ValidatorActivityLedger.DEFAULT_ADMIN_ROLE — cannot grant",
+    );
+  }
+  const data = s.ledger.interface.encodeFunctionData("grantRole", [
+    DEFAULT_ADMIN_ROLE,
+    TIMELOCK,
+  ]);
+  await provider.call({ from: SUCCESSOR, to: LEDGER, data });
+  console.log(
+    "\nledger grant: successor grants DEFAULT_ADMIN_ROLE to the timelock (simulation OK)",
+  );
+  if (!execute) {
+    console.log("  DRY RUN — would send ValidatorActivityLedger.grantRole(DEFAULT_ADMIN_ROLE, timelock)");
+    return;
+  }
+  const { wallet, file } = resolveKeyByAddress(keyDir, SUCCESSOR);
+  const ledger = s.ledger.connect(wallet.connect(provider));
+  const tx = await ledger.grantRole(DEFAULT_ADMIN_ROLE, TIMELOCK, {
+    maxFeePerGas: 100n,
+    maxPriorityFeePerGas: 1n,
+    gasLimit: 200_000n,
+  });
+  console.log(`  sent ${tx.hash} (key file: ${file}) — waiting for receipt…`);
+  const receipt = await tx.wait();
+  if (receipt.status !== 1) {
+    throw new Error(`ledger grant tx failed (status ${receipt.status})`);
+  }
+  const held = await s.ledger.hasRole(DEFAULT_ADMIN_ROLE, TIMELOCK);
+  if (!held) throw new Error("ledger grant mined but timelock still lacks the role");
+  console.log(
+    `  status ${receipt.status} block ${receipt.blockNumber}; timelock DEFAULT_ADMIN_ROLE on ledger = true`,
+  );
+}
+
+async function runPropose(provider, s, keyDir, execute) {
+  if (s.timelockHasProvisioner) {
+    console.log("\nproposal: already done — timelock holds OmniRegistration.PROVISIONER_ROLE");
+    return;
+  }
+  if (s.stuckState !== 4) {
+    throw new Error(
+      `proposal ${STUCK_ID} is ${STATE[s.stuckState] ?? s.stuckState}, expected Queued`,
+    );
+  }
+  if (!s.timelockHasRegAdmin) {
+    throw new Error(
+      "timelock does not hold OmniRegistration.DEFAULT_ADMIN_ROLE — cannot grant PROVISIONER_ROLE",
+    );
+  }
+  if (s.validatorAdmin.toLowerCase() !== PROVISIONER_ROLE.toLowerCase()) {
+    throw new Error(
+      `OmniRegistration role admin of VALIDATOR_ROLE is ${s.validatorAdmin}, expected PROVISIONER_ROLE ${PROVISIONER_ROLE}`,
+    );
+  }
+
+  const data = s.registration.interface.encodeFunctionData("grantRole", [
+    PROVISIONER_ROLE,
+    TIMELOCK,
+  ]);
+  await provider.call({ from: TIMELOCK, to: REGISTRATION, data });
+  const critical = await s.timelock.isCriticalSelector("0x2f2ff15d");
+  const batchDelay = await s.timelock.getBatchRequiredDelay([data]);
+  if (!critical || Number(batchDelay) !== 7 * 24 * 3600) {
+    throw new Error(
+      `expected grantRole to be CRITICAL (7 days); selectorCritical=${critical} delay=${batchDelay}`,
+    );
+  }
+
+  const block = await provider.getBlock("latest");
+  const [threshold, power, proposalCount, votingDelay, votingPeriod] =
+    await Promise.all([
+      s.governor.proposalThreshold(),
+      s.governor.getVotingPowerAt(PROPOSAL_SENDER, block.number - 1),
+      s.governor.proposalCount(),
+      s.governor.votingDelay(),
+      s.governor.votingPeriod(),
+    ]);
+  if (power < threshold) {
+    throw new Error("proposal account is below proposalThreshold — do not execute");
+  }
+
+  const description =
+    `Unblock proposal ${STUCK_ID}: grant OmniRegistration.PROVISIONER_ROLE to the ` +
+    "OmniTimelockController. Proposal 26 action 6 calls " +
+    "OmniRegistration.revokeRole(VALIDATOR_ROLE, retired deployer), whose role " +
+    "admin is PROVISIONER_ROLE; the timelock holds DEFAULT_ADMIN_ROLE but not " +
+    "PROVISIONER_ROLE, so executeBatch reverts and execute(26) reverts " +
+    "InvalidProposalState(Queued, Queued). The retired deployer already renounced " +
+    "PROVISIONER_ROLE and VALIDATOR_ROLE on 2026-12-15, so the revoke is a no-op " +
+    "once authorized. The matching ValidatorActivityLedger.DEFAULT_ADMIN_ROLE grant " +
+    "is made directly by the cold successor. No funds move; no code changes.";
+
+  console.log("\nproposal: CRITICAL (1-day vote delay, 4-day vote, 7-day timelock)");
+  console.log("  action: OmniRegistration.grantRole(PROVISIONER_ROLE, timelock)");
+  console.log("  preflight from timelock: OK");
+  console.log("  voting power (prior block) :", power.toString());
+  console.log("  proposal threshold         :", threshold.toString());
+  console.log(
+    "  proposal count             :",
+    proposalCount.toString(),
+    `→ expected id ${(BigInt(proposalCount) + 1n).toString()}`,
+  );
+  console.log(
+    "  expected vote window       :",
+    new Date((block.timestamp + Number(votingDelay)) * 1000).toISOString(),
+    "→",
+    new Date(
+      (block.timestamp + Number(votingDelay) + Number(votingPeriod)) * 1000,
+    ).toISOString(),
+  );
+  console.log(
+    "  earliest timelock ready    :",
+    new Date(
+      (block.timestamp + Number(votingDelay) + Number(votingPeriod) + 7 * 86400) *
+        1000,
+    ).toISOString(),
+  );
+  console.log("  description:", description);
+
+  if (!execute) {
+    console.log("  DRY RUN — would submit the CRITICAL proposal from", PROPOSAL_SENDER);
+    return;
+  }
+  const { wallet, file } = resolveKeyByAddress(keyDir, PROPOSAL_SENDER);
+  const connected = s.governor.connect(wallet.connect(provider));
+  const before = await s.governor.proposalCount();
+  const tx = await connected.propose(
+    1, // CRITICAL
+    [REGISTRATION],
+    [0n],
+    [data],
+    description,
+    { maxFeePerGas: 100n, maxPriorityFeePerGas: 1n, gasLimit: 3_500_000n },
+  );
+  console.log(`  sent ${tx.hash} (key file: ${file}) — waiting for receipt…`);
+  const receipt = await tx.wait();
+  if (receipt.status !== 1) {
+    throw new Error(`propose tx failed (status ${receipt.status})`);
+  }
+  const id = await s.governor.proposalCount();
+  if (id !== before + 1n) {
+    throw new Error(`proposalCount is ${id}, expected ${before + 1n}`);
+  }
+  const p = await s.governor.proposals(id);
+  console.log(`  status ${receipt.status} block ${receipt.blockNumber}`);
+  console.log(`  new proposal id: ${id.toString()} (was ${before.toString()})`);
+  console.log(
+    `  vote opens ${new Date(Number(p.voteStart) * 1000).toISOString()} → closes ${new Date(
+      Number(p.voteEnd) * 1000,
+    ).toISOString()}`,
+  );
+  console.log(
+    `  Next after vote opens: node step-proposal.mjs --id ${id.toString()} --step vote --key-dir . --execute`,
   );
 }
 
 async function main() {
-  const { keyDir, execute } = parseArgs();
+  const { keyDir, step, execute } = parseArgs();
   const provider = new ethers.JsonRpcProvider(RPC_URL, CHAIN_ID, {
     staticNetwork: true,
   });
@@ -132,164 +428,21 @@ async function main() {
   if (Number(network.chainId) !== CHAIN_ID) {
     throw new Error(`RPC chain ${network.chainId} != ${CHAIN_ID}`);
   }
+  const s = await readState(provider);
+  printStatus(s);
 
-  const governor = new ethers.Contract(GOVERNOR, GOVERNOR_ABI, provider);
-  const timelock = new ethers.Contract(TIMELOCK, TIMELOCK_ABI, provider);
-  const core = new ethers.Contract(OMNICORE, ACCESS_ABI, provider);
-  const bridge = new ethers.Contract(BRIDGE, BRIDGE_ABI, provider);
-
-  const [stuckState, cancellerRole, coreAdmin] = await Promise.all([
-    governor.state(STUCK_ID),
-    timelock.CANCELLER_ROLE(),
-    core.ADMIN_ROLE(),
-  ]);
-  const [
-    coreAdminHeld,
-    cancellerHeld,
-    cancellerOldHeld,
-    currentBridgeGuardian,
-  ] = await Promise.all([
-    core.hasRole(coreAdmin, TIMELOCK),
-    timelock.hasRole(cancellerRole, GUARDIAN),
-    timelock.hasRole(cancellerRole, OLD_GUARDIAN),
-    bridge.emergencyGuardian(),
-  ]);
-
-  const ifaceGov = new ethers.Interface(GOVERNOR_ABI);
-  const ifaceAccess = new ethers.Interface(ACCESS_ABI);
-  const ifaceBridge = new ethers.Interface(BRIDGE_ABI);
-
-  const stuckCleared = stuckState === 5 || stuckState === 6; // Executed or Cancelled
-  const actions = [
-    {
-      label: `OmniGovernance.cancel(${STUCK_ID}) — clear the stuck proposal`,
-      target: GOVERNOR,
-      data: ifaceGov.encodeFunctionData("cancel", [STUCK_ID]),
-      skip: stuckCleared,
-    },
-    {
-      label: "OmniCore.grantRole(ADMIN_ROLE, timelock) — unblocks pause, upgrades and bridge admin",
-      target: OMNICORE,
-      data: ifaceAccess.encodeFunctionData("grantRole", [coreAdmin, TIMELOCK]),
-      skip: coreAdminHeld,
-    },
-    {
-      label: "timelock.grantRole(CANCELLER_ROLE, live guardian) — gives the veto a working holder",
-      target: TIMELOCK,
-      data: ifaceAccess.encodeFunctionData("grantRole", [cancellerRole, GUARDIAN]),
-      skip: cancellerHeld,
-    },
-    {
-      label: "timelock.revokeRole(CANCELLER_ROLE, old guardian)",
-      target: TIMELOCK,
-      data: ifaceAccess.encodeFunctionData("revokeRole", [cancellerRole, OLD_GUARDIAN]),
-      skip: !cancellerOldHeld,
-    },
-    {
-      label: "OmniBridge.setEmergencyGuardian(live guardian)",
-      target: BRIDGE,
-      data: ifaceBridge.encodeFunctionData("setEmergencyGuardian", [GUARDIAN]),
-      skip: currentBridgeGuardian.toLowerCase() === GUARDIAN.toLowerCase(),
-    },
-  ];
-
-  const live = actions.filter((a) => !a.skip);
-  const batchDelay = await timelock.getBatchRequiredDelay(live.map((a) => a.data));
-
-  console.log("chain                    : 88008 (OmniCoin L1)");
-  console.log("governor                 :", GOVERNOR);
-  console.log("timelock                 :", TIMELOCK);
-  console.log(`proposal ${STUCK_ID} state      :`, STATE[stuckState] ?? stuckState);
-  console.log("current state:");
-  console.log("  OmniCore ADMIN_ROLE -> timelock   :", coreAdminHeld);
-  console.log("  timelock CANCELLER -> live guardian:", cancellerHeld);
-  console.log("  timelock CANCELLER -> old guardian :", cancellerOldHeld);
-  console.log("  bridge emergencyGuardian          :", currentBridgeGuardian);
-  console.log("batch delay (seconds)    :", batchDelay.toString());
-  console.log(`actions to include: ${live.length} of ${actions.length}`);
-  actions.forEach((a, i) => {
-    console.log(`  ${String(i + 1).padStart(2)} ${a.skip ? "skip" : "SEND"}  ${a.label}`);
-  });
-
-  if (live.length === 0) {
-    console.log("\nNothing left to do.");
-    return;
+  if (step === "status") return;
+  if (step === "grant-ledger" || step === "all") {
+    await runGrantLedger(provider, s, keyDir, execute);
+    // Refresh after the transaction so the proposal step sees new state.
+    Object.assign(s, await readState(provider));
   }
-
-  // Preflight: every action must succeed from the timelock. If one reverts the
-  // whole executeBatch reverts (that is what killed proposal 26), so never
-  // propose a batch without proving every call first.
-  let failed = 0;
-  for (let i = 0; i < live.length; i += 1) {
-    const a = live[i];
-    try {
-      await provider.call({ from: TIMELOCK, to: a.target, data: a.data });
-      console.log(`  preflight [${i + 1}] OK  ${a.label}`);
-    } catch (error) {
-      failed += 1;
-      console.log(
-        `  preflight [${i + 1}] REVERT ${a.label}: ${
-          error instanceof Error ? error.message.slice(0, 160) : String(error)
-        }`,
-      );
-    }
+  if (step === "propose" || step === "all") {
+    await runPropose(provider, s, keyDir, execute);
   }
-  if (failed > 0) {
-    throw new Error(
-      `refusing to propose: ${failed} action(s) revert when called by the timelock`,
-    );
-  }
-
-  const block = await provider.getBlock("latest");
-  const [threshold, power, proposalCount] = await Promise.all([
-    governor.proposalThreshold(),
-    governor.getVotingPowerAt(PROPOSAL_SENDER, block.number - 1),
-    governor.proposalCount(),
-  ]);
-  console.log("voting power (prior blk) :", power.toString());
-  console.log("proposal threshold       :", threshold.toString());
-  console.log(
-    "proposal count           :",
-    proposalCount.toString(),
-    `→ expected id ${(BigInt(proposalCount) + 1n).toString()}`,
-  );
-  if (power < threshold) {
-    throw new Error("proposal account is below proposalThreshold — do not execute.");
-  }
-
-  const description =
-    `Retired-key cleanup (critical) resubmit of proposal 26: cancel stuck proposal ${STUCK_ID} ` +
-    "and apply its four valid remaining actions — grant OmniCore.ADMIN_ROLE to the timelock, " +
-    "grant timelock.CANCELLER_ROLE to the live guardian, revoke it from the retired guardian, " +
-    "and point OmniBridge.emergencyGuardian at the live guardian. The compromised deployer's " +
-    "OmniRegistration VALIDATOR_ROLE and ValidatorActivityLedger RECORDER_ROLE are already " +
-    "clear on chain; the old batch's revoke calls reverted because the timelock does not hold " +
-    "their admin roles, which is why proposal 26 could never execute. No funds move.";
-
   if (!execute) {
-    console.log("\nDRY RUN — nothing sent. Re-run with --execute to submit the proposal.");
-    return;
+    console.log("\nDRY RUN — nothing sent. Re-run with --execute to send the step(s).");
   }
-
-  const { wallet, file } = resolveKeyByAddress(keyDir, PROPOSAL_SENDER);
-  const connected = governor.connect(wallet.connect(provider));
-  const before = await governor.proposalCount();
-  const tx = await connected.propose(
-    1, // CRITICAL
-    live.map((a) => a.target),
-    live.map(() => 0n),
-    live.map((a) => a.data),
-    description,
-    { maxFeePerGas: 100n, maxPriorityFeePerGas: 1n, gasLimit: 3_500_000n },
-  );
-  console.log(`\nsent ${tx.hash} (key file: ${file}) — waiting for receipt…`);
-  const receipt = await tx.wait();
-  const id = await governor.proposalCount();
-  console.log(`status ${receipt.status} block ${receipt.blockNumber}`);
-  console.log(`proposal id: ${id.toString()} (was ${before.toString()})`);
-  console.log(
-    `Next: node step-proposal.mjs --id ${id.toString()} --step status`,
-  );
 }
 
 main().catch((error) => {
