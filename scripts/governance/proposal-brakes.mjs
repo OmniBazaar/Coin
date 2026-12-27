@@ -449,6 +449,32 @@ async function main() {
     );
   }
 
+  // 🛑 Every action must succeed when the timelock calls it as msg.sender.
+  // OmniGovernance.execute swallows the inner revert as
+  // InvalidProposalState(Queued, Queued) and state() stays Queued forever, so a
+  // batch with one uncallable action (e.g. revokeRole whose role-admin the
+  // timelock lacks — proposal 26, NODE-68) sits paging execute-due hourly and
+  // can never execute. Prove each call before proposing.
+  let reverted = 0;
+  for (const a of live) {
+    try {
+      await provider.call({ from: TIMELOCK, to: a.target, data: a.data });
+    } catch (error) {
+      reverted += 1;
+      console.error(
+        `  PREFLIGHT REVERT ${a.label}: ${
+          error instanceof Error ? error.message.slice(0, 160) : String(error)
+        }`,
+      );
+    }
+  }
+  if (reverted > 0) {
+    throw new Error(
+      `refusing to propose: ${reverted} action(s) revert when called by the timelock`,
+    );
+  }
+  console.log("preflight: every live action succeeds from the timelock");
+
   // The compromised-key revokes are pointless if any of them is dropped for space.
   for (const must of ["PROVISIONER_ROLE, compromised", "VALIDATOR_ROLE, compromised", "RECORDER_ROLE, compromised"]) {
     const a = actions.find((x) => x.label.includes(must));
