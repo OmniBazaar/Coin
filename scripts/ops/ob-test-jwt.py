@@ -75,11 +75,11 @@ def die(message: str) -> "None":
     raise SystemExit(2)
 
 
-def read_secret() -> str:
-    """Read JWT_SECRET from the root-only store, stripping one trailing newline."""
+def read_store(name: str) -> str:
+    """Read one value from the root-only store, stripping one trailing newline."""
     try:
         proc = subprocess.run(
-            [OB_ENV, "get", "JWT_SECRET"],
+            [OB_ENV, "get", name],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -87,14 +87,58 @@ def read_secret() -> str:
     except OSError as err:
         die(f"cannot run {OB_ENV}: {err}")
     if proc.returncode != 0:
-        die(f"{OB_ENV} get JWT_SECRET failed with exit {proc.returncode}")
-    secret = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else proc.stdout
-    if len(secret) == 0:
-        die("JWT_SECRET is empty in the store")
-    return secret.decode("utf-8")
+        die(f"{OB_ENV} get {name} failed with exit {proc.returncode}")
+    value = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else proc.stdout
+    if len(value) == 0:
+        die(f"{name} is empty in the store")
+    return value.decode("utf-8")
 
 
-def mint(secret: str, address: str, username: str, email: str) -> str:
+def read_secret() -> str:
+    """Read JWT_SECRET from the root-only store."""
+    return read_store("JWT_SECRET")
+
+
+def open_session(sid: str, refresh_jti: str, address: str, username: str) -> None:
+    """Create the matching auth session row so the gateway guard accepts the token."""
+    env = {
+        "PGPASSWORD": read_store("DB_PASSWORD"),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    }
+    host = read_store("DB_HOST")
+    port = read_store("DB_PORT")
+    user = read_store("DB_USER")
+    sql = (
+        "INSERT INTO auth_refresh_revocations "
+        "(jti, address, username, refresh_jti, created_at, last_active_at, "
+        "expires_at, revoked_at, ip_address, user_agent) VALUES "
+        f"('{sid}', '{address}', '{username}', '{refresh_jti}', NOW(), NOW(), "
+        "NOW() + INTERVAL '5 minutes', NULL, 'ob-test-jwt', 'ob-test-jwt')"
+    )
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/psql",
+                "-h", host,
+                "-p", port,
+                "-U", user,
+                "-d", "omnibazaar_shared",
+                "-v", "ON_ERROR_STOP=1",
+                "-q",
+                "-c", sql,
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError as err:
+        die(f"cannot run psql: {err}")
+    if proc.returncode != 0:
+        die("failed to create test session row (is the auth_refresh_revocations migration applied?)")
+
+
+def mint(secret: str, address: str, username: str, email: str, sid: str) -> str:
     """Build an HS256 JWT with the same claims the login route mints."""
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
@@ -103,6 +147,8 @@ def mint(secret: str, address: str, username: str, email: str) -> str:
         "username": username,
         "email": email,
         "jti": secrets.token_hex(16),
+        "sid": sid,
+        "typ": "access",
         "iat": now,
         "exp": now + TOKEN_TTL_SECONDS,
         "iss": "omnibazaar-validator",
@@ -129,7 +175,10 @@ def main(argv: list[str]) -> int:
     if account is None:
         die(f"unknown test account {name!r}; allowed: {', '.join(sorted(USERS))}")
     address, email = account
-    token = mint(read_secret(), address, name, email)
+    sid = secrets.token_hex(24)
+    refresh_jti = secrets.token_hex(16)
+    open_session(sid, refresh_jti, address, name)
+    token = mint(read_secret(), address, name, email, sid)
     print(token)
     return 0
 

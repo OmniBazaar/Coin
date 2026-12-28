@@ -1,0 +1,612 @@
+# Known Safe 64-Hex Values — Whitelist for pre-commit hook
+# One lowercase hash per line (no 0x prefix). Lines starting with # are comments.
+# Add false positives here to suppress future warnings.
+
+# === Zero / Max ===
+0000000000000000000000000000000000000000000000000000000000000000
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+
+# === ERC1967 Proxy Slots (OpenZeppelin) ===
+# bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)
+360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+# bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1)
+b53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103
+# bytes32(uint256(keccak256("eip1967.proxy.beacon")) - 1)
+a3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50
+
+# === ethers.js docs fixture key — used in Wallet EIP-712 signature round-trip tests ===
+# tests/security-phase9/eip712-intents.test.ts only; labelled as a fixture in-file.
+4c0883a69102937d6231471b5dbb6204fe512961708279effee1b73e3a9d3a2c
+
+# === Hardhat Account #0–#9 (well-known test keys from mnemonic "test...junk") ===
+ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d
+5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a
+7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6
+47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a
+8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba
+92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e
+4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356
+dbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97
+2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6
+
+# === AccessControl Role Hashes (keccak256 of role strings) ===
+# DEFAULT_ADMIN_ROLE = 0x00 (same as zero above)
+# ADMIN_ROLE
+c2b6e8e1a784262ec27d89f86cdf96f4128d4bb3018cda66eaaac98009c8264c
+# AVALANCHE_VALIDATOR_ROLE
+3e2793cb3b94568409c51d40d6018c6fb45328f63ad2c680582afbba6e2cd049
+# BLOCKCHAIN_ROLE
+43047ad46818ab538480c91d6109fedbae42f50b1cb2282fc74a1294b4233ceb
+# BRIDGE_MANAGER_ROLE
+00b35cc1833bac54703e2baa362db927a7be317b7ac170f16148b0cc0143fd51
+# BRIDGE_ROLE
+884cd25c78fcaba8702ccc899479bf3878fb71f972b21ee3a9cc53627f13948a
+# BURNER_ROLE
+ff00b0bb5f166fb58587f4b1c6caed43a923bc0edcab7027c1a163433cc7dc3f
+# DEPOSITOR_ROLE
+f36eb402f41eab40236475b85aec4597c740ae1b5787d0ac931cbb78ade3f647
+# DISPUTE_ADMIN_ROLE
+6afbb4e6db0c57c08610c7b8df2959330e1147a2f94b5dcc0642f8f559f78b3f
+# GOVERNANCE_ROLE
+65aef7f09adb8fae92167bdb1ec74a8bd2cf69557c6b480d01d6aff8f5545af8
+# GUARDIAN_ROLE
+446cd18828944fb043b1db3d2e530f0233aa9fc69281307cbe3eede86ea3cfa6
+# JUDGE_ROLE
+af15e34ba5bf3aff5e25d6fa107cb88780ff65922bcc275fa22ec931a76b3032
+# KYC_ATTESTOR_ROLE
+cb1bc49ff64a307399e8fe84b48d2d1a668210b8a7d1f3986184662f213bec32
+# MATCHER_ROLE
+2017bb701203caafda3b10fd96f3c5a1cb0576b019100fdd972843df31a45656
+# MINTER_ROLE
+2dad34e29856c517cc4dac82523f6ebfe92d1c07a564c34dc45ad602c3930d18
+# OPERATOR_ROLE
+8e3c157c0618fee210e9000399594099ceb3b2ce43c8f9e316ed8b04190307ad
+# PAUSER_ROLE
+8111c0b7931d64f6e016b3fc1fbca086ac8491154a2b6864d969c6c5e6b0f059
+# PENALTY_ROLE
+d3a0b41fdd9b61fea821740a41a53e55613d527eff22eef760e51865f45d249b
+# POOL_MANAGER_ROLE
+3e2110bd0be98a3d5493191fccdd1f8f1ea3d146420a7810871a82a2eead6004
+# PROVISIONER_ROLE
+f17618b0ce3a527d7d89446187ac87626ddd3a02a8b451ea2fcf415d8956c621
+# ROLE_MANAGER_ROLE
+9d64c613c571ea7f070079ac76400b11b8f76d8948c7914607f421a952f738b1
+# SETTLER_ROLE
+3bdabdb255506dbbab578bd0d70dd8842ebed1172588beaad5ad47ead9f3655a
+# UPGRADER_ROLE
+25e016fe0fc5951a1d6de82da6cab274e7744f7e89207d864af594802d564d95
+# VALIDATOR_ROLE
+fe90fb09867f0a8377b7d0140490cf1c0d05e8c99de23d84c51a5b650a717fdd
+# VERIFIER_ROLE
+67208360014a1c460fdd90ca7678a16fffed1730d52de358054e3c33083c6a03
+
+# === Balancer V2 Pool IDs (public on-chain pool identifiers, NOT keys) ===
+# Gnosis wstETH-GNO pool
+f48f01dcb2cbb3ee1f6aab0e742c2d3941039d56000200000000000000000012
+# Gnosis GNO-WXDAI pool
+b973ca96a3f0d61045f53255e319aedb6f088a8800020000000000000000004a
+
+# === Avalanche Blockchain IDs (public chain identifiers, NOT keys) ===
+# C-Chain mainnet (CB58: 2q9e4r6Mu3U68nU1fYjgbR6JvwrRx36CohpAX5UQxse55x1Q5)
+0427d4b22a2a78bcddd456742caf91b56badbff985ee19aef14573e7343fd652
+# OmniBazaar L1 (CB58: B5gLCyeRWScxf1CeGHfXjEkcp5au8dQYQjtSV6cRammsLjsbK)
+16e3ad769a882ff65c81df58290113d7f3517ca206931de81b5ce8799e3ecca7
+
+# === Common Test Placeholders ===
+1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd
+aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd
+deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+1111111111111111111111111111111111111111111111111111111111111111
+# ABI-encoded 1 ether (1e18 wei) with zero-padded address prefix
+0000000000000000000000000000000000000000000000000de0b6b3a7640000
+
+# === Circle CCTP V2 Forwarding Service hookData ===
+# UTF-8 "cctp-forward" padded to 32 bytes — NOT a private key
+636374702d666f72776172640000000000000000000000000000000000000000
+
+# === BridgeMonitorService test fixtures (SOURCE_TX / DEST_TX placeholders) ===
+aaaa00000000000000000000000000000000000000000000000000000000aaaa
+bbbb00000000000000000000000000000000000000000000000000000000bbbb
+
+# === IBC Token Address (Cosmos OSMO denom hash, NOT a key) ===
+27394fb092d2eccd56123c74f36e4c1f926001ceada9ca97ea622b25f41e5eb2
+
+# === Pallas Curve Constants (Mina protocol, public math constants) ===
+40000000000000000000000000000000224698fc094cf91b992d30ed00000001
+40000000000000000000000000000000224698fc0994a8dd8c46eb2100000001
+
+# === Test Placeholder Key (all-zeros + 1, well-known dummy) ===
+0000000000000000000000000000000000000000000000000000000000000001
+
+# === P2P Buy Route Test Placeholders (Validator/tests/api/P2PBuyRoutes.test.ts) ===
+# Synthetic bytes32 listing-content-hash fixtures — repeating-nibble patterns
+# used as obviously-fake listingContentHash + mismatch test values.
+4444444444444444444444444444444444444444444444444444444444444444
+9999999999999999999999999999999999999999999999999999999999999999
+
+# === Mobile APK release SHA-256 (2026-05-02 build) ===
+# Public APK content hash for OmniBazaar-local-20260502-1637.apk —
+# served at /mobile/install + /download for sideload verification.
+fe78a8d85fa195e159ef4fa273c66adb60b3bcddc83a8cbed2ddedbdc4ccd8f3
+
+# === Mobile APK release SHA-256 (2026-05-02-1716 build) ===
+# Public APK content hash for OmniBazaar-local-20260502-1716.apk —
+# the local-keystore-signed build that supersedes the 1637 build.
+26185555a5363ca5c28582aa1d61d8517557e837047b00fa64c0629d2cb84ed6
+
+# === Mobile APK release SHA-256 (2026-05-03-0236 build) ===
+# Same release keystore as the 1716 build. Adds the splash-crash
+# fix (Reanimated babel plugin moved to last + lazy-loaded
+# wagmi-charts in TokenDetailScreen).
+c5ab8176e50c7c66451b64864e4cc3ee1e1e281a6bd4edf0d608eb297b3d7ef8
+
+# === Mobile APK release SHA-256 (2026-05-03-1143 build) ===
+# Adds DETECT_SCREEN_CAPTURE permission so expo-screen-capture's
+# eager native init doesn't throw SecurityException on Android 14
+# and crash before AppRegistry registers.
+3b41b19bb31c6fd4a2273be3c9e9cda96afa52295f4945d725fe291a68d49c20
+
+# === Mobile APK release SHA-256 (2026-05-03-1200 build) ===
+# Replaces expo-screen-capture (which crashed on Android 14 boot)
+# with FLAG_SECURE on MainActivity. No runtime permission needed.
+0ca68adbbdcafb4d83c7e4c5e08417958d227726ed73de4cc9ae77f213d6d882
+
+# === Mobile APK release SHA-256 (2026-05-03-1500 build) ===
+# App.tsx polyfill ordering fix — installQuickCrypto() now runs
+# AFTER the Buffer/process/AbortSignal global assignments, not
+# before them. Resolves the boot-time "Buffer doesn't exist"
+# ReferenceError that surfaced once the expo-screen-capture crash
+# was fixed.
+39a73413ed26553b912b2c9ecc4f24f4ad3e91af5ed6da8fc32de827e745b772
+
+# === Mobile APK release SHA-256 (2026-05-03-1545 build) ===
+# Polyfills extracted to src/native/polyfills.ts and side-effect
+# imported as App.tsx's first line. Forces global polyfills to run
+# BEFORE every other transitive import, fixing the Buffer-undefined
+# crash that the inline-statement layout couldn't.
+ee1c52ec8a74a9ea49049c9ec556bf3638815ee4db979e9304a75a2685857148
+
+# === Mobile APK release SHA-256 (2026-05-03-1620 build) ===
+# Drops the array path-mapping in linking.ts that broke
+# NavigationContainer mount with "Found invalid properties: 0, 1".
+0d4b53e633a2d9e488687e3050e0232b6f54ebfad6b656ab5dd15771ef9a5f08
+
+# === Mobile APK release SHA-256 (2026-05-03-2030 build) ===
+# Successor to the 1620 build — companion to the SendPanel
+# multi-chain-balance fix and TokenSelector chain-pill filter fix
+# rolled out in this commit batch.
+83b4c3c6be66fb3f11740572f3622c73cb43127af2489383b9196e5c76fcde17
+
+# === Mobile APK release SHA-256 (2026-05-03-2130 build) ===
+# Successor to the 2030 build — bundled with the omnicoin.config /
+# OmniRelayService / live-provider fuji-decommission cleanup that
+# fixed the blank-page error on /wallet/?action=send and the
+# workbox HTML-precache stale-bundle issue.
+f5dec836a089e9eec86407b48bfda316d766ffa104a18d309b5534c661ee4a1c
+
+# === Mobile APK release SHA-256 (2026-05-03-2230 build) ===
+# Successor to the 2130 build — pre-existing-issue cleanup pass
+# (ScreenCaptureGuard tests rewritten, locale-arg fixes, react-
+# navigation v6 cross-stack typing, Jest hoist-order restoration,
+# targeted prettier + import/sort-styles auto-fix). versionCode 17,
+# versionName 0.6.3.
+00e27513086d6df380e47be20e3117542a03189edbe7351807bc697d52c0c6bc
+
+# === Mobile APK release SHA-256 (2026-05-03-2330 build) ===
+# Successor to the 2230 build — pre-existing-issue follow-up:
+# notification-mute integration tests, bridge multi-hop scenario
+# tests, manual lint cleanup (color literals, unused styles, var-
+# requires, dynamic env vars). 254/254 tests pass, 0 lint problems,
+# 0 typecheck errors. versionCode 18, versionName 0.6.4.
+41ffdbce936f062fec4d133de2edde981cce23f1421c5d7d62005169bff83b12
+
+# === Mobile APK release SHA-256 (2026-05-04-0000 build) ===
+# Successor to the 2330 build. Adds inline Early LP claim + USDC zap-in
+# on OmniCoin L1 with Pioneer Phase trade-cap pre-flight (versionCode 19,
+# versionName 0.7.0).
+d9caa089fba9a0c6b3ddda5d352a43cd4374b3159d648208d6ff4e71acfcb450
+
+# === Mobile APK release SHA-256 (2026-05-06-1249 build) ===
+# Successor to the 2026-05-04-0000 build. Wave-7 NFT mint, list-for-sale,
+# P2P listing creation, DEX commit-reveal, and QR wallet-import flows.
+9901878ee1430514d1d8bcbcf6014f1ab86e7b5aa3538b7b70186aec64a93ddd
+
+# === Canonical Multicall3 inline-revert constants ===
+# Public, well-known assembly constants in mds1/multicall's
+# `Multicall3.sol`, present byte-identically in the canonical Multicall3
+# deployed at 0xcA11bde05977b3631167028862bE2a173976CA11 on 40+ EVM
+# chains. Used by the hand-rolled revert path inside aggregate3 and
+# aggregate3Value. Not secrets — appear on-chain on every Multicall3
+# deployment in the world.
+# "Error(string)" selector zero-padded to 32 bytes:
+08c379a000000000000000000000000000000000000000000000000000000000
+# ABI dynamic-bytes offset 0x20 (decimal 32):
+0000000000000000000000000000000000000000000000000000000000000020
+# String length 0x17 (decimal 23) — length of "Multicall3: call failed":
+0000000000000000000000000000000000000000000000000000000000000017
+# ASCII bytes of "Multicall3: call failed", right-padded to 32 bytes:
+4d756c746963616c6c333a2063616c6c206661696c6564000000000000000000
+
+# === DEXSettlement V3.1 fee-oracle apply tx hashes (2026-05-06) ===
+30e2ac5cf63264e4ba3b47cb4ea98460e2efe851e6d61674ec0fb43ce48136e3
+62ca7ed260189f47f0939987fa13d44a433fa93a5993f4e31e5f043a41ca61a4
+3ade8e8d29d3aac06cc88da54d0a1416be279a88cf2014cddd17eafc5a2157e3
+730cf1b089bafd60fc2e515b8691d5f99a29176abdd2ba4c55550d4e55e80046
+cea6ebe6ea73b7f4ae2e46f4da1debfc536c56192e4a342630eac63747e8fb71
+
+# === Polymarket CLOB test fixtures (2026-05-09) ===
+# Fake conditionId in tests/services/predictions/PolymarketCLOBService.test.ts
+abcdef0000000000000000000000000000000000000000000000000000000001
+
+# === Tron Nile testnet on-chain verification (2026-05-09 e2e test) ===
+e405c0f99b45a03adcc4f0142f78216d4d0911c21ebe0463d8a3b0b58952b198
+
+# === Yield intent signer test fixtures (2026-05-09) ===
+# Well-known Hardhat/ethers test private key in WebApp/Wallet/Mobile YieldIntentSigner tests
+4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318
+872656860b4427349374ddca9b4a63fb4833256cc32a4b3e04a90dcc62f60140
+a20ad3c7a2c541023253683043fd556eb4b58e1611eccb104a6fcad36cf10209
+4932a91b34b09c024a138d0de567f0119cf2aaf3de79499896e46f62eada1c2a
+3b4d6905abd3f6e00006fe548eeecbc7d3e60658c0948c965b63702bb53ce876
+9de52def958ab099181a44c43b07306655c7b3e1823595dac58090aaeef8b39c
+7e601671a69358d7708aae1679c1c90aa85a6d666fb0a6f2739140882b933e8d
+
+# === Li.Fi diamond event topic-0 hashes (public on-chain event signatures) ===
+# keccak256("LiFiTransferStarted((bytes32,string,string,address,address,address,uint256,uint256,bool,bool))")
+# Used by RWAAggregatorStatusSweeper to distinguish 'filled' vs 'confirmed' rows.
+# Verified against the public Li.Fi diamond at 0x1231deB6f5749EF6cE6943a275A1D3E7486F4EaE.
+cba69f43792f9f399347222505213b55af8e0b0b54b893085c2e27ecbe1644f1
+
+# === Mobile APK release SHA-256 (2026-05-12-2336 build) ===
+# OmniBazaar-local-20260512-2336.apk — FIX_375 Phase 0–2 release.
+# 184 MB APK; the hash is the public file content digest published as
+# a .sha256 sidecar for download integrity verification.
+038b697f29c30af0945a1716c3153f2db9dbe1efbfe7b864a1c34cdbf16541ff
+
+
+# 2026-05-16 — Uniswap V2 / RWAPool event topic hashes (public; used
+# in Validator/scripts/check-rwaamm.mjs to filter logs by Swap/Mint/Burn).
+# Source: keccak256 of the canonical event signatures.
+d78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822
+4c209b5fc8ad50758f13e2e1088ba56a560dff690a1c6fef26394f4c03821c4f
+dccd412f0b1252819cb1fd330b93224ca42612892bb3f4f789976e6d81936496
+0011223344556677889900112233445566778899001122334455667788990011
+1122334455667788990011223344556677889900112233445566778899001122
+2233445566778899001122334455667788990011223344556677889900112233
+
+# 2026-05-17 — Mainnet tx hashes from NFTMarketplaceEscrow v1 deploy + ops
+# (NFTMarketplaceEscrow-audit-2026-05-16.md addendum). Public tx hashes.
+eb65971d0716fec9023f21983dd5a405227ed753ee57bf1bd78e26c87b605615
+e228aae606c964f164194dc906c6756a32d7bea99714e823fb2d339ca04679de
+674b70b9752f80e12dc3e4a6c0188821b79d31ce6c724f6ddddb5ff27af27150
+
+# 2026-05-17 — Mainnet tx hashes from NFTMarketplaceEscrow v2 deploy + Phase 4 acceptance test.
+# All public tx hashes, referenced in commit messages + audit reports + config NatSpec.
+1e33f8012ca4b1a450022e0c6fd962718aa8009aeb3c81152d4b536fd0ce79de
+e4c5f7aa75fe531a390a5dcbf68b6573e5dedf6f6e877c92e43d08e68d92aa93
+
+# 2026-05-14 / 2026-05-17 — Public mainnet tx hashes from the bob
+# mnemonic-leak incident documented in Wallet/HANDOFF.md. Referenced
+# in commit messages, audit memo, and Anthropic safety report.
+# - drain (Ethereum mainnet, 0.0819 ETH bob → drainer EOA)
+41f1347af5dc37d989c55a9524401e65c3b2227a940f9d589163e56a293d01f4
+# - residual-dust sweep bob → zara
+259bb7c0d995045e55a39047c959f7e187741712809356f64253f521c7def3f6
+b4dde71c512095a21038d1d8642daafbab505acdcf79102829935722c9a7ef07
+2e6e88265b4284d3b76964b210409c2c0544d5da3d9431de6660ab9e68dab57a
+
+# === Deterministic EIP-712 salt fixtures — RWATradeService.test.ts ===
+# salt is bytes32 of the Order/CancelOrder envelope, deliberately unique
+# per test case so each replay-protection assertion verifies a distinct
+# hash. Not a key.
+1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd01
+1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd02
+1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd03
+
+# === ABI-encoded fixtures — Snowbridge approve-call assertions ===
+# `SnowbridgeProvider.buildTransaction` builds an ERC-20 `approve` call
+# whose 32-byte spender and 32-byte amount fields show up in the test
+# assertions as 64-hex strings. Not keys: the spender is the Snowbridge
+# Gateway address (public, published on Etherscan) padded to bytes32,
+# and the amount is `1_000_000` (0xf4240) padded to bytes32.
+00000000000000000000000027ca963c279c93801941e1eb8799c23f407d68e7
+00000000000000000000000000000000000000000000000000000000000f4240
+360894a13ba1a3210667c828492db98dcef00afe09e1edec7be7c91ffd07e8fb # ERC1967 implementation storage slot (keccak256('eip1967.proxy.implementation')-1) — well-known EIP-1967 constant
+f2f5142edf4ee7f2e0ed384dfc2e1c5cffbeea7f453ec591531eb645e320f0a9
+c2844164fc426f148f5208c76e01ff62d971115d5260a780403a73b0db0bfc89
+8a37c9c2bcdecc754af6dcac645ebc5b85f0fd56a887ffcf65eee86bdd83fa11
+8bec1a1f21d492a9b21896c94ad0c5c3f65e068abcfd3dcfe88e6292ef43e8d1
+b1571e8768f616b125f80e6aad8d1dbc8c5f6a9bdccee54889d456fbb5d4b238
+1adc2c671670705c055071f39fa5dcab4651f045ba9776500c27e9049905de85
+960edf1a2ea934bc83f7ab1f7ddd5b5376baeda7d6604641e347880172991f04
+
+# ERC-7201 namespaced storage slot for omnibazaar.privacy.CommitteeAttestor
+fe88d9b39bfa606c219219faac4fffbdae83b9dcb0e764f0507920c209d83800
+
+# Hyperlane privacy crossing Phase-2 deploy/enroll tx hashes (public on-chain,
+# recorded in Coin/hyperlane/PHASE2-DEPLOYED.md) — NOT keys.
+a274c6f0371e5626ee96c90890063de203554ce7694c5f36cfbd4403794171cb
+51b2954d0356d5cd1e59b454ae353611fb2955621caca68f1521016b4a19faed
+bb4bce0187b0dba27ddd9a556ba3be33eb70e4dc80fea0005f51f9d3726b0cf8
+fa7dbec28eb8c021dc6f9373bbd1beead81d156a46d5e8a2b7ae4344c1f81454
+3d505377ccdfb22904ed27d89eaa01977f746e59acb21b559d042f652ee40d06
+b81f03899e9cb680bb02edd70e30964b09c629eb1bbcfcd5142bfdb048968a7d
+a8a472f41ddb4271d9e7a95e24a0581cce15be7755fe41846e4535ffbddae616
+ce4a98fd2a2cdbba5d5c9374fbd20873f4a7b945cc9006ea9f475017f646cad3
+
+# Action-6 pXOM minter-swap tx hashes (public on-chain) — NOT keys.
+c35686a0094b95e83934e982c1e1db2efccf5816d2a0cf12b77376ac7f04c1d0
+ff6b4a2f978581698d4e52b690eabeb63310de7ca067513eb31c9e4892dc9e58
+
+# Committee-ISM eligible-set correction tx hashes (public on-chain) — NOT keys.
+b37aeeffd48863f9dc166998f66c0fd158b002b886c4977ac00089ea5b387cfb
+40b522a68def9336d8f786ff322bc0f855bee906c4523e63a9bd856e3d51ef8e
+
+# Shield end-to-end smoke-test tx (public on-chain) — NOT a key.
+5bfbcba29a26ed79937276cbc5e04d26166213a776f17d04d68685abb893a0ff
+
+# Unshield end-to-end smoke-test tx (public on-chain) — NOT a key.
+1950620b6f37fc702b721e31c1e87a243d4a80da3cdcfa13123191c536c26c5d
+# Audit-fix deployment tx hashes (2026-06-12) — public on-chain tx hashes, not keys
+1de36ae7e636f57568ca810b9934280763ed0b38d98742c785ffb92a9343a8f0
+1f1922326a38f7d438de03be59ca3a18541d569422f2db39549ef860b4af1689
+e6b642c408b78dea20afa09fa9b9a43ccfbd77deeb3b34be44af786ce4a933eb
+58fa3bbfb1dbeaecff9b0a914fac4b72383faaa991e9eec3f9fb83d5df3c4e73
+9f463d35f0d99e5b4e3658d2ff7f983d8ee0e8ca612e14703cab1451efdc1911
+2ec1f8ff650436c77a53554ab498460800c3b57ebf0f6ca07346ae3b8d4a2509
+7e27c5cabaf910aee93a31a82c75dd1ff60d041d1303b9808e824c2c6b72d4b9
+
+# UnifiedFeeVault royalty upgrade (2026-06-14) — public proxy slot + tx hash, not keys
+# EIP-1967 implementation slot constant (keccak256("eip1967.proxy.implementation")-1)
+360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+# upgradeToAndCall mainnet tx hash
+b615ab1c917035912adf9b3bc7a6d72491f4dfe3a94a0e5ee72b6de68f62c663
+# UnifiedFeeVault priority-surcharge upgrade (2026-06-14) — public tx hash
+1689013297369a60e7d19837e9894dd5009c0c1509bf1c42291198cb172dcab9
+5250b101c7eec338d45ff456ec420cc0496028704872331dd19b2d4d65afca0c
+b2a7290014e379c73694f68916ee584fbc64155ce6f095ecf0091029b1c77fc8
+
+# Hyperliquid signing-core test vectors (Phase 4a, 2026-06-28) — public EIP-712
+# signature r/s components + L1 action hash from the well-known hardhat test key.
+# Verified byte-exact vs @nktkas/hyperliquid SDK; NOT secrets.
+02b20780196dfeee50972757c29e668a8e8bb51cb0eb70fd8dfba602ddbee932
+1ac54ec9fe38871e38b6d8ad3de78e3400138502e54c861f0a0c52b8161e27e3
+3d2d574383fbcdd7788c0a3a045f81cb1cae069f1bcf0f04a068f6e1a3d79851
+42273e34991f28a973d4060d85e65cdd1cfbca1ac425d70feb2bf3cef0e703e3
+62c277626c1177a5010b97ccf276e251eb96ed216a3353b27eae32f85283a2ca
+68aaa6ddf0c7f679ef7d1475fa0495bbad633088ac8e837cc794346a6c5f4859
+6c82ca6a9d2561f491748c24349f4227c20ed02ee3c96c404cef90efd50bfc53
+7ad5f452f49d0da286b726b57e6dcda15db45130c05eeb269bd7e7bccbff771a
+bec7a89fcf9512fb24cce809e6a9598924757a59b8752dc7f97c621cba3a9245
+d411afab92e366ec215a370f6b95dc33dbb192a6e9ff0647f782652457fba0d3
+e675ce4e90d88cb0965054f3c180be718aea38c93c7b99f4a59b9fe594317853
+# PrivateDEXSettlement F1 stuck-lock intentIds (public event topics, not keys)
+e27804afeae26be57035dea6c0bc3648c43989eb71f8268e96576c7fd225e3f7
+c3b8667ad69bb5874900c6bf78bb2d5abe580b4122ff77dffb8e0f065ccc797e
+# PrivateMarketplaceEscrow committee-dispute upgrade tx hashes (public tx hashes, not keys) 2026-07-04
+5c7eeb26f3aad2d84befd70c170d6e59a9770e97c9c4b47ce0fa0d8554598746
+77279ef70504e16104fec369d9cc5b70d840c8efcf90a60cc480fe1607390e24
+02b80108145ee0fe71662daf085e16c6636006e5c42ee59e6f5e4e036068ef8b
+7f170a9e8150b60b9ffc4fdf69e07c95ae67a2df4698bd0f6aa40d0bba898fd2
+c9098f45aa239e1ca19e1cc60b54044e8ab13235bf2145006f0975a09404e925
+# FIX_NODE_SEO P1 — sha256 of the pinned storefront canonical-encoding fixture.
+# Public test vector, asserted identically in
+# Validator/tests/services/storefrontCanonicalLockstep.test.ts and
+# WebApp/tests/services/storefrontCanonicalLockstep.test.ts.
+8759640904b0bfef23f0c0006c4076f6f7491d08f5e7b83e63c188f4b124eee3
+
+# FIX_TRUSTLESS_DATA T3 — the MarketplaceRootRegistry deployment transaction on
+# OmniCoin L1 (chain 88008), 2026-07-27. A public transaction hash, quoted in the
+# contract-address comment in all four omnicoin-integration.ts copies so a reader
+# can look the deployment up. Not a key.
+a9fa04660eb5270c7c30132ee915bd55243dc91094ad3aa2f86c15d2ae861b9c
+
+# NFTExchange ORDER_TYPEHASH — the EIP-712 type hash of the 18-field Order
+# struct, identical on every chain the exchange is deployed to, and readable
+# from any of them with a single eth_call to ORDER_TYPEHASH(). Quoted in the
+# deployment files and handoff so a client's computed hash can be checked
+# against it. A public constant derived from a type string. Not a key.
+37de4aac5d6c85a818467e32c6eaedb4bbe15a6fb41015ffa130c1ad8c69f9a6
+
+# NFTExchange domainSeparator() on OmniCoin L1 (chain 88008, exchange
+# 0xda83E7B73f6DD7a204f33b21514e7FEd2e8cFF90), read off chain 2026-07-27.
+# The EIP-712 domain separator is a public value any caller can compute from
+# the name, version, chain id and contract address; it is quoted in tests so
+# the client's computed domain is pinned to what the deployed contract
+# actually reports. Not a key.
+7a00f75120e6922917a8ad1406fb506f590cd780146891a4ab1116e9382fc339
+
+# FIX_TRUSTLESS_DATA T5. Captured from the live listing-detail response for
+# listing bf54fc67 and committed as a test fixture, so the client-side
+# signature check is proven against the bytes a production node really serves
+# rather than against a hand-written shape. All three values are public and
+# come straight out of an unauthenticated GET:
+#   - the first two are the r and s halves of the SELLER'S SIGNATURE over the
+#     listing (the hook's 64-hex rule splits a 65-byte signature into two);
+#     a signature is what you publish, not what you keep.
+#   - the third is the listing's content hash, a keccak256 of the signed
+#     payload that the validator itself puts on the wire.
+# None is a key, and none can be turned into one.
+3b3f00f8a6dd03ce259184a6f23e85745b619881b8497fd4c911b0ac3198e573
+a96c0a33442c3a1891b51a76789d27ffae0ad80045cc46b706a444d2f4cdfc09
+fa59502f54b03941eebc18bfbe0c96f35b9040ba61f8efc9e8bbcb4eb7a5a6e2
+
+# FIX_TRUSTLESS_DATA T5. A signed marketplace-log head captured from
+# validator-1.omnibazaar.com and committed as a test fixture, so the digest a
+# client rebuilds to check a node's head signature is pinned to one a real node
+# really produced. (The digest field order was transposed in the first cut and
+# every node silently failed to match; a fixture is what stops that recurring.)
+# All four values come from an unauthenticated GET: the log's namespace, the
+# head entry hash, and the r and s halves of the NODE'S SIGNATURE over them.
+# A namespace, a hash and a signature — none is a key.
+3c1cab70d66d270b2df7ef8dd89310f464b94dd6b46e4728ff8628eee813e0a0
+636f896dcb7c468f26ac89591aca688112ff10809e88582e18a879eb0d11b474
+73a0ea741c3b0427325c1c1593792c0bc46ba324df9dda4f0b0247f4d0be5551
+cef6e888ca344077e889d6d961447b180a6f2c1f8a3a4b954e2385449143c6c8
+
+# OmniExplorerService.test.ts (2026-08-04). A block hash + its parent hash
+# captured live from GET /api/v1/explorer/block/899734 against the real
+# mainnet validator, used as regression-test fixtures pinning the client's
+# response-mapping to a real response shape. Public chain data, not keys.
+d43763eaa9a435dd1a13409d23a997112e30c63ba152854e6bf735664dd8a138
+ebae88120a6ebe1213c3c0087157b45ce80719f7ee2bc43f6079d41889cbb7d7
+
+# UnifiedFeeVault M-06 seller-consent upgrade (2026-08-04) — public mainnet
+# upgradeToAndCall tx hash + the SELLER_NFT_SALE_TYPEHASH EIP-712 type hash
+# (readable from the live proxy via a single eth_call). Neither is a key.
+a5e167013b76c76d26c462f6443eed28556cc3c479e0dcd43ab16747a6d07d88
+328c9e12a1ff42a7ff12858a278e627d41827bb2624819d460f3ffa24ac4924b
+7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0
+
+# === VT-12 release-attestation test fixtures (WebApp) ===
+# SHA-256 binary hashes of published wallet/mobile build artifacts, used as
+# expected values in tests/services/release/verifyReleaseAttestation.test.ts.
+1bd615b7047cb80cb10ceb96a4ff9141e3c84d15f653e9c7c24fe415ba81c0dc
+b03adc9739249f7ece42f45467ae69518115b496300c1f024690ab1ab2d0656a
+
+# === VT-15 founder-allowlist keccak256 hash (deploy-vt-batch-live.ts ALLOWLIST_HASH) ===
+34b18fb54f22a60e3d97e2efee95e4f8140bf8d783c28d012170268b28ce7d01
+
+# === VT-27 COTI broadcast tx hashes (2026-08-26) ===
+a63bd2e2f575e6215be5e7d1ffe802958b15ca46ff8caefeed4f28b6aa73a8a4
+c65a07085e514bdde3b6b28439ef49d319c0ea24fef7ce7e3cc7b96165732442
+e4a632e43e3b0c29a1760496dd0cd2ae0133f6ec0faa97d74b02ed40a7a5455f
+c4a6d0ea336816d79314e440b4301b14c6a5b07aba1a045ac204d0435261765d
+3947b41b6029e2b9194a94155c452a727c8ec598b02292c404307799820e2cc6
+72e50ee42c13100c2575c255a7c335ab4192ffb107b2c062d420ad25bb51828b
+f2c3227091c8e7304f0775e0156ea976077dd7a52f1991b971b9eea162279bbe
+d451e89a8b93b9ca581215e3841261a5479fa64e640a89aad27770ad522bbb00
+e7c48fa8da9b007c923bde39f3fb35475e86e683c6f2df2da6b2d1211e204b1b
+0edf1eccffcdcc001bd6303a62ed65ba5ea7dfb6051932ba9c4d02d29ec3d788
+60644805ccf4eb32f593bbe84ec84fd87c1900e6aa752fb7e9aefc633f32975f
+45e2a942be4b59d2d968049c16adce060c25c21c5bd6a8c97f825a8234042a87
+
+# VT-16 deploy tx hashes (2026-08-27)
+1f0aa1d0b0f3a938619ebcbeb74e8f52f98cf6d2c752807a3bd89c1dfac80770
+95e8bc74c9f6dfa361e296af81954831927ddece4439e46d00d632156698835a
+c1198ada382654ec10be5945945086b46c494ae14177013877544fb3767875e5  # PioneerAllowlist allowlistHash pin (keccak256, public on-chain) 2026-08-31
+
+# === PioneerAllowlist pin hash + setHash tx (2026-09-01, public on-chain data) ===
+# New canonical founder-allowlist hash pinned by pin-allowlist-reviews.ts
+# (replaces the retired review/review address with reviews/reviews123).
+c6e21d34d68b8dafe1c7e7d610d187e8225f33542e4b1aed58ccf99e2f4d19c4
+# setHash broadcast tx on the deployer-admin pin 0xcC123970.. (block ~1206590 era).
+fa3b80281d43bf1d6a3d38ec073ad8e8e43db57191d3e63e97e388b5ac328817
+
+# 2026-09-04 OmniCoin L1 tx: 100 USDC (BridgedUSDC 0x81f4072f) sent to external wallet 0xc5a11e...CC64 (block 1307434) — history-indexer regression test fixture.
+377426936b96ce0cfd6c8e3b939ebf867c7c19ed127479bc4822b34820113c3e
+
+# 2026-09-05 OVR V6 governance proposal #13 (OVR.proposeUpgrade(V6_IMPL)) — omnibazaar proposer. Public tx hash, not a key.
+e675f05a1db61ad6a53fa66d7086778992f394afdcf664e6a10953757a402e6e
+
+# 2026-09-05 OVR V6 governance proposal #14 (OVR.upgradeToAndCall(V6_IMPL, reinitializeV5)) — omnibazaar proposer. Public tx hash, not a key.
+1fde4ad7c6c78d7e8b84ff05bc2c3743d8ce94f18f7cf1b032f31ae5a33b827c
+
+# 2026-10-03 Wallet 1.0.8 Edge package SHA-256 — public release artifact digest, not a key.
+# Used as a per-artifact attestation test fixture in WebApp/tests/services/release/verifyReleaseAttestation.test.ts.
+990c7deaaec14e68c6420a4eb34d2ed7b6c5c31b68900da8a7063b895dacce49
+3a0feb1fe28831551b91b112af08f0f111df02f5e510423b8855556dd413aeb1
+0f828799e318fd332f12790d5f600cd821dfe634bb21d4c60e3170a92a6c53a9
+99d6651a10eeef544ee039a026ab433f33f3c81fd2ebbf56c7f05df59ff5ead8
+ddf0691fc73afd3a03d53d49e4edf400ad9d07bc020003ddf6ed984e8ce4b5a9
+5f1e65973b05f4cd0dff88f74704add0174d82b62cab13beacb173b410e68bfc
+
+# --- 2026-10 governance revision deploy transactions (Coin deployments/revision-2026-10.json) ---
+f369368689fdfcec8a5ac00bdf8c7d9ad6b3250508e0c7601fd0198ce3439b87
+2d401e6c35c450d6998949ca420b3aa5343013e13cd11ccc09ff4b6fbbfe042f
+913e3d73a0aad96dfbc11ec43e8dc5075c660ca35c25b2b99a2ef78be88dfbe0  # EscrowV2 L1 deploy tx 2026-10-21
+3c1983d2f19de77ee94c9a595f5729eb8b1af1c63b4a72ac5f59779cbea7ac02
+ec02af573ca11153137356ca9badfd477bd9a94e2004a78cac04a7335c173e4e  # EscrowV2 L1 redeploy tx 2026-10-27
+
+# === Public identifiers: Polymarket market IDs (on-chain addresses, not keys) ===
+63c7e65d0324c084b74b62f5c9109bd0b02570c6833cde0b959c911b6eb6be8b
+46dbd48d6bde5b81edb480e0f676a2cdda6c6b592c4d86a9367c7ad5a9870195
+d475bb47a8bb4fced437ace1bb48e2c05df9c59ded5d54fc4eeba2a54e109bd9  # EscrowV2 L1 deploy tx 2026-11-09
+15e2dc7bcc79e65b66f6acbd966ee90dc577554de93b03232e71b6c1d14d3547
+0x7484489b32269dd41e2cfea998983cffcb32be42fae742680abdc78a7b145000
+385bc49694b9ee6ef90323ccf1b35c6d93ae8c5911a2ab540848485b8a060f3c # Ethereum EscrowV2 deploy tx, 2026-11-11
+486317826546ffc1f8c4f25382893b4c949fdf74d9906dbcca11973e4db962c2  # EscrowV2 L1 deploy tx 2026-11-12 (seat-aware panel + ODDAO push)
+baa7f1a411c7b7815cdf1e51140293555ac4937557c30712805e798211138c4a  # EscrowV2 Ethereum deploy tx 2026-11-12 (seat-aware panel + ODDAO push)
+e5dbd0346a789d67d7188009008e4fc6d5ca41012acc6a0e5eadf478b6bb3252  # COTI private escrow upgrade requestUpgrade tx 2026-11-13 (5% arbitration fee)
+afcd8a017132e23ad75016b6abd3480531e77a085e493660fb4383ee3c247133  # COTI private escrow upgradeToAndCall tx 2026-11-13
+f0d4be1c115bc9378b99ad8f9f03e22ac8e22736c5573192030f84a854f61c18  # COTI private escrow impl deploy tx 2026-11-13
+a93fdbaf93c519b28424e63955f9d2165262c0d602ddb3ce35f31c3081e85687  # SHA-256 of the canonical partner checkout message fixture (pinned in Validator + WebApp tests, 2026-11-15)
+35ec58e08e0a8789e1834b8719111cca1e6f9f21f8730af981830b615e2a9c46  # keccak256("DISPUTE_ADMIN_ROLE") — role identifier, not a key
+97667070c54ef182b0f5858b034beac1b6f3089aa2d3188bb1e8929f4fa9b929  # keccak256("OPERATOR_ROLE") — role identifier, not a key
+68377ab6621b6d0fa1af6cd0e3eb49d01e46ca606084adb30b2055f81e65d519  # COTI settlement implementation deploy tx 2026-11-23
+9d9477fbd48236fc345f6a0abf28038ea5d092e633a605b33594200938b6f042  # COTI settlement proxy deploy tx 2026-11-23
+23a1ee03427b4b73250155b9a8f118177e6300aa8c9f2c2db275e2073971db9a  # keccak256(DESCRIPTION) of the registry-repair proposal — public text hash, not a key
+562bf18120d6e6383ea95c8077c9d6ecb1ab0b11618e86553e455e73224c8db7  # sha256 of RandomCommitteeVerifierV2 creation bytecode (scripts/replace-committee-verifier.cjs) — build artifact hash, not a key
+0476f4b923c3be1a4b647def279607948f1d2c1d363b94e6950b4402b9f378ba  # setCommitteeVerifier tx (mainnet.json note) — transaction hash, not a key
+3836ac68cf87fdd57d6ed4f7c299ce5e76debad52bd7ed74d5cf2ac5e03ac9dc
+47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218  # Safe v1.4.1 DOMAIN_SEPARATOR_TYPEHASH (EIP-712 type hash, public constant) — contracts-safe/Safe.sol
+bb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8  # Safe v1.4.1 SAFE_TX_TYPEHASH (EIP-712 type hash, public constant) — contracts-safe/Safe.sol
+a619486e00000000000000000000000000000000000000000000000000000000  # keccak("masterCopy()") right-padded selector, Safe v1.4.1 — contracts-safe/proxies/SafeProxy.sol
+
+# --- perps red-team session 8 (2026-12-11): public keccak values, not keys ---
+3237b99236a9a973c3c10b08e6359fd49ec6c8ad5410581ca27721186f86ea13  # old PerpetualSettlement runtime keccak in a hardhat.config.js comment
+14bda2f45b8ce31858d6bcf556ae71d1026aaba03056bac7062207d5b722a6ab  # Safe v1.4.1 creation bytecode keccak (safe-artifacts.json integrity field)
+e16635cf5d3a43745e03edd172cab7d483b4b46213be61758f54f0c98b2a0d4d  # SafeProxyFactory v1.4.1 creation bytecode keccak
+e8a300e7683c6c7648294fde7766f22875c106e1459326e15d4a77c5e65660ee  # SafeProxy v1.4.1 creation bytecode keccak
+eecacdf61d2e6ad04af6d22c6b56533ca33d2a3823a10370d98164440540df28  # MultiSendCallOnly v1.4.1 creation bytecode keccak
+
+# === Perps standalone deploy bundle (2026-12-12) ===
+8af9f083a2848e9bf08407ca2dbb572dfd6195c6e0b95f3f05fba22b08267620  # sha256 of a perps deploy file (install-perps-deploy.ps1 integrity)
+188a46dca9df0ffdef4243c59c45a4ffa8e1ec07f147ad159c9ec43a42e3ad4c  # sha256 of a perps deploy file (install-perps-deploy.ps1 integrity)
+190a1a32f82cc9be6ade6ae1bd6e5b8e427b40abbc8d8a2f3b65ef8508378438  # sha256 of a perps deploy file (install-perps-deploy.ps1 integrity)
+8c9f6dde74a46797a0e089aae542ef77caabeadbfb1e7e0d8d9a83009dcef131  # sha256 of a perps deploy file (install-perps-deploy.ps1 integrity)
+b7092f45511ee8314dde34e8c43d8174df6d078dd0b425cf51d71f6c7fa2881a  # sha256 of a perps deploy file (install-perps-deploy.ps1 integrity)
+fe3bb1daa3b884d09c7c5266be53d7eeb062366696134962f87af50d44358fae  # sha256 of a perps deploy file (install-perps-deploy.ps1 integrity)
+3df4084d82c21394951ebc45aa4b7b38ba0c5584c973e2098e40f6bb59b0a777  # PerpetualAccounting creation bytecode keccak (perps-v2-artifacts.json)
+54f8f238d2e1b1e8ad7e5ad8ab7a957de5f883431a99bed1ab80cc3b3ae6a956  # PerpetualSettlement creation bytecode keccak (perps-v2-artifacts.json)
+cffe903e7cb55f8715fce059e5dc44a2a282a1145dd4af6641b0dd452949385b  # ERC1967Proxy creation bytecode keccak (perps-v2-artifacts.json)
+e18d4ca580dbfb30f6f4d6888956aa764a20edff770c3a5c70f3d25b125e1e61  # sha256 of verify-perps-deploy.cjs (install-perps-deploy.ps1 integrity)
+3038c62fbfd222135a086b79f45c0a746c79b0e4365ee246bc0ba4894a6d4308  # Safe proxy deploy tx (mainnet.json)
+392c9be855de058849d97524ff120c9540656f711fc3c44ef308777871e45784  # Safe singleton/implementation runtime keccak (mainnet.json)
+6cc5fd37b88cc56d799d8d62015be2403b25b96bdeade53509bb1cadcf0e51a2  # SafeProxyFactory runtime keccak (mainnet.json)
+cb42d49e0d3008b46ca935c53e0e95715fc5fd7c171930c197a4a32386dc1f04  # MultiSendCallOnly runtime keccak (mainnet.json)
+1ae8293f81470bcf3a965a4e56b322a3e458c44b287947235ba710a7443d2fd2  # Safe proxy runtime keccak (mainnet.json)
+a90237b5c3e6df84bd5fefda85a845f2a41eca35ee8dd5229d09c5a21dc4ba8c  # Safe singleton deploy tx (mainnet.json)
+1b6320610704e3bf68cdb6410f5d9d1a2260898a00832b0fe380cfe12da0da09  # SafeProxyFactory deploy tx (mainnet.json)
+0ae3ecbfc76c183adc9dc7c3b43b9ffe0012149e4c706b50ac0ef75eb8bf4938  # MultiSendCallOnly deploy tx (mainnet.json)
+f5ebb414e588b3417e8e44e3d7dac5b2a99c088df3461b3430f9e78c90f0d76f  # sha256 of safe-tx.cjs
+87eb95f86395b04e240807dad7194c03f18f433b6220e67cb17169f94f74316e  # sha256 of safe-exec.cjs
+ecdef033ca7ce7cbd41a0eb5dc288ad405aee2b24b8b76a83cf955a368ea23cb  # perps v2 proxy deploy tx
+7a1c4a03fede8f208e3845e52bf433b333e466e88a4cae27aab4d7988708cc13  # perps v2 implementation runtime keccak
+a8eff5cf541e284ed92ab7fc23acd7f516c7aff76a412365a83b9263d0261dee  # sha256 of send-native.cjs
+d59df10aa6e67f5a7834d18e82898276a305f4f0b3b1146be5e348004a421a65  # sha256 of verify-perps-deploy.cjs (v2)
+9abeb7087864eea65d32c38440ae7db3e8f29045273bd2659f88857421a2291f  # marketplace proxy deploy tx (mainnet.json)
+dab7111cbaa50c853b3d3372dc9d0f69217081f7de21d84cf1ea4f3dcd17f625  # marketplace implementation deploy tx (mainnet.json)
+e31541f024e077d54d706de57e1e89efb8f8c345a8535693d84ba4d21de6368c  # marketplace EIP-712 domain separator (mainnet.json)
+02fae1ce041c4968d0be3ca2b9ad554a1c65877a27d0ed8a8e3323c2fc189648  # marketplace LISTING_TYPEHASH (mainnet.json)
+4a1bce1cbe3720059a780f8fda0ec6c36ab762c977aace1fe63792ffe141ea06  # sha256 of propose-guardian-pausable.cjs
+84092c4bdff3af9766f5ce599975706f1b5027348537892a0107ad929268688b  # sha256 of propose-guardian-pausable.cjs (dup guard)
+2e2e4f351774b3bd28588163ee954c6adf1408686c3eae076f531a46caba2fc4  # sha256 of send-token.cjs
+0a2a51632ad7ccde3b0f3d9014158adf4c2853455d7c1c25fbda8f4e5ca00a4d
+1b5009133eb6751d876e8798b42fef69b24547baf6c9a4126de59c54f2568666
+4e9d88dba1b147afaae86d413398cf752cb08019d9d3ccdfe75a7e2c05ee7c17
+48861575bef20c72c1c7cf9eb8928fe015223579146bb1c78328772b6d075fd1
+2468b46df3a437287feb63a0ed8ca04e95a4df7892aacf071f5a5dcae1ab6143
+43bd059040012c46288728711b581636068fac79a43d9fa6ebd38138e0712433  # sha256 of omnibazaar-listing-node-1.0.19-win-x64-setup.exe
+33f20d2c9320440e8012e095065da71db71bf02a7106851f02b94251c053dc80  # sha256 of omnibazaar-listing-node-1.0.19-macos.zip
+9b96c49cff73e9cd41e5eed6c183a6add780e55992b3d58b06a0708546eecbe8  # sha256 of omnibazaar-listing-node-1.0.19-linux-x64.tar.gz
+3ff2358b51f578c0f458e56f166f0917fe21c3b37fb84b93108e48e4d3799765  # sha256 of upgrade-perps-v2.cjs (install-perps-deploy.ps1 pin)
+6ea0d9343077ddfeb0410a34d8e8bf83adf47fdccf69f93578e6d1816a701aaa  # sha256 of generate-builder-keys.mjs (install-perps-deploy.ps1 pin)
+14c365c8cc432cb6884ffde2188ae1aaca81788c64c2d1a3c3daf49b18544a84
+7e3134212797f5ee9b5f16f3b1076e0efa556f4ea0fbfa9b14fbb9917638d71a
+a39b4434dea873373870c664b14ea4053d020f276afee61d2d299197ddc5d859
+539ee28f8c018e07eb8ad189a9aa9607f6f7024436fafa7038e2b3ce47d7c2b7
+
+# === 2026-12-20 Vault token-aware deploy tx + deployed runtime codehash ===
+bc7eff30ba2f5cd221676816c3abf699d45a7fcc64eed6824481e47fffc211c5
+4feaaa2941d962047378f436142c6d330bb12072aba3bbccc7f48d942415df17
+87bdd910b0044ed6a32977d50e5d9a5a33b864a04737b88c837f1b06dc7a6214
+05b6f20f09b96539b458fd423b559cf0b2956ebb87a8786d38219b07c165fddd
+1e6da20069e7903942dc600ad41e08edf5a20951c5834c1dc48652092500aa5a
+f0139859a12ef4b96612d7f4660a2c7a6b5941cae85372db1ee68381608f8355
+f85a09a91e9974e5d1995e991a22f552d2311f4178a645320c62cc68410f3f90

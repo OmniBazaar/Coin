@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# Pre-push hook — runs cross-cutting parity gates for every module and a
+# fast, deterministic Wallet build gate when the push touches Wallet code.
+#
+# Two layers:
+#   1. Workspace-level gates — run for ALL modules (Wallet, WebApp,
+#      Validator, Mobile, Coin, DEX). Cheap (<1s each). Fails the push
+#      on cross-platform drift.
+#        - parity-check.mjs       (parity-matrix.json structural integrity)
+#        - i18n-locales drift-check (every locale aligned with en)
+#   2. Wallet-specific gate — runs only when the Wallet repo is being
+#      pushed AND code/build inputs changed. Runs `type-check` +
+#      `build:chrome`: deterministic checks that fail ONLY when the
+#      pushed commit is broken (TS error, broken import, missing module,
+#      manifest/version drift, packaging failure). ~30-60s total.
+#
+# WHY THIS REPLACED THE e2e:smoke SUITE (2026-06-11):
+#   The former Layer 2 ran the 270-test headed-Chromium Playwright suite
+#   (test:e2e:smoke) on every Wallet push. It took 8-12 min and failed
+#   ARBITRARILY on identical code, because its failures came from state
+#   the pushed commit does not control:
+#     - live on-chain gasless broadcasts + receipt polling (phase-d D7),
+#     - live validator API endpoints (phase-e, needs all 5 gateways up),
+#     - live external dApps over the network (Uniswap/OpenSea/Aave),
+#     - MV3 service-worker eviction timing (the reason _nav-retry exists),
+#     - pixel-diff screenshots under xvfb (font/AA non-determinism),
+#     - CPU contention with 5 validators + Reth + Yugabyte on V1.
+#   A pre-push gate's only legitimate job is to block code broken BY THE
+#   COMMIT. type-check + build:chrome do exactly that, deterministically.
+#   The behavioral suite still exists and still matters — it just no
+#   longer gates every push. Run it on demand or nightly:
+#     npm run test:e2e:full          # full 270-test behavioral suite
+#     npm run test:e2e:smoke         # alias of the same suite
+#     scripts/run-e2e-nightly.sh     # cron-friendly, logs to /tmp
+#   See WALLET_PREPUSH.md for the full rationale.
+#
+# Bypass with `git push --no-verify` when you know what you're doing.
+# The parity gates should rarely warrant a bypass.
+#
+# Installed via: scripts/git-hooks/setup-git-hooks.sh
+
+set -u
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "$REPO_ROOT" ]]; then
+    exit 0
+fi
+
+WORKSPACE_ROOT="$REPO_ROOT/.."
+
+# Read the push spec from stdin to find which commits are being shipped.
+# Lines look like: <local_ref> <local_sha> <remote_ref> <remote_sha>
+RANGE=""
+while read -r local_ref local_sha _remote_ref remote_sha; do
+    if [[ "$local_sha" == "0000000000000000000000000000000000000000" ]]; then
+        # Branch deletion — nothing to test.
+        continue
+    fi
+    if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
+        # New branch — diff against HEAD~1 as a reasonable fallback.
+        RANGE="HEAD~1..$local_sha"
+    else
+        RANGE="$remote_sha..$local_sha"
+    fi
+done
+
+# --- Layer 1: workspace-level parity gates ---------------------------------
+# Always run when the workspace scripts are present. Skipping silently when
+# absent keeps fresh clones / partial checkouts from breaking the push.
+if [[ -f "$WORKSPACE_ROOT/scripts/parity-check.mjs" ]]; then
+    if ! node "$WORKSPACE_ROOT/scripts/parity-check.mjs"; then
+        echo "pre-push: parity-matrix check failed. Fix parity-matrix.json or push with --no-verify."
+        exit 1
+    fi
+fi
+if [[ -f "$WORKSPACE_ROOT/packages/i18n-locales/scripts/drift-check.mjs" ]]; then
+    if ! node "$WORKSPACE_ROOT/packages/i18n-locales/scripts/drift-check.mjs"; then
+        echo "pre-push: i18n drift check failed. Align locales with en before pushing."
+        exit 1
+    fi
+fi
+if [[ -f "$WORKSPACE_ROOT/packages/i18n-locales/scripts/completeness-check.mjs" ]]; then
+    # Translation-completeness gate — fails when any non-en locale has
+    # >= FAIL_THRESHOLD_PCT (default 60%) English-passthrough values on
+    # a FIX_375 namespace. WARN-tier issues print but do not fail the
+    # push.
+    if ! node "$WORKSPACE_ROOT/packages/i18n-locales/scripts/completeness-check.mjs"; then
+        echo "pre-push: i18n completeness check failed. Translate the high-fallback (ns, locale) pairs, OR temporarily raise FAIL_THRESHOLD_PCT in the environment, OR push with --no-verify."
+        exit 1
+    fi
+fi
+
+# --- Layer 2: per-repo deterministic gates ---------------------------------
+# Each repo gets gates that fail ONLY when the pushed commit is broken — no
+# live infra, no network, no chain state. Behavioral / live-infra suites run
+# off the blocking path via scripts/run-nightly-behavioral.sh.
+REPO_NAME="$(basename "$REPO_ROOT")"
+
+if [[ -z "$RANGE" ]]; then
+    exit 0
+fi
+
+# Helper: did the push change any file matching $1 (an extended regex)?
+range_touched() {
+    git -C "$REPO_ROOT" diff --name-only "$RANGE" 2>/dev/null | grep -qE "$1"
+}
+
+cd "$REPO_ROOT" || exit 0
+
+case "$REPO_NAME" in
+Wallet)
+    # Skip when nothing that can affect compilation or packaging changed
+    # (docs/memory-only pushes). type-check spans all of src/, so the
+    # filter is broad: any source, manifest, build config, or dep manifest.
+    if ! range_touched '^(src/|manifest/|public/|tests/|vite\.config\.ts|tsconfig.*\.json|package(-lock)?\.json|scripts/build-extension\.js|scripts/sync-version\.mjs|scripts/check-version-drift\.mjs)'; then
+        exit 0
+    fi
+
+    # Resolve a node-bin tool, preferring module-local then monorepo-root
+    find_bin() {
+      local name="$1"
+      if [ -f "node_modules/.bin/$name" ]; then
+        echo "node_modules/.bin/$name"
+        return
+      fi
+      if [ -f "../node_modules/.bin/$name" ]; then
+        echo "../node_modules/.bin/$name"
+        return
+      fi
+      echo ""
+    }
+
+    # 1/4 — ESLint: catches code-quality issues, unused imports, anti-patterns.
+    echo "pre-push: Wallet gate 1/4 — eslint (full module)..."
+    ESLINT="$(find_bin eslint)"
+    if [ -n "$ESLINT" ]; then
+      "$ESLINT" --max-warnings 0 . || {
+        echo "pre-push: ESLint FAILED — fix the issues above. Push blocked."
+        exit 1
+      }
+    else
+      echo "pre-push: eslint not installed; skipping lint."
+    fi
+
+    # 2/4 — tsc --noEmit: catches TS errors, broken imports, missing modules.
+    echo "pre-push: Wallet gate 2/4 — tsc --noEmit..."
+    TSC="$(find_bin tsc)"
+    if [ -n "$TSC" ]; then
+      "$TSC" --noEmit || {
+        echo "pre-push: tsc --noEmit FAILED — fix the issues above. Push blocked."
+        exit 1
+      }
+    else
+      echo "pre-push: tsc not installed; skipping type-check."
+    fi
+
+    # 3/4 — TypeScript (npm script): catches TS errors, broken imports, missing
+    # modules, bad hook deps that the type system can see. ~15-30s.
+    # Deterministic. Runs in addition to raw tsc above to catch any
+    # tsconfig differences between the npm script and the default config.
+    echo "pre-push: Wallet gate 3/4 — type-check (npm run)..."
+    if ! npm run type-check; then
+        echo ""
+        echo "pre-push: type-check failed. Fix the type errors above, or push with --no-verify."
+        exit 1
+    fi
+
+    # 4/4 — Production build: validates manifest + version drift (prebuild),
+    # bundles every entrypoint, and packs dist/chrome. A runtime-level import
+    # or config break that tsc can't see still fails here. ~15-90s.
+    # Deterministic — depends only on the working tree, never on live infra.
+    echo "pre-push: Wallet gate 4/4 — build:chrome (extension bundle + pack)..."
+    if ! npm run build:chrome; then
+        echo ""
+        echo "pre-push: build:chrome failed. Fix the build above, or push with --no-verify."
+        exit 1
+    fi
+
+    # 5/5 — storecheck (CWS compliance linter): fails on the exact
+    # remote-code-execution / policy violations that block Chrome Web Store
+    # review (new Function / eval / manifest-v2). Warnings (minified-source,
+    # wildcard content scripts) are pre-mitigated in store-assets/ and do NOT
+    # gate. Builds the CWS variant (the actual store-submission artifact) and
+    # lints it. ~20s, deterministic — depends only on the working tree.
+    echo "pre-push: Wallet gate 5/5 — storecheck (CWS compliance)..."
+    if ! npm run build:chrome:cws; then
+        echo ""
+        echo "pre-push: build:chrome:cws failed. Fix the build above, or push with --no-verify."
+        exit 1
+    fi
+    STORECHECK="$(find_bin storecheck)"
+    if [ -n "$STORECHECK" ]; then
+      "$STORECHECK" dist/chrome-cws --severity=error || {
+        echo "pre-push: storecheck FAILED — CWS-policy violations (new Function/eval) block store review. Fix above or push with --no-verify."
+        exit 1
+      }
+    else
+      echo "pre-push: storecheck not installed; skipping CWS compliance gate."
+    fi
+
+    echo "pre-push: Wallet build gate passed (eslint + tsc --noEmit + type-check + build:chrome + storecheck)."
+    echo "pre-push: behavioral e2e is no longer push-blocking — run 'npm run test:e2e:full' on demand or via the nightly job."
+    exit 0
+    ;;
+
+Coin)
+    # Skip when nothing solidity/config-related changed.
+    if ! range_touched '^(contracts/|hardhat\.config|package(-lock)?\.json|remappings)'; then
+        exit 0
+    fi
+
+    # Compile gate: catches Solidity syntax / type / import errors, the
+    # paris-evm pin (no mcopy/tload), and missing contract references.
+    # ~3-30s, deterministic, depends only on the working tree.
+    #
+    # NOTE: the FULL `hardhat test` suite is intentionally NOT a blocking
+    # gate. Most of its failures are test-maintenance debt (stale ABIs →
+    # "types/values length mismatch", unlinked-library harness errors,
+    # chain-id-gated COTI-MPC privacy suites that cannot run in hardhat),
+    # NOT contract regressions. Blocking on a red suite would force
+    # --no-verify on every push. The full suite runs nightly via
+    # scripts/run-nightly-behavioral.sh against the floor in
+    # scripts/nightly-baseline.json so that debt stays visible and can be
+    # burned down; promote it to a blocking gate once that floor reaches 0.
+    echo "pre-push: Coin gate — hardhat compile..."
+    if ! npx hardhat compile; then
+        echo ""
+        echo "pre-push: hardhat compile failed. Fix the contracts above, or push with --no-verify."
+        exit 1
+    fi
+
+    echo "pre-push: Coin compile gate passed."
+    # Read the current expected-failure floor from the nightly baseline so this
+    # message never goes stale (the count is burned down over time).
+    BASELINE_FILE="$(dirname "$REPO_ROOT")/scripts/nightly-baseline.json"
+    COIN_FAIL=""
+    if [[ -f "$BASELINE_FILE" ]]; then
+        COIN_FAIL="$(node -e 'try{const b=require(process.argv[1]);process.stdout.write(String(b.legs["coin-full"].expectedFailures))}catch(e){}' "$BASELINE_FILE" 2>/dev/null)"
+    fi
+    if [[ -n "$COIN_FAIL" ]]; then
+        echo "pre-push: full contract test suite runs nightly (~${COIN_FAIL} failing per scripts/nightly-baseline.json — test debt, not regressions)."
+    else
+        echo "pre-push: full contract test suite runs nightly (see scripts/nightly-baseline.json for the current failing-count floor — test debt, not regressions)."
+    fi
+    exit 0
+    ;;
+
+Website)
+    # Skip when no user-facing copy changed. `i18n` is in this list because the
+    # page titles and descriptions live there, and check-meta-length scans them.
+    if ! range_touched '^(src/(pages|content|components|layouts|data|i18n)/)'; then
+        exit 0
+    fi
+
+    # Mechanical ai-slop gate: fails on NEW banned words/phrases vs the
+    # committed baseline (legal terms of art and the founder's own historical
+    # prose are already in the baseline). Word-grep only, no LLM, <1s.
+    echo "pre-push: Website gate — ai-slop word check (new hits vs baseline)..."
+    if ! node "$WORKSPACE_ROOT/scripts/check-ai-slop.mjs" --diff; then
+        echo "pre-push: ai-slop check found NEW banned words in user-facing copy."
+        echo "pre-push: rewrite them (see the report above), or if they are deliberate,"
+        echo "pre-push: refresh the floor with 'node scripts/check-ai-slop.mjs --write-baseline'."
+        echo "pre-push: push with --no-verify only when you know what you're doing."
+        exit 1
+    fi
+
+    # Mechanical meta-length gate: fails only on NEW over-budget titles (>60
+    # chars) or descriptions (>155) versus scripts/meta-length-baseline.json.
+    # Length is snippet-display hygiene, NOT a ranking/indexing/AI-citation
+    # factor (see the script header) — the baseline exists so the known, live
+    # overages are not worth a translation pass to trim.
+    echo "pre-push: Website gate — meta title/description length (new overages vs baseline)..."
+    if ! node "$WORKSPACE_ROOT/scripts/check-meta-length.mjs" --diff; then
+        echo "pre-push: NEW over-budget meta title or description."
+        echo "pre-push: trim the copy (60 chars for a title, 155 for a description), or if the"
+        echo "pre-push: overage is deliberate, refresh the floor with"
+        echo "pre-push: 'node scripts/check-meta-length.mjs --write-baseline'."
+        exit 1
+    fi
+
+    echo "pre-push: Website gate — hreflang alternates resolve to built pages..."
+    # A page with no translated copies still gets alternates from the layout unless
+    # it is in ENGLISH_ONLY_PREFIXES; the 2026-09-25 incident (~200 dead alternates)
+    # and /code-signing on 2026-11-10 came from exactly that. Skipped with no build.
+    if [ -d "$WORKSPACE_ROOT/Website/dist" ] && ! node "$WORKSPACE_ROOT/Website/tools/check-alternates.mjs"; then
+        echo "pre-push: hreflang alternates point at pages that do not exist."
+        echo "pre-push: add the path to ENGLISH_ONLY_PREFIXES in Website/src/i18n/index.ts,"
+        echo "pre-push: or give the page its translated copies."
+        exit 1
+    fi
+
+    echo "pre-push: Website copy gate passed."
+    exit 0
+    ;;
+
+*)
+    # WebApp / Validator / Mobile etc.: no blocking Layer-2 gate. Their
+    # behavioral suites are live-infra-dependent and run nightly via
+    # scripts/run-nightly-behavioral.sh, not on the push path.
+    exit 0
+    ;;
+esac

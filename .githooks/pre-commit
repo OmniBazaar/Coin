@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Pre-commit hook: Detect private keys in staged changes
+# Installed via: scripts/git-hooks/setup-git-hooks.sh
+# Bypass with: git commit --no-verify
+
+set -u
+
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+WHITELIST_FILE="$HOOK_DIR/known-safe-hashes.txt"
+
+# ─── Path exclusions (skip generated / vendored files) ───────────────────────
+EXCLUDED_PATHS="node_modules/|dist/|build/|\.openzeppelin/|artifacts/|cache/|typechain[^/]*/|\.git/|known-safe-hashes\.txt$"
+EXCLUDED_EXTENSIONS="\.(png|jpg|jpeg|gif|svg|ico|woff2?|ttf|eot|pdf|zip|gz|tar|lock)$"
+
+# ─── Load whitelist into an associative array ────────────────────────────────
+declare -A SAFE_HASHES
+if [[ -f "$WHITELIST_FILE" ]]; then
+    while IFS= read -r line; do
+        # Strip comments and whitespace
+        line="${line%%#*}"
+        line="$(echo "$line" | tr -d '[:space:]')"
+        [[ -z "$line" ]] && continue
+        # Normalize to lowercase
+        line="$(echo "$line" | tr '[:upper:]' '[:lower:]')"
+        SAFE_HASHES["$line"]=1
+    done < "$WHITELIST_FILE"
+fi
+
+# ─── Context keywords that indicate non-key hex values ───────────────────────
+CONTEXT_SKIP_PATTERN='_SLOT|IMPL_SLOT|STORAGE_SLOT|txHash|transactionHash|_ROLE|keccak256\(|parentHash|genesisHash|BLOCKCHAIN_ID|blockHash|stateRoot|receiptsRoot|"r":|"s":|"v":|BLSPublicKey|BLS_PUBLIC_KEY|messageHash|signatureHash|topicHash|eventHash|codeHash|storageHash|uncleHash|mixHash|logsBloom|sha3Uncles|nonce.*:|difficulty.*:|extraData|deployedBytecode|methodId'
+
+# ─── High-risk patterns that ALWAYS flag (override context skip) ─────────────
+HIGH_RISK_PATTERN='(private[Kk]ey|PRIVATE_KEY|secret_key|SECRET_KEY|DEPLOYER_KEY|deployer_key|SIGNER_KEY|signer_key)\s*[:=]|new\s+(ethers\.)?Wallet\s*\(\s*['"'"'"](0x)?[0-9a-fA-F]{64}'
+
+# ─── Get staged diff (added lines only) ─────────────────────────────────────
+DIFF_OUTPUT="$(git diff --cached --diff-filter=ACMR -U0 --no-color 2>/dev/null || true)"
+
+if [[ -z "$DIFF_OUTPUT" ]]; then
+    exit 0
+fi
+
+BLOCKED=0
+BLOCKED_DETAILS=""
+
+current_file=""
+current_line=0
+
+while IFS= read -r line; do
+    # Track current file from diff headers
+    if [[ "$line" =~ ^diff\ --git\ a/.*\ b/(.*) ]]; then
+        current_file="${BASH_REMATCH[1]}"
+        continue
+    fi
+
+    # Skip excluded paths
+    if [[ -n "$current_file" ]] && echo "$current_file" | grep -qE "$EXCLUDED_PATHS"; then
+        continue
+    fi
+
+    # Skip excluded file extensions
+    if [[ -n "$current_file" ]] && echo "$current_file" | grep -qiE "$EXCLUDED_EXTENSIONS"; then
+        continue
+    fi
+
+    # Track line numbers from hunk headers
+    if [[ "$line" =~ ^@@\ -[0-9]+(,[0-9]+)?\ \+([0-9]+)(,[0-9]+)?\ @@ ]]; then
+        current_line="${BASH_REMATCH[2]}"
+        continue
+    fi
+
+    # Only inspect added lines (skip removed, context, and diff file headers)
+    if [[ ! "$line" =~ ^\+ ]]; then
+        continue
+    fi
+    if [[ "$line" == +++* ]]; then
+        continue
+    fi
+
+    line_content="${line:1}"  # Strip leading +
+
+    # Extract all 64-hex candidates (with or without 0x prefix)
+    candidates="$(echo "$line_content" | grep -oE '(0x)?[0-9a-fA-F]{64}' 2>/dev/null || true)"
+    if [[ -z "$candidates" ]]; then
+        current_line=$((current_line + 1))
+        continue
+    fi
+
+    while IFS= read -r candidate; do
+        # Normalize: strip 0x, lowercase
+        hex_value="$(echo "$candidate" | sed 's/^0x//' | tr '[:upper:]' '[:lower:]')"
+
+        # Verify it's exactly 64 hex chars after stripping prefix
+        if [[ ${#hex_value} -ne 64 ]]; then
+            continue
+        fi
+
+        # ── Layer 1: Exact whitelist ──
+        if [[ -n "${SAFE_HASHES[$hex_value]+_}" ]]; then
+            continue
+        fi
+
+        # ── Layer 3: High-risk override (check BEFORE Layer 2) ──
+        is_high_risk=0
+        if echo "$line_content" | grep -qE "$HIGH_RISK_PATTERN"; then
+            is_high_risk=1
+        fi
+
+        # ── Layer 2: Context exclusion (skip if NOT high-risk) ──
+        if [[ "$is_high_risk" -eq 0 ]]; then
+            # Skip if line contains context keywords
+            if echo "$line_content" | grep -qE "$CONTEXT_SKIP_PATTERN"; then
+                continue
+            fi
+
+            # Skip if hex is embedded in a longer hex sequence (ABI-encoded data)
+            # Check if there are more hex chars adjacent to the match
+            longer_hex="$(echo "$line_content" | grep -oE '[0-9a-fA-F]{65,}' 2>/dev/null || true)"
+            if [[ -n "$longer_hex" ]]; then
+                # Check if our candidate is a substring of a longer hex string
+                hex_upper="$(echo "$hex_value" | tr '[:lower:]' '[:upper:]')"
+                candidate_lower="$(echo "$candidate" | tr '[:upper:]' '[:lower:]')"
+                skip_as_embedded=0
+                while IFS= read -r long; do
+                    long_lower="$(echo "$long" | sed 's/^0x//' | tr '[:upper:]' '[:lower:]')"
+                    if [[ "$long_lower" == *"$hex_value"* ]] && [[ ${#long_lower} -gt 64 ]]; then
+                        skip_as_embedded=1
+                        break
+                    fi
+                done <<< "$longer_hex"
+                if [[ "$skip_as_embedded" -eq 1 ]]; then
+                    continue
+                fi
+            fi
+
+            # Skip .json files with typical deployment/artifact structure
+            if [[ "$current_file" =~ \.(json)$ ]]; then
+                if echo "$line_content" | grep -qE '"(address|hash|blockHash|transactionHash|implementation|bytecode|deployedBytecode|data|input|sourceCode)"'; then
+                    continue
+                fi
+            fi
+        fi
+
+        # ── BLOCKED: Flag this candidate ──
+        BLOCKED=1
+        # Mask the key for display (show first 6 and last 3 chars)
+        masked="${hex_value:0:6}...${hex_value:61:3}"
+        BLOCKED_DETAILS="${BLOCKED_DETAILS}
+  File: ${current_file}
+  Line ${current_line}: ...${masked}... (64-hex value detected)"
+
+    done <<< "$candidates"
+
+    current_line=$((current_line + 1))
+
+done <<< "$DIFF_OUTPUT"
+
+# ─── Report results ──────────────────────────────────────────────────────────
+if [[ "$BLOCKED" -eq 1 ]]; then
+    echo ""
+    echo "============================================================"
+    echo "BLOCKED: Possible private key detected in staged changes!"
+    echo "============================================================"
+    echo "$BLOCKED_DETAILS"
+    echo ""
+    echo "  If this is a false positive, add the hash (lowercase, no 0x) to:"
+    echo "    $WHITELIST_FILE"
+    echo ""
+    echo "  To bypass (use with caution): git commit --no-verify"
+    echo "============================================================"
+    echo ""
+    exit 1
+fi
+
+exit 0
