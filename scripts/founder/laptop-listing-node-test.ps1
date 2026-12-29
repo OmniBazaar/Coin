@@ -90,9 +90,9 @@ Pass "node PID is $nodePid"
 Write-Host ''
 Write-Host 'Manual success tests (open these on the laptop):'
 Write-Host "  1. Open http://127.0.0.1:$NodePort/ and confirm the dashboard loads and lists this node."
-Write-Host '  2. Click "Publish a listing" in the dashboard; the create page should pre-select this node as the home market.'
-Write-Host '  3. Optional registration proof: click "Register this node" in the dashboard and wait for "Registered on chain."'
-Write-Host "  4. Local-market sync/listing proof: sign in with a test seller, publish one pickup listing with this node as its home market, then reload the dashboard and confirm the listing count increases."
+Write-Host '  2. Optional registration proof: click "Register this node" in the dashboard and wait for "Registered on chain."'
+Write-Host '  3. Local-market sync/listing proof: click "Publish a listing" (the URL carries ?homeNode=<this node>), sign in as a test seller, and publish one pickup listing. The brand-new node may not appear in the market picker until it has a published storefront, but the home-node value from the URL is still signed into the listing.'
+Write-Host '  4. After a minute reload the dashboard and confirm the listing count increased (own-feed sync).'
 Write-Host ''
 Write-Host 'No pre-existing test key is required: the installer generated a fresh node identity locally.'
 Write-Host 'Do not copy production keys to the laptop.'
