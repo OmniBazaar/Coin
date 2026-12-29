@@ -194,6 +194,19 @@ export function resolveApproveAmounts({ config = DEFAULT_CONFIG, approveXom, app
   return { xom: String(xom), usdc: String(usdc) };
 }
 
+/**
+ * Attach the JSON-RPC provider to a loaded wallet so execute-mode contract
+ * calls (approve, invalidateNonce) can send transactions. Ethers v6 throws
+ * "missing provider" when a Wallet is connected to a Contract without one.
+ * @param wallet - ethers Wallet or null (dry run).
+ * @param provider - ethers Provider.
+ * @returns The wallet with a provider attached, or the original null wallet.
+ */
+export function attachProvider(wallet, provider) {
+  if (!wallet || !provider) return wallet;
+  return wallet.provider ? wallet : wallet.connect(provider);
+}
+
 /** True when blockers exist and every one is an allowance shortfall. */
 export function isAllowanceOnlyBlockers(blockers) {
   return (
@@ -525,6 +538,7 @@ async function fetchCanonicalReference() {
 }
 
 async function sendAllowanceApprovals({ wallet, provider, maker, approveAmounts, execute }) {
+  const signer = attachProvider(wallet, provider);
   const erc20Abi = [
     "function allowance(address,address) view returns (uint256)",
     "function approve(address,uint256) returns (bool)",
@@ -545,7 +559,7 @@ async function sendAllowanceApprovals({ wallet, provider, maker, approveAmounts,
       log(`DRY-RUN approve: would approve ${formatUnits(t.amount, t.decimals)} ${t.token} to DEXSettlement`);
       continue;
     }
-    const tx = await c.connect(wallet).approve(DEX_SETTLEMENT, t.amount, { gasPrice: 2n });
+    const tx = await c.connect(signer).approve(DEX_SETTLEMENT, t.amount, { gasPrice: 2n });
     log(`${t.token} approve tx ${tx.hash}`);
     const receipt = await tx.wait();
     if (!receipt || receipt.status !== 1) throw new Error(`${t.token} approve reverted`);
@@ -759,6 +773,9 @@ async function main() {
   }
 
   const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true });
+  // Connect the signer to the provider for every execute-mode contract write
+  // (approve, invalidateNonce). Read-only dry runs have wallet=null here.
+  wallet = attachProvider(wallet, provider);
   const settlement = new Contract(DEX_SETTLEMENT, [
     "function hashOrder((address trader,bool isBuy,address tokenIn,address tokenOut,uint256 amountIn,uint256 amountOut,uint256 price,uint256 deadline,bytes32 salt,address matchingValidator,uint256 nonce,address referrer,address referrer2) order) view returns (bytes32)",
     "function paused() view returns (bool)",

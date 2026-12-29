@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseUnits } from "ethers";
+import { JsonRpcProvider, Wallet, parseUnits } from "ethers";
 import {
   CANONICAL_XOM_SOURCE,
   CANONICAL_XOM_FALLBACK_SOURCE,
@@ -12,6 +12,7 @@ import {
   XOM,
   applyFill,
   assertAllowedSigner,
+  attachProvider,
   buildOrderStruct,
   buildQuotePlan,
   computePilotPnlUsd,
@@ -233,6 +234,21 @@ test("durable approval targets survive many fill cycles and cannot be set below 
     config: { ...DEFAULT_CONFIG, maxUsdcBidCommit: 3000, maxUsdcAskCommit: 3000 },
   });
   assert.ok(Number(wide.usdc) >= 3000);
+});
+
+test("execute-mode wallet is connected to the provider before contract writes", async () => {
+  const wallet = Wallet.createRandom();
+  assert.equal(wallet.provider, null);
+  const provider = new JsonRpcProvider("http://127.0.0.1:1", 88008, { staticNetwork: true });
+  const connected = attachProvider(wallet, provider);
+  assert.ok(connected.provider);
+  assert.equal(connected.address, wallet.address);
+  assert.equal(attachProvider(null, provider), null);
+  // Sending now reaches the provider (would fail with missing provider before).
+  await assert.rejects(
+    () => connected.sendTransaction({ to: connected.address, value: 0 }),
+    (err) => err.code !== "UNSUPPORTED_OPERATION",
+  );
 });
 
 test("auto-approve only runs when every blocker is an allowance shortfall", () => {
