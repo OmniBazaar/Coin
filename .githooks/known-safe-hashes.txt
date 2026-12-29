@@ -610,3 +610,17 @@ bc7eff30ba2f5cd221676816c3abf699d45a7fcc64eed6824481e47fffc211c5
 1e6da20069e7903942dc600ad41e08edf5a20951c5834c1dc48652092500aa5a
 f0139859a12ef4b96612d7f4660a2c7a6b5941cae85372db1ee68381608f8355
 f85a09a91e9974e5d1995e991a22f552d2311f4178a645320c62cc68410f3f90
+
+# === 2026-12-29 listing-node 1.0.23 artifact manifest + 1.0.23 attestation set ===
+51c79b16b0b459dae6a03ac6ef38b2bd5e5556b50608a6f77d7c878fc88dc5ac  # sha256 of omnibazaar-listing-node-1.0.23-linux-x64.tar.gz
+d45187d950685e7bfb8ffba7844e390bc884de54765c9042b2f498334b7c201b  # sha256 of omnibazaar-listing-node-1.0.23-macos.zip
+762763009845024b86f6f7937df55e07ccbb2f715975a0c4ca524daecb933c89  # sha256 of omnibazaar-listing-node-1.0.23-win-x64-setup.exe
+39e86352f966aedd33cb1e9c21b893ee3139a994175a8edbe0db7dcbbbbd014d  # 1.0.23 attestation webapp
+81f3bbb04777a7c283e0a7985adb2b73ed2f2761b075ed4dba9bd3a5c7bca37b  # 1.0.23 attestation wallet
+81f3bbb04777a7c283e0a7985adb2b73ed2f2761b075ed4dba9bd3a5c7bca37b  # 1.0.23 attestation wallet-edge
+2f5cfe745a8adf0d16c972efd896f369a9aa49b4304cd4e3bdc5f4afa44ddc9a  # 1.0.23 attestation wallet-firefox
+3633d27c0bdefe2c05f99108284ee6c0f664c1bdf19b073063aa315cc206c386  # 1.0.23 attestation wallet-source
+137fd1604adbb18ab71c6a1186b64348a3999998df7f298de40070916dc66df9  # 1.0.23 attestation wallet-crx
+a6fbce9d4d7a0be322433deaa71e920db77e02f9e2ffcaf56bc1947137bbeb74  # 1.0.23 attestation mobile
+6c39ff9cb15aeda52ace69d16635a365a77da8a25b49c3a3ef6f729b0471dfc8  # 1.0.23 attestation validator
+51c79b16b0b459dae6a03ac6ef38b2bd5e5556b50608a6f77d7c878fc88dc5ac  # 1.0.23 attestation listing-node

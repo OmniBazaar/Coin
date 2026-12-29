@@ -1,0 +1,23 @@
+{
+  "version": "1.0.23",
+  "artifacts": [
+    {
+      "platform": "linux",
+      "file": "omnibazaar-listing-node-1.0.23-linux-x64.tar.gz",
+      "sha256": "51c79b16b0b459dae6a03ac6ef38b2bd5e5556b50608a6f77d7c878fc88dc5ac",
+      "size": 50860516
+    },
+    {
+      "platform": "macos",
+      "file": "omnibazaar-listing-node-1.0.23-macos.zip",
+      "sha256": "d45187d950685e7bfb8ffba7844e390bc884de54765c9042b2f498334b7c201b",
+      "size": 7992246
+    },
+    {
+      "platform": "windows",
+      "file": "omnibazaar-listing-node-1.0.23-win-x64-setup.exe",
+      "sha256": "762763009845024b86f6f7937df55e07ccbb2f715975a0c4ca524daecb933c89",
+      "size": 46782968
+    }
+  ]
+}
