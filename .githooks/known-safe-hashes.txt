@@ -624,3 +624,4 @@ d45187d950685e7bfb8ffba7844e390bc884de54765c9042b2f498334b7c201b  # sha256 of om
 a6fbce9d4d7a0be322433deaa71e920db77e02f9e2ffcaf56bc1947137bbeb74  # 1.0.23 attestation mobile
 6c39ff9cb15aeda52ace69d16635a365a77da8a25b49c3a3ef6f729b0471dfc8  # 1.0.23 attestation validator
 51c79b16b0b459dae6a03ac6ef38b2bd5e5556b50608a6f77d7c878fc88dc5ac  # 1.0.23 attestation listing-node
+232d8fbdcafe79e9fa50ac141a320526b9876d5758269bef23c67a0e706d3594  # sha256 of test listing-node 1.0.99 win installer
