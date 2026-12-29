@@ -35,8 +35,9 @@ test("1e8 CLOB price convention represents sub-cent prices", () => {
 });
 
 test("quote plan is two-sided, capped, and non-crossing", () => {
-  assert.equal(DEFAULT_CONFIG.maxUsdcBidCommit, 6);
-  assert.equal(DEFAULT_CONFIG.maxUsdcAskCommit, 6);
+  assert.equal(DEFAULT_CONFIG.maxUsdcBidCommit, 3);
+  assert.equal(DEFAULT_CONFIG.maxUsdcAskCommit, 3);
+  assert.equal(resolveUsdcSideCap(1, 3), 3);
   assert.equal(resolveUsdcSideCap(2, 3), 6);
   assert.equal(resolveUsdcSideCap(5, 3), 15);
   assert.equal(resolveUsdcSideCap(1.5, 3), 4.5);
@@ -54,7 +55,7 @@ test("quote plan is two-sided, capped, and non-crossing", () => {
   assert.ok(askUsd <= DEFAULT_CONFIG.maxUsdcAskCommit + 0.01);
   assert.ok(Math.abs(askUsd - DEFAULT_CONFIG.maxUsdcAskCommit) < 0.01);
   for (const a of asks) {
-    assert.ok(Math.abs(a.notionalUsd - 2) < 0.01);
+    assert.ok(Math.abs(a.notionalUsd - 1) < 0.01);
   }
   // Raising the cap is one config number: 3 levels × $5 = $15/side.
   const wider = buildQuotePlan({

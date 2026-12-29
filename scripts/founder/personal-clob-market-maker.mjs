@@ -12,16 +12,16 @@
  *     or otherwise broadcast without --execute.
  *   - Personal wallet only (default rick 0xEFc0…873A). The protocol treasury,
  *     the compromised old deployer and the cold successor are refused.
- *   - Max ask commitment: 6 USDC notional (3 levels × $2), sized in XOM at
+ *   - Max ask commitment: 3 USDC notional (3 levels × $1), sized in XOM at
  *     each ask price so the sell side matches the buy wedge instead of forming
  *     a sell wall. A hard 500,000 XOM inventory ceiling backs the notional cap.
- *   - Max bid commitment: 6 USDC (3 levels × $2; founder decision 2026-12-21,
- *     reduced from $5/level to make a CLOB fill move size comparable to the
- *     same swap in the retired pool 6; previously 125 USDC).
+ *   - Max bid commitment: 3 USDC (3 levels × $1; founder decision 2026-12-29,
+ *     halved from $2/level so users selling XOM move the USDC price down
+ *     faster; previously $5/level and then $2/level, originally 125 USDC).
  *   - Easy size-cap control: `--level-usd <usd>` (or MM_LEVEL_USD) sets the
  *     USDC budget per level on BOTH sides; side cap = level × levelsPerSide.
- *     Default $2/level → $6/side; pass e.g. `--level-usd 5` to restore the
- *     prior $15/side window or `--level-usd 1` to shrink it.
+ *     Default $1/level → $3/side; pass e.g. `--level-usd 2` to restore the
+ *     prior $6/side window or `--level-usd 5` for $15/side.
  *   - Max open orders: 6 (3 per side).
  *   - Loss cap: $25 (10% of the pilot's USDC side). Stop quoting and cancel
  *     when the pilot inventory's mark-to-market drawdown exceeds the cap.
@@ -52,7 +52,7 @@
  *
  * Allowance durability: `--approve` establishes a durable allowance (default
  * 2,500,000 XOM / 250 USDC, never lower than the current quote caps) rather
- * than one cycle's $6 bid cap. `--auto-approve` (used by the loop script)
+ * than one cycle's $3 bid cap. `--auto-approve` (used by the loop script)
  * renews that durable allowance automatically when the ONLY remaining
  * blocker is XOM_ALLOWANCE or USDC_ALLOWANCE; every other blocker still
  * stops quoting.
@@ -136,9 +136,9 @@ export const DEFAULT_CONFIG = {
   maker: DEFAULT_MAKER,
   pilotXom: 5_000_000,
   pilotUsdc: 250,
-  maxUsdcAskCommit: 6, // ask notional budget: 3 levels × $2
+  maxUsdcAskCommit: 3, // ask notional budget: 3 levels × $1
   maxXomAskCommit: 500_000, // hard inventory ceiling (≈$25 at current reference)
-  maxUsdcBidCommit: 6, // bid notional budget: 3 levels × $2
+  maxUsdcBidCommit: 3, // bid notional budget: 3 levels × $1
   maxOpenOrders: 6,
   levelsPerSide: 3,
   spreadBps: 300, // first level is ±3% from reference
