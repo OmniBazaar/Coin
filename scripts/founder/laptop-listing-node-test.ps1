@@ -1,6 +1,6 @@
 param(
-  [string]$Url = 'https://app.omnibazaar.com/node-software/test/v1.0.99/omnibazaar-listing-node-1.0.99-win-x64-setup.exe',
-  [string]$Sha256 = '232d8fbdcafe79e9fa50ac141a320526b9876d5758269bef23c67a0e706d3594',
+  [string]$Url = 'https://app.omnibazaar.com/node-software/test/v1.0.100/omnibazaar-listing-node-1.0.100-win-x64-setup.exe',
+  [string]$Sha256 = '96eabbbaa99801126996e20b4e5a865e8dfc17f1a710d72ac085897fd2f59c9c',
   [string]$Installer = '',
   [string]$Root = (Join-Path $env:LOCALAPPDATA 'OmniBazaar\ListingNode'),
   [int]$NodePort = 3200,
@@ -25,14 +25,14 @@ function Wait-Health([int]$timeout) {
 }
 
 if ($Installer -eq '') {
-  $Installer = Join-Path $env:TEMP 'omnibazaar-listing-node-1.0.99-win-x64-setup.exe'
+  $Installer = Join-Path $env:TEMP 'omnibazaar-listing-node-1.0.100-win-x64-setup.exe'
   Write-Host "Downloading $Url"
   Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Installer
 }
 if (-not (Test-Path -LiteralPath $Installer)) { Fail "Installer not found: $Installer" }
 $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Installer).Hash.ToLower()
 if ($actualHash -ne $Sha256.ToLower()) { Fail "SHA-256 mismatch: got $actualHash, expected $Sha256" }
-Pass 'installer SHA-256 matches the staged 1.0.99 test build'
+Pass 'installer SHA-256 matches the staged 1.0.100 test build'
 
 $signature = Get-AuthenticodeSignature -LiteralPath $Installer
 if ($signature.Status -eq 'Valid') {
@@ -44,11 +44,25 @@ if ($signature.Status -eq 'Valid') {
   }
   Pass 'installer Authenticode signature is valid and issued to Omni Administration Ltd'
 } else {
-  Write-Host "NOTE: this 1.0.99 test build is unsigned (status: $($signature.Status)); its SHA-256 matched exactly."
+  Write-Host "NOTE: this 1.0.100 test build is unsigned (status: $($signature.Status)); its SHA-256 matched exactly."
+}
+
+$identity = Join-Path $Root 'config\listing-node.env'
+if (Test-Path -LiteralPath $Root) {
+  if (-not (Test-Path -LiteralPath $identity)) {
+    Write-Host "Removing incomplete prior test install (no identity present): $Root"
+    Remove-Item -LiteralPath $Root -Recurse -Force
+  } else {
+    Write-Host "Existing identity found at $identity; installer will keep it."
+  }
 }
 
 $install = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
-if ($install.ExitCode -ne 0) { Fail "Installer exited $($install.ExitCode)" }
+if ($install.ExitCode -ne 0) {
+  $logPath = Join-Path $Root 'logs\install.log'
+  if (Test-Path -LiteralPath $logPath) { Write-Host (Get-Content -LiteralPath $logPath -Raw) }
+  Fail "Installer exited $($install.ExitCode)"
+}
 Pass 'installer exited 0'
 
 foreach ($relative in @(
