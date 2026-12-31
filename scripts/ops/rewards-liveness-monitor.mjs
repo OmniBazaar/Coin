@@ -14,7 +14,9 @@
  * Signals checked on chain 88008:
  *   1. activeValidators == 0 (or no active epoch) for more than N minutes;
  *   2. epoch processing stalled (currentEpoch - lastProcessedEpoch);
- *   3. OverflowRouted stopped while expected overflow > 0;
+ *   3. OverflowRouted stopped while overflow routing is enabled and expected
+ *      overflow > 0 (governance can intentionally disable routing with
+ *      setOverflowEnabled(false); that is not a stall);
  *   4. reward contract paused.
  *
  * Exit: 0 healthy, 1 alert emitted/active, 2 monitor could not read chain.
@@ -50,6 +52,7 @@ const TAG = "omnibazaar-rewards-monitor";
 
 const REWARDS_ABI = [
   "function paused() view returns (bool)",
+  "function overflowEnabled() view returns (bool)",
   "function activityLedger() view returns (address)",
   "function gatewayRewardCap() view returns (uint256)",
   "function lastProcessedEpoch() view returns (uint256)",
@@ -104,6 +107,7 @@ export function evaluateSnapshot(snapshot) {
   const {
     nowSec,
     paused,
+    overflowEnabled,
     currentEpoch,
     lastProcessedEpoch,
     activeAtLast,
@@ -141,7 +145,12 @@ export function evaluateSnapshot(snapshot) {
       message: `activeAtLast=${activeAtLast} lastActiveEpoch=${lastActiveEpoch ?? "none"} lastActiveAge=${age} lastProcessedEpoch=${lastProcessedEpoch} (threshold ${ACTIVE_ZERO_SEC}s, lookback ${lookbackBlocks} blocks)`,
     });
   }
-  if (expectedOverflow > 0) {
+  // Overflow routing can be switched off on purpose by governance
+  // (OmniValidatorRewards.setOverflowEnabled(false)). When it is off the
+  // contract's _routeOverflow returns early and no OverflowRouted events are
+  // expected, even though blockReward - caps is still > 0. Only page when
+  // routing is enabled (undefined = legacy caller/tests => enabled).
+  if (overflowEnabled !== false && expectedOverflow > 0) {
     if (lastOverflowEpoch == null) {
       alerts.push({
         key: "rewards.overflow.stalled",
@@ -170,8 +179,9 @@ async function collectSnapshot() {
   const head = await provider.getBlock(headBlock);
   const rewards = new ethers.Contract(REWARDS, REWARDS_ABI, provider);
 
-  const [paused, activityLedger, gatewayRewardCap, lastProcessedEpoch, currentEpoch, blockReward] = await Promise.all([
+  const [paused, overflowEnabled, activityLedger, gatewayRewardCap, lastProcessedEpoch, currentEpoch, blockReward] = await Promise.all([
     rewards.paused(),
+    rewards.overflowEnabled(),
     rewards.activityLedger(),
     rewards.gatewayRewardCap(),
     rewards.lastProcessedEpoch(),
@@ -198,14 +208,19 @@ async function collectSnapshot() {
   const lastActiveTs = lastActive ? await blockTs(lastActive.blockNumber) : null;
   const lastOverflowTs = lastOverflow ? await blockTs(lastOverflow.blockNumber) : null;
   // Expected overflow assumes the five active gateways; it is > 0 whenever
-  // block reward exceeds 5 * gatewayRewardCap.
-  const expectedOverflow = blockReward - gatewayRewardCap * 5n;
+  // block reward exceeds 5 * gatewayRewardCap -- but only while routing is
+  // enabled. A governance disable sets this to zero so the stalled check
+  // cannot page for a deliberately stopped stream.
+  const expectedOverflow = overflowEnabled
+    ? blockReward - gatewayRewardCap * 5n
+    : 0n;
   const nowMs = process.env.REWARDS_MONITOR_NOW_MS ? Number(process.env.REWARDS_MONITOR_NOW_MS) : Date.now();
   return {
     headBlock,
     headTs: head ? head.timestamp : null,
     nowSec: Math.floor(nowMs / 1000),
     paused,
+    overflowEnabled,
     activityLedger,
     gatewayRewardCap,
     currentEpoch: Number(currentEpoch),
@@ -257,6 +272,7 @@ async function main() {
     activeAtLast: snapshot.activeAtLast,
     lastActiveEpoch: snapshot.lastActiveEpoch,
     lastOverflowEpoch: snapshot.lastOverflowEpoch,
+    overflowEnabled: snapshot.overflowEnabled,
     expectedOverflow: ethers.formatUnits(snapshot.expectedOverflow > 0n ? snapshot.expectedOverflow : 0n, 18),
     alerts: alerts.map((a) => a.key),
   }));

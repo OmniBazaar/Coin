@@ -51,6 +51,14 @@ test("stalled overflow raises overflow stall only when expected > 0", () => {
   assert.ok(!evaluateSnapshot(zeroExpected).some((a) => a.key === "rewards.overflow.stalled"));
 });
 
+test("disabled overflow routing suppresses overflow stall even when caps leave a gap", () => {
+  const stalled = { ...base, lastOverflowEpoch: 11_999_000, lastOverflowTs: 990_000 };
+  const disabled = { ...stalled, overflowEnabled: false };
+  assert.ok(!evaluateSnapshot(disabled).some((a) => a.key === "rewards.overflow.stalled"));
+  // Historical snapshots without the field keep the old enabled behaviour.
+  assert.ok(evaluateSnapshot(stalled).some((a) => a.key === "rewards.overflow.stalled"));
+});
+
 test("paused contract raises paused", () => {
   assert.ok(evaluateSnapshot({ ...base, paused: true }).some((a) => a.key === "rewards.contract.paused"));
 });
